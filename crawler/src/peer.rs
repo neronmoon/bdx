@@ -49,6 +49,8 @@ pub struct PeerStats {
     /// --net-ab: per arm: jobs, metadata, peers tried, TCP connected, uTP connected, handshake closed, handshake timed out
     /// or wrong, no extensions, no metadata, rejected, bad; after the handshake closed or silent, before and after its extensions
     pub net: [[AtomicU64; 15]; 4],
+    /// holepunch to get metadata, per arm: relays asked for, introductions asked for, errors, connect messages, connected, metadata
+    pub punch: [[AtomicU64; 6]; 4],
     pub dial_v6: AtomicU64,
     pub ok_v6: AtomicU64,
 }
@@ -78,6 +80,8 @@ pub struct Ctx {
     /// --net-ab: every infohash gets one of four ways to connect (1) or to talk (2) by its bits; the net: lines compare them
     pub net_ab: u8,
     pub pex: bool,
+    /// holepunch through a peer that has no metadata itself
+    pub rescue: bool,
     /// 0: plaintext only, 1: retry with MSE when the plaintext handshake is dropped, 2: MSE only
     pub mse: u8,
     pub allow_local: bool,
@@ -123,7 +127,8 @@ const DEAD_CAP: usize = 300_000;
 const GOOD_CAP: usize = 300_000;
 
 pub const NET_NAMES: [&str; 15] = ["jobs", "meta", "tried", "tcp", "utp", "hs_closed", "hs_silent", "noext", "nometa", "reject", "bad", "closed", "silent", "asked_closed", "asked_silent"];
-pub const NET_WAYS: [[&str; 4]; 2] = [["tcp", "tcp+utp", "tcp+mse", "tcp+utp+mse"], ["now", "early", "fast", "patient"]];
+pub const PUNCH_NAMES: [&str; 6] = ["jobs_with_relay", "asked", "errors", "connect", "connected", "meta"];
+pub const NET_WAYS: [[&str; 4]; 3] = [["tcp", "tcp+utp", "tcp+mse", "tcp+utp+mse"], ["now", "early", "fast", "patient"], ["now", "pex", "punch", "pex+punch"]];
 
 impl Ctx {
     pub fn arm(ih: &[u8; 20]) -> usize { (ih[18] & 3) as usize }
@@ -132,6 +137,11 @@ impl Ctx {
     fn ways(&self, ih: &[u8; 20]) -> (u8, u8) {
         if self.net_ab != 1 { return (self.utp_mode, self.mse); }
         [(0, 0), (4, 0), (0, 1), (4, 1)][Self::arm(ih)]
+    }
+
+    /// (dial PEX peers, holepunch through peers without metadata) for this infohash
+    fn more(&self, ih: &[u8; 20]) -> (bool, bool) {
+        if self.net_ab == 3 { let a = Self::arm(ih); (a & 1 != 0, a & 2 != 0) } else { (self.pex, self.rescue) }
     }
 
     /// session options for this infohash
@@ -270,14 +280,16 @@ async fn dial_inner(ctx: &Ctx, um: u8, a: SocketAddr, by: Instant, prepaid: bool
     })
 }
 
-async fn attempt(ctx: Arc<Ctx>, ih: [u8; 20], a: SocketAddr, deadline: Instant, hp: Option<mpsc::UnboundedSender<HpEv>>, prepaid: bool) -> (SocketAddr, Option<Tr>, meta::Got, bool) {
+async fn attempt(ctx: Arc<Ctx>, ih: [u8; 20], a: SocketAddr, deadline: Instant, hp: Option<mpsc::UnboundedSender<HpEv>>, others: Option<Arc<Vec<SocketAddr>>>, prepaid: bool) -> (SocketAddr, Option<Tr>, meta::Got, bool) {
     let st = &ctx.stats;
     st.attempts.fetch_add(1, Relaxed);
     st.arm_dials[(ih[19] & 3) as usize].fetch_add(1, Relaxed);
     let (um, mse) = ctx.ways(&ih);
     ctx.net(&ih, 2);
     let none = || meta::Got::none(None);
-    let opts = ctx.talk(&ih);
+    let mut opts = ctx.talk(&ih);
+    if ctx.allow_local { opts.no_meta = std::env::var("BDX_NO_META_PORT").is_ok_and(|p| p.parse() == Ok(a.port())); }
+    opts.rescue = others.map(|v| Arc::new(v.iter().copied().filter(|x| *x != a).collect()));
     let mut client = String::new();
     let t0 = Instant::now();
     let Ok(d) = dial(&ctx, um, a, deadline, prepaid).await else { return (a, None, none(), false) };
@@ -359,6 +371,25 @@ async fn hp_try(ctx: Arc<Ctx>, ih: [u8; 20], a: SocketAddr) {
     }
 }
 
+/// A relay told both sides to connect: uTP both ways at once, then the usual session.
+async fn punched(ctx: Arc<Ctx>, ih: [u8; 20], a: SocketAddr, deadline: Instant) -> (SocketAddr, Option<Tr>, meta::Got, bool) {
+    let none = || (a, None, meta::Got::none(None), false);
+    let Some(u) = ctx.utp.clone() else { return none() };
+    let to = Duration::from_secs(4).min(deadline.saturating_duration_since(Instant::now()));
+    let (c, l) = (u.connect(a, to), u.accept(a, to));
+    tokio::pin!(c, l);
+    let s = tokio::select! {
+        r = &mut c => match r { Some(s) => Some(s), None => l.await },
+        r = &mut l => match r { Some(s) => Some(s), None => c.await },
+    };
+    let Some(s) = s else { return none() };
+    let arm = Ctx::arm(&ih);
+    ctx.stats.punch[arm][4].fetch_add(1, Relaxed);
+    let g = meta::session(s, ih, ctx.peer_id, deadline, &ctx.opts, None).await;
+    if g.info.is_some() { ctx.stats.punch[arm][5].fetch_add(1, Relaxed); }
+    (a, Some(Tr::Utp), g, false)
+}
+
 pub async fn job(ctx: Arc<Ctx>, ih: [u8; 20], peers: Vec<SocketAddr>, total: Duration) -> Option<Vec<u8>> {
     job_ex(ctx, ih, peers, total).await.map(|x| x.0)
 }
@@ -377,6 +408,10 @@ pub async fn job_ex(ctx: Arc<Ctx>, ih: [u8; 20], peers: Vec<SocketAddr>, total: 
     ctx.net(&ih, 0);
     let mut cand: VecDeque<SocketAddr> = VecDeque::new();
     let mut tried: HashSet<SocketAddr> = HashSet::new();
+    let (pex, rescue) = ctx.more(&ih);
+    let others = (rescue && ctx.utp.is_some()).then(|| Arc::new(peers.clone()));
+    let (rtx, mut rrx) = mpsc::unbounded_channel::<HpEv>();
+    let (mut relays, mut intro) = (false, HashSet::new());
     let mut from_pex: HashSet<SocketAddr> = HashSet::new();
     for p in peers {
         if !tried.insert(p) { continue; }
@@ -390,7 +425,7 @@ pub async fn job_ex(ctx: Arc<Ctx>, ih: [u8; 20], peers: Vec<SocketAddr>, total: 
         cand = a;
     }
     if ctx.job_peers > 0 { cand.truncate(ctx.job_peers); }
-    let hp_tx = if ctx.utp.is_some() && ctx.hp_sample > 0.0 && rand::random::<f64>() < ctx.hp_sample {
+    let hp_tx = if others.is_some() { Some(rtx.clone()) } else if ctx.utp.is_some() && ctx.hp_sample > 0.0 && rand::random::<f64>() < ctx.hp_sample {
         ctx.stats.hp_jobs.fetch_add(1, Relaxed);
         let (tx, mut rx) = mpsc::unbounded_channel::<HpEv>();
         let c2 = ctx.clone();
@@ -408,14 +443,29 @@ pub async fn job_ex(ctx: Arc<Ctx>, ih: [u8; 20], peers: Vec<SocketAddr>, total: 
         Some(tx)
     } else { None };
     // a holepunch probe lingers after metadata arrived: don't let the job deadline drop that result
-    let wait_until = if hp_tx.is_some() { deadline + ctx.opts.hp_wait + Duration::from_millis(500) } else { deadline };
+    let wait_until = if hp_tx.is_some() && others.is_none() { deadline + ctx.opts.hp_wait + Duration::from_millis(500) } else { deadline };
     let mut js = JoinSet::new();
     loop {
         while js.len() < ctx.par && Instant::now() < deadline {
             let Some(p) = cand.pop_front() else { break };
-            js.spawn(attempt(ctx.clone(), ih, p, deadline, hp_tx.clone(), std::mem::take(&mut prepaid)));
+            js.spawn(attempt(ctx.clone(), ih, p, deadline, hp_tx.clone(), others.clone(), std::mem::take(&mut prepaid)));
         }
-        let Ok(Some(Ok((a, tr, g, used_mse)))) = tokio::time::timeout_at(wait_until, js.join_next()).await else { break };
+        let done = tokio::select! {
+            r = tokio::time::timeout_at(wait_until, js.join_next()) => r,
+            Some(ev) = rrx.recv() => {
+                let st = &ctx.stats.punch[Ctx::arm(&ih)];
+                match ev {
+                    HpEv::Rendezvous(_) => { if !relays { relays = true; st[0].fetch_add(1, Relaxed); } st[1].fetch_add(1, Relaxed); }
+                    HpEv::Error(_, _) => { st[2].fetch_add(1, Relaxed); }
+                    HpEv::Connect(a) => {
+                        st[3].fetch_add(1, Relaxed);
+                        if (ctx.allow_local || crate::public(a.ip())) && intro.insert(a) && intro.len() <= 8 { js.spawn(punched(ctx.clone(), ih, a, deadline)); }
+                    }
+                }
+                continue;
+            }
+        };
+        let Ok(Some(Ok((a, tr, g, used_mse)))) = done else { break };
         if let Some(info) = g.info {
             ctx.net(&ih, 1);
             match tr { Some(Tr::Utp) => ctx.stats.ok_utp.fetch_add(1, Relaxed), _ => ctx.stats.ok_tcp.fetch_add(1, Relaxed) };
@@ -425,7 +475,7 @@ pub async fn job_ex(ctx: Arc<Ctx>, ih: [u8; 20], peers: Vec<SocketAddr>, total: 
             js.abort_all();
             return Some((info, a));
         }
-        if ctx.pex {
+        if pex {
             for (p, _) in g.pex {
                 if p.port() != 0 && (ctx.allow_local || crate::public(p.ip())) && tried.insert(p) {
                     ctx.stats.pex_new.fetch_add(1, Relaxed);

@@ -1134,6 +1134,7 @@ async fn make_ctx(a: &Args, allow_local: bool) -> Arc<peer::Ctx> {
         wt_sample: a.num("--wt-sample", if allow_local { "1" } else { "0.05" }),
         wt_offers: a.num("--wt-offers", "3"),
         pex: a.get("--pex", "0") == "1",
+        rescue: a.get("--punch", "0") == "1",
         mse: a.num("--mse", "1"),
         par: a.num("--par", "4"),
         dial_to: Duration::from_millis(a.num("--dial-ms", "2000")),
@@ -1142,6 +1143,7 @@ async fn make_ctx(a: &Args, allow_local: bool) -> Arc<peer::Ctx> {
         junk: a.get("--junk", "1") == "1",
         hp_sample: a.num("--hp", "0"),
         opts: meta::Opts {
+            rescue: None, no_meta: false,
             early: a.get("--early", "0") == "1", fast: a.get("--fast", "0") == "1",
             idle: Duration::from_millis(a.num("--idle-ms", "6000")),
             pex_wait: Duration::from_millis(a.num("--pex-wait-ms", "1500")),
@@ -1168,7 +1170,7 @@ fn init_v6(a: &Args) {
 
 fn trap_opts(_a: &Args) -> meta::Opts {
     // nothing uses PEX from incoming peers: release the slot as soon as a peer has no metadata
-    meta::Opts { early: false, fast: false, idle: Duration::from_secs(10), pex_wait: Duration::from_millis(0), hp_targets: 0, hp_wait: Duration::from_millis(0) }
+    meta::Opts { early: false, fast: false, rescue: None, no_meta: false, idle: Duration::from_secs(10), pex_wait: Duration::from_millis(0), hp_targets: 0, hp_wait: Duration::from_millis(0) }
 }
 
 /// True for an empty or missing file too.
@@ -1819,7 +1821,8 @@ async fn main() {
                             let mut c: Vec<(String, [u64; 4])> = junk::CLIENTS.lock().unwrap().iter().map(|(k, v)| (k.clone(), *v)).collect();
                             c.sort_by_key(|x| Reverse(x.1.iter().sum::<u64>()));
                             eprintln!("clients (ok/closed/silent/other): {}", c.iter().take(30).map(|(k, v)| format!("{k} {}/{}/{}/{}", v[0], v[1], v[2], v[3])).collect::<Vec<_>>().join(" | "));
-                            for (i, way) in peer::NET_WAYS[(ctx.net_ab as usize - 1).min(1)].iter().enumerate() {
+                            for (i, way) in peer::NET_WAYS[(ctx.net_ab as usize - 1).min(2)].iter().enumerate() {
+                                if ctx.net_ab == 3 { eprintln!("punch: {way}: {}", peer::PUNCH_NAMES.iter().zip(&ctx.stats.punch[i]).map(|(n, x)| format!("{n}={}", x.load(Relaxed))).collect::<Vec<_>>().join(" ")); }
                                 let v: Vec<u64> = ctx.stats.net[i].iter().map(|x| x.load(Relaxed)).collect();
                                 eprintln!("net: {way}: {} ({:.1} meta/1000 jobs, {:.1} /1000 tried)", peer::NET_NAMES.iter().zip(&v).map(|(n, x)| format!("{n}={x}")).collect::<Vec<_>>().join(" "), 1000.0 * v[1] as f64 / v[0].max(1) as f64, 1000.0 * v[1] as f64 / v[2].max(1) as f64);
                             }

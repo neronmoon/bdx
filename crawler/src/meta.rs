@@ -62,6 +62,10 @@ pub struct Opts {
     pub pex_wait: Duration,
     /// after metadata succeeded, ask the peer to relay holepunches to these many PEX peers
     pub hp_targets: usize,
+    /// a peer without metadata that can relay holepunches is asked to introduce us to these peers of the job and to its PEX peers
+    /// tests: act as if this peer had no metadata
+    pub no_meta: bool,
+    pub rescue: Option<std::sync::Arc<Vec<SocketAddr>>>,
     pub hp_wait: Duration,
 }
 
@@ -157,6 +161,18 @@ fn hp_parse(p: &[u8]) -> Option<(u8, SocketAddr, u32)> {
     Some((typ, SocketAddr::new(ip, port), err))
 }
 
+/// Asks the peer to relay holepunches to peers not asked for yet, at most max in all. false: the connection is gone.
+async fn introduce<S: Io>(s: &mut S, ext: u8, to: impl Iterator<Item = SocketAddr>, max: usize, asked: &mut Vec<SocketAddr>, tx: &mpsc::UnboundedSender<HpEv>) -> bool {
+    for a in to {
+        if asked.len() >= max { break; }
+        if asked.contains(&a) { continue; }
+        if send_ext(s, ext, &hp_msg(0, a)).await.is_none() { return false; }
+        asked.push(a);
+        let _ = tx.send(HpEv::Rendezvous(a));
+    }
+    true
+}
+
 pub async fn session<S: Io>(mut s: S, ih: [u8; 20], peer_id: [u8; 20], deadline: Instant, o: &Opts,
                             hp_tx: Option<mpsc::UnboundedSender<HpEv>>) -> Got {
     // have-none may only be sent to a peer that supports it, which we don't know yet when sending early
@@ -177,6 +193,7 @@ pub async fn session_after<S: Io>(mut s: S, ih: [u8; 20], reserved: [u8; 8], dea
     // once metadata is settled (got it or it can't come), we only linger for PEX / holepunch
     let mut linger_until: Option<Instant> = None;
     let mut hp_sent = 0usize;
+    let mut asked: Vec<SocketAddr> = vec![];
     loop {
         // with metadata in hand, the holepunch linger may outlive the job deadline (the job waits for it)
         let dl = match linger_until { Some(l) if g.info.is_some() => l, Some(l) => l.min(deadline), None => deadline.min(Instant::now() + o.idle) };
@@ -194,9 +211,13 @@ pub async fn session_after<S: Io>(mut s: S, ih: [u8; 20], reserved: [u8; 8], dea
             g.peer_hp = their_hp > 0;
             let their = mm.and_then(|x| x.get(b"ut_metadata")).and_then(|x| x.int()).unwrap_or(0);
             size = d.get(b"metadata_size").and_then(|x| x.int()).unwrap_or(0).max(0) as usize;
-            if their <= 0 || their > 255 || size == 0 || size > MAX_META {
+            if their <= 0 || their > 255 || size == 0 || size > MAX_META || o.no_meta {
                 g.fail = Some(Fail::NoMeta);
                 linger_until = Some(Instant::now() + o.pex_wait);
+                if let (Some(tx), Some(v), true) = (&hp_tx, &o.rescue, their_hp > 0) {
+                    linger_until = Some(Instant::now() + o.hp_wait);
+                    if !introduce(&mut s, their_hp, v.iter().copied(), o.hp_targets, &mut asked, tx).await { return g; }
+                }
                 continue;
             }
             let n = size.div_ceil(16384);
@@ -211,7 +232,14 @@ pub async fn session_after<S: Io>(mut s: S, ih: [u8; 20], reserved: [u8; 8], dea
                     let i = d.get(b"piece").and_then(|x| x.int()).unwrap_or(-1);
                     if i >= 0 && (i as usize) < pieces.len() { pieces[i as usize] = Some(m[2 + used..].to_vec()); }
                 }
-                Some(2) => { g.fail = Some(Fail::Reject); linger_until = Some(Instant::now() + o.pex_wait); }
+                Some(2) if g.fail.is_none() => {
+                    g.fail = Some(Fail::Reject);
+                    linger_until = Some(Instant::now() + o.pex_wait);
+                    if let (Some(tx), Some(v), true) = (&hp_tx, &o.rescue, their_hp > 0) {
+                        linger_until = Some(Instant::now() + o.hp_wait);
+                        if !introduce(&mut s, their_hp, v.iter().copied(), o.hp_targets, &mut asked, tx).await { return g; }
+                    }
+                }
                 _ => {}
             }
             if !pieces.is_empty() && pieces.iter().all(|p| p.is_some()) {
@@ -219,7 +247,7 @@ pub async fn session_after<S: Io>(mut s: S, ih: [u8; 20], reserved: [u8; 8], dea
                 let h: [u8; 20] = Sha1::digest(&data).into();
                 if data.len() != size || h != ih { g.fail = Some(Fail::Bad); return g; }
                 g.info = Some(data);
-                if hp_tx.is_none() || their_hp == 0 || o.hp_targets == 0 { return g; }
+                if hp_tx.is_none() || o.rescue.is_some() || their_hp == 0 || o.hp_targets == 0 { return g; }
                 linger_until = Some(Instant::now() + o.hp_wait);
             }
         } else if m[1] == OUR_PEX {
@@ -234,7 +262,13 @@ pub async fn session_after<S: Io>(mut s: S, ih: [u8; 20], reserved: [u8; 8], dea
             for (i, a) in compact6(added6).enumerate() {
                 g.pex.push((a, flags6.get(i).copied().unwrap_or(0)));
             }
-            if g.info.is_none() && g.fail.is_some() { return g; } // the PEX we lingered for
+            if g.info.is_none() && g.fail.is_some() { // the PEX we lingered for
+                let (Some(tx), Some(_), true) = (&hp_tx, &o.rescue, their_hp > 0) else { return g };
+                // it is connected to these; the ones flagged as holepunch-capable first
+                let mut v: Vec<(SocketAddr, u8)> = g.pex.clone();
+                v.sort_by_key(|x| x.1 & 0x08 == 0);
+                if !introduce(&mut s, their_hp, v.into_iter().map(|x| x.0), 2 * o.hp_targets, &mut asked, tx).await { return g; }
+            }
         } else if m[1] == OUR_HP {
             if let (Some(tx), Some((typ, a, err))) = (&hp_tx, hp_parse(&m[2..])) {
                 match typ {
@@ -245,7 +279,7 @@ pub async fn session_after<S: Io>(mut s: S, ih: [u8; 20], reserved: [u8; 8], dea
             }
         }
         // holepunch: after metadata, ask this peer to introduce us to PEX peers it marks as holepunch-capable
-        if g.info.is_some() && their_hp > 0 && hp_sent < o.hp_targets {
+        if g.info.is_some() && o.rescue.is_none() && their_hp > 0 && hp_sent < o.hp_targets {
             if let Some(tx) = &hp_tx {
                 let cands: Vec<SocketAddr> = g.pex.iter().filter(|(_, f)| f & 0x08 != 0).map(|(a, _)| *a).skip(hp_sent).take(o.hp_targets - hp_sent).collect();
                 for a in cands {

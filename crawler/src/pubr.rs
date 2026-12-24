@@ -312,10 +312,12 @@ fn snapshot(c: &Cfg, r2: &R2, mf: &[u8]) -> Result<(), String> {
     v.extend_from_slice(&ih);
     v.push(b'e');
     let ihs = hexs(&ih);
-    std::thread::spawn(move || match crate::dhtkv::put(&seed, b"", seq as i64, &v, 20) {
-        Ok((s, acks)) => log(&format!("dht: pointer seq {s} -> snapshot {ihs}, {acks} nodes stored it")),
-        Err(e) => log(&format!("dht: put failed: {e}")),
-    });
+    std::thread::spawn(move || for try_n in 0..5 { match crate::dhtkv::put(&seed, b"", seq as i64, &v, 20) {
+        // nobody stored it (the network is down or the DHT slow): again in a minute
+        Ok((_, 0)) if try_n < 4 => std::thread::sleep(std::time::Duration::from_secs(60)),
+        Ok((s, acks)) => { log(&format!("dht: pointer seq {s} -> snapshot {ihs}, {acks} nodes stored it")); break; }
+        Err(e) => { log(&format!("dht: put failed: {e}")); break; }
+    } });
     Ok(())
 }
 
@@ -435,10 +437,17 @@ fn save_done(log_path: &str, a: u64, b: u64) -> std::io::Result<()> {
     use std::io::{BufRead, Write};
     let mut f = std::fs::File::open(log_path)?;
     f.seek(SeekFrom::Start(a))?;
-    let r = std::io::BufReader::new(f.take(b - a));
+    let mut r = std::io::BufReader::new(f);
     let mut out = std::io::BufWriter::new(std::fs::OpenOptions::new().create(true).append(true).open(format!("{log_path}.done"))?);
-    for l in r.split(b'\n') {
-        let l = l?;
+    // every line that starts in [a, b]: a line begun before a was listed by the previous call
+    let mut pos = a;
+    let mut l = vec![];
+    if a > 0 { pos += r.read_until(b'\n', &mut l)? as u64; }
+    while pos <= b {
+        l.clear();
+        let n = r.read_until(b'\n', &mut l)?;
+        if n == 0 { break; }
+        pos += n as u64;
         // compact serde_json: "ih":"<40 hex>" (a quote inside a string value is always escaped)
         if let Some(i) = l.windows(6).position(|w| w == b"\"ih\":\"") {
             let s = i + 6;
@@ -483,11 +492,32 @@ fn trim_log(c: &Cfg, r2: &R2, st: &mut Value) {
     let upto = keep_from / (1 << 20) * (1 << 20);
     if upto > punched {
         // the crawler's dedup reads infohashes from the log at start: punched lines go to <log>.done first
-        if let Err(e) = save_done(&c.log, punched, upto + (64 << 10)) { log(&format!("log: done list: {e}")); return; }
+        if let Err(e) = save_done(&c.log, punched, upto) { log(&format!("log: done list: {e}")); return; }
         let r = std::process::Command::new("fallocate").args(["--punch-hole", "--offset", &punched.to_string(), "--length", &(upto - punched).to_string(), &c.log]).status();
         if matches!(r, Ok(s) if s.success()) {
             st["punched"] = json!(upto); save_state(c, st);
             log(&format!("log: freed bytes up to {} MB", upto >> 20));
         } else { log(&format!("log: punch failed: {r:?}")); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn done_list_has_every_hash_once() {
+        let p = std::env::temp_dir().join(format!("bdx-done-{}", std::process::id())).to_string_lossy().into_owned();
+        // lines of very different length, so cuts fall inside lines, also a line longer than several cuts
+        let log: String = (0..200).map(|i| format!("{{\"files\":\"{}\",\"ih\":\"{i:040x}\",\"name\":\"x\"}}\n", "f".repeat(if i == 90 { 5000 } else { i * 7 % 300 }))).collect();
+        std::fs::write(&p, &log).unwrap();
+        let _ = std::fs::remove_file(format!("{p}.done"));
+        let line = log.find('\n').unwrap() as u64 + 1; // a cut exactly at a line start
+        let mut cuts = vec![0, line];
+        while cuts.last().unwrap() + 1000 < log.len() as u64 { cuts.push(cuts.last().unwrap() + 1000); }
+        for w in cuts.windows(2) { super::save_done(&p, w[0], w[1]).unwrap(); }
+        let done = std::fs::read_to_string(format!("{p}.done")).unwrap();
+        let got: Vec<&str> = done.lines().collect();
+        assert!(got.len() >= 195);
+        for (i, l) in got.iter().enumerate() { assert_eq!(*l, format!("{i:040x}")); }
+        for f in [p.clone(), format!("{p}.done")] { let _ = std::fs::remove_file(f); }
     }
 }

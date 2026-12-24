@@ -24,6 +24,8 @@ DHT (BEP 5/51) ──► crawler ──► metadata (BEP 9) ──► publisher 
   same file across torrents) and known peers per torrent.
 - **Search client** (`client-rs/search`, Rust library): searches all segments in parallel, exact words first, typo pass
   only when needed; typical latency 0.1 s for exact queries, ~1 s with typos.
+- **Client** (`client-rs/bdx`, `bdx`): search files of every type, play them, download them with hash checks, browse a
+  torrent's files, or take the magnet link. Terminal UI, plain or JSON output.
 - **Player** (`client-rs/music`, `bdx-music` / `bdx-video`): terminal UI for music and video built on its own
   BitTorrent library (`client-rs/bt`): DHT, UDP trackers, PEX, holepunch, uTP, streaming reads, and one file
   downloaded from several swarms at once with byte-level proof that the copies match.
@@ -47,13 +49,16 @@ The index does not depend on one server (`dist/`, see [dist/README.md](dist/READ
 # crawler, publisher, collector and tools
 cd crawler && cargo build --release            # target/release/bdx-crawler
 
-# player (needs mpv at run time); installs bdx-music and bdx-video into ~/.local/bin
+# clients (playing needs mpv); installs bdx, bdx-music and bdx-video into ~/.local/bin
 client-rs/install.sh
 ```
 
 ## Run
 
 ```sh
+bdx "ubuntu 26.04"                   # search everything: terminal UI
+bdx -p --type books "linux bible"    # print results; --json, --sort size|peers, -k N
+bdx --get 1 --type books "linux bible"   # download the first result into ~/Downloads
 bdx-music "linkin park numb"         # search and play
 bdx-video "some movie 2019"          # films and series, mpv opens a window
 
@@ -75,6 +80,7 @@ scanning. `--dial-rate` caps new connections per second.
 | `crawler/` | DHT crawler, metadata fetcher, index builder and publisher, collector, mirror and DHT tools |
 | `client-rs/search` | search client library |
 | `client-rs/bt` | BitTorrent streaming library |
+| `client-rs/bdx` | `bdx`, search client for all file types |
 | `client-rs/music` | `bdx-music` / `bdx-video` terminal player |
 | `dist/ingest` | Cloudflare Worker that accepts metadata from crawlers |
 | `dist/serve.py`, `dist/seed.py`, `dist/p2p_check.py` | Range-capable static server and BitTorrent seeder for mirrors; end-to-end check of the peer-to-peer path |

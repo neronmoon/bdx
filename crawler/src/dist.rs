@@ -37,6 +37,29 @@ pub fn push_line(info: &[u8], via: &str, np: usize, pa: &[String]) -> String {
     json!({"info": b64().encode(info), "via": via, "np": np, "pa": pa, "t": now()}).to_string()
 }
 
+enum Batch { Lines(Vec<u8>), Wait, TooLong(u64) }
+
+/// Whole lines from `off`: up to 4 MB of them, or one longer line alone (metadata of a big torrent), up to MAX_LINE.
+fn next_batch(f: &mut std::fs::File, off: u64, len: u64) -> std::io::Result<Batch> {
+    f.seek(SeekFrom::Start(off))?;
+    let mut buf = vec![0u8; ((len - off) as usize).min(4 << 20)];
+    f.read_exact(&mut buf)?;
+    if let Some(end) = buf.iter().rposition(|&c| c == b'\n') { buf.truncate(end + 1); return Ok(Batch::Lines(buf)); }
+    let mut at = off + buf.len() as u64;
+    let mut n = buf.len() as u64;
+    while at < len {
+        let mut more = vec![0u8; ((len - at) as usize).min(1 << 20)];
+        f.read_exact(&mut more)?;
+        at += more.len() as u64;
+        let end = more.iter().position(|&c| c == b'\n');
+        let take = end.map_or(more.len(), |e| e + 1);
+        n += take as u64;
+        if n <= MAX_LINE { buf.extend_from_slice(&more[..take]); }
+        if end.is_some() { return Ok(if n <= MAX_LINE { Batch::Lines(buf) } else { Batch::TooLong(n) }); }
+    }
+    Ok(Batch::Wait)
+}
+
 /// Crawler side: every `secs` sends the new lines of the push file (gzipped, ≤ 4 MB raw per request) to `url`;
 /// the offset sent so far is kept in <path>.off, so nothing is lost across restarts. A fully sent file is truncated.
 pub fn pusher(path: String, url: String, secs: u64, w: Arc<Mutex<BufWriter<std::fs::File>>>) {
@@ -50,14 +73,18 @@ pub fn pusher(path: String, url: String, secs: u64, w: Arc<Mutex<BufWriter<std::
         let len = f.metadata().map(|m| m.len()).unwrap_or(0);
         if off > len { off = 0; }
         while off < len {
-            let mut buf = vec![0u8; ((len - off) as usize).min(4 << 20)];
-            if f.seek(SeekFrom::Start(off)).is_err() || f.read_exact(&mut buf).is_err() { break; }
-            let Some(end) = buf.iter().rposition(|&c| c == b'\n') else { break };
-            let body = &buf[..=end];
+            let Ok(buf) = next_batch(&mut f, off, len) else { break };
+            let body = match buf {
+                Batch::Lines(b) => b,
+                // the last line is still being written
+                Batch::Wait => break,
+                Batch::TooLong(n) => { log(&format!("push: skipped a record of {} MB", n >> 20)); off += n; let _ = std::fs::write(&offp, off.to_string()); continue; }
+            };
+            let body = &body[..];
             let n = body.iter().filter(|&&c| c == b'\n').count();
             match cl.post(&url).header("content-type", "application/gzip").body(gzip(body)).send() {
                 Ok(r) if r.status().is_success() => {
-                    off += end as u64 + 1;
+                    off += body.len() as u64;
                     let _ = std::fs::write(&offp, off.to_string());
                     log(&format!("push: {n} records sent: {}", r.text().unwrap_or_default().trim()));
                 }
@@ -196,19 +223,61 @@ pub fn collect(cc: CollectCfg) {
     let pc = cc.pc;
     std::thread::spawn(move || pubr::run(pc));
     let mut out = BufWriter::new(std::fs::OpenOptions::new().create(true).append(true).open(&log_path).expect("open log"));
-    let senders_path = format!("{log_path}.senders.json");
+    let known = std::cell::RefCell::new(known);
+    let ic = IngestCfg { bucket, prefix, incoming: cc.incoming, every: cc.every, filter_secs: cc.filter_secs, check: cc.check, ingest: cc.ingest, senders_path: format!("{log_path}.senders.json") };
+    ingest_loop(ic, &r2, |ih| known.borrow().contains(ih),
+        |fresh| {
+            let text: String = fresh.iter().flat_map(|(_, l)| [l.as_str(), "\n"]).collect();
+            let ok = append_all(&mut out, &text);
+            if ok { known.borrow_mut().extend(fresh.iter().map(|x| x.0)); }
+            ok
+        },
+        || {
+            let k = known.borrow();
+            let mut b = Bloom::new(k.len() + k.len() / 4);
+            for ih in k.iter() { b.add(ih); }
+            (b, k.len())
+        });
+}
+
+/// Appends text to a log as a whole: on an error (disk full) the file is cut back, so a later try does not repeat lines.
+pub fn append_all(w: &mut BufWriter<std::fs::File>, text: &str) -> bool {
+    if w.flush().is_err() { return false; }
+    let f = w.get_mut();
+    let Ok(len) = f.metadata().map(|m| m.len()) else { return false };
+    if f.write_all(text.as_bytes()).is_ok() { return true; }
+    let _ = f.set_len(len);
+    false
+}
+
+/// A crawler sends at most 4 MB of records per batch (pusher); the collector shares its memory with a crawler, so
+/// a gzip bomb must not get far.
+const MAX_BATCH: usize = 16 << 20;
+/// Longest record sent: the collector and the ingest Worker take up to 16 MB.
+const MAX_LINE: u64 = 15 << 20;
+
+pub struct IngestCfg {
+    pub bucket: String, pub prefix: String, pub incoming: String, pub every: u64, pub filter_secs: u64,
+    pub check: bool, pub ingest: bool, pub senders_path: String,
+}
+
+/// Reads batches pushed by other crawlers, for ever: checks them, hands new torrents to `accept` (which writes them to
+/// the metadata log; false = not written, the batch stays), and publishes the filter of known infohashes.
+pub fn ingest_loop(cc: IngestCfg, r2: &R2, known: impl Fn(&[u8; 20]) -> bool, mut accept: impl FnMut(&[([u8; 20], String)]) -> bool, bloom: impl Fn() -> (Bloom, usize)) {
+    let (bucket, prefix) = (cc.bucket.clone(), cc.prefix.clone());
+    let senders_path = cc.senders_path.clone();
     let mut senders = load_senders(&senders_path);
     let mut last_filter: Option<Instant> = None;
     let mut known_at_filter = usize::MAX;
     loop {
-        if last_filter.map_or(true, |t| t.elapsed().as_secs() >= cc.filter_secs) && known.len() != known_at_filter {
-            let mut b = Bloom::new(known.len() + known.len() / 4);
-            for ih in &known { b.add(ih); }
+        if last_filter.map_or(true, |t| t.elapsed().as_secs() >= cc.filter_secs) {
+            let (b, n) = bloom();
             let bytes = b.to_bytes();
+            if n == known_at_filter { last_filter = Some(Instant::now()); } else {
             match r2.put(&bucket, &format!("{prefix}/filter.bin"), bytes.clone(), "application/octet-stream", "public, max-age=300") {
-                Ok(()) => { log(&format!("filter: {} infohashes, {} KB", known.len(), bytes.len() >> 10)); last_filter = Some(Instant::now()); known_at_filter = known.len(); }
+                Ok(()) => { log(&format!("filter: {n} infohashes, {} KB", bytes.len() >> 10)); last_filter = Some(Instant::now()); known_at_filter = n; }
                 Err(e) => log(&format!("filter: {e}")),
-            }
+            } }
         }
         if cc.ingest {
             match r2.list(&bucket, &cc.incoming) {
@@ -229,13 +298,13 @@ pub fn collect(cc: CollectCfg) {
                         let mut fresh: Vec<([u8; 20], String)> = vec![];
                         let mut inbatch: HashSet<[u8; 20]> = HashSet::new();
                         // a body that does not unpack is as bad as a batch of bad records
-                        let raw = gunzip(&body, 256 << 20).unwrap_or_else(|| { bad += 20; vec![] });
+                        let raw = gunzip(&body, MAX_BATCH).unwrap_or_else(|| { bad += 20; vec![] });
                         for l in raw.split(|&c| c == b'\n').filter(|l| !l.is_empty()) {
                             let Ok(r) = serde_json::from_slice::<Value>(l) else { bad += 1; continue };
                             let Some(info) = r["info"].as_str().and_then(|s| b64().decode(s).ok()) else { bad += 1; continue };
                             // the infohash is computed here, never taken from the record
                             let ih = sha1(&info);
-                            if known.contains(&ih) || inbatch.contains(&ih) { dup += 1; continue; }
+                            if known(&ih) || inbatch.contains(&ih) { dup += 1; continue; }
                             let pa: Vec<String> = r["pa"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).filter(|s| s.parse::<std::net::SocketAddr>().is_ok()).map(String::from).collect()).unwrap_or_default();
                             match meta_line(&ih, &info, r["via"].as_str().unwrap_or("push"), r["np"].as_u64().unwrap_or(0), &pa, r["t"].as_u64().unwrap_or(now()).min(now())) {
                                 Some(line) => { inbatch.insert(ih); fresh.push((ih, line)); }
@@ -254,20 +323,76 @@ pub fn collect(cc: CollectCfg) {
                             Verdict::Reject => log(&format!("{line}: refused")),
                             Verdict::Ban => log(&format!("{line}: refused, sender banned for {} h", BAN_SECS / 3600)),
                             Verdict::Accept => {
-                                for (ih, l) in &fresh { let _ = writeln!(out, "{l}"); known.insert(*ih); }
+                                if !accept(&fresh) { log(&format!("{line}: could not be written, kept for later")); break; }
                                 log(&line);
                             }
                         }
                         save_senders(&senders_path, &senders);
-                        if out.flush().is_ok() {
-                            match r2.delete(&bucket, &k) { Ok(_) => {}, Err(e) => log(&format!("delete {k}: {e}")) }
-                        }
+                        match r2.delete(&bucket, &k) { Ok(_) => {}, Err(e) => log(&format!("delete {k}: {e}")) }
                     }
                 }
             }
         }
         std::thread::sleep(Duration::from_secs(cc.every));
     }
+}
+
+/// Filter of every infohash in <log>.done and in the log after its freed (hole-punched) head, streamed: no set in memory.
+pub fn log_bloom(log_path: &str, punched: u64) -> (Bloom, usize) {
+    let done = format!("{log_path}.done");
+    let len = |p: &str| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+    // 41 bytes a line in .done; a log line is never under 100 bytes
+    let cap = len(&done) / 41 + len(log_path).saturating_sub(punched) / 100;
+    let mut b = Bloom::new(cap as usize);
+    let mut n = 0;
+    for (p, from) in [(done.as_str(), 0), (log_path, punched)] {
+        let Ok(mut f) = std::fs::File::open(p) else { continue };
+        if std::io::Seek::seek(&mut f, std::io::SeekFrom::Start(from)).is_err() { continue; }
+        for l in std::io::BufReader::new(f).split(b'\n').map_while(Result::ok) {
+            let h = match l.windows(6).position(|w| w == b"\"ih\":\"") { Some(i) => l.get(i + 6..i + 46), None => l.get(..40) };
+            if let Some(ih) = h.and_then(|h| std::str::from_utf8(h).ok()).and_then(unhex::<20>) { b.add(&ih); n += 1; }
+        }
+    }
+    (b, n)
+}
+
+/// Torrents for segments published before --torrents: downloads each one listed in the manifest without a btih, writes
+/// its files.json (sizes and hashes) and t/<btih>.torrent. Prints "<segment id> <btih>" lines for the publisher's state.
+pub fn backfill_torrents(bucket: &str, prefix: &str, mirrors: &[String], tmp: &str) -> Result<(), String> {
+    let r2 = R2::from_env().ok_or("R2_* not set")?;
+    let (st, mf) = r2.get(bucket, &format!("{prefix}/manifest.json"))?;
+    if st != 200 { return Err(format!("manifest: HTTP {st}")); }
+    let mf: Value = serde_json::from_slice(&mf).map_err(|e| e.to_string())?;
+    for s in mf["segments"].as_array().into_iter().flatten() {
+        let Some(id) = s["id"].as_str().filter(|_| !s["btih"].is_string()) else { continue };
+        let dir = format!("{tmp}/{id}");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let mut names: Vec<String> = vec![];
+        for (k, size) in r2.list(bucket, &format!("{prefix}/{id}/"))? {
+            let n = k.rsplit('/').next().unwrap_or("").to_string();
+            if n.is_empty() || n == "files.json" { continue; }
+            let (st, b) = r2.get(bucket, &k)?;
+            if st != 200 || b.len() as u64 != size { return Err(format!("{k}: HTTP {st}, {} of {size} bytes", b.len())); }
+            std::fs::write(format!("{dir}/{n}"), b).map_err(|e| e.to_string())?;
+            names.push(n);
+        }
+        // merged away since the manifest was read
+        if !names.iter().any(|n| n == "root.json") { let _ = std::fs::remove_dir_all(&dir); continue; }
+        names.sort();
+        let list: Vec<Value> = names.iter().map(|n| { let b = std::fs::read(format!("{dir}/{n}")).unwrap_or_default(); json!([n, b.len(), sha256_hex(&b)]) }).collect();
+        let fj = serde_json::to_vec(&list).unwrap();
+        std::fs::write(format!("{dir}/files.json"), &fj).map_err(|e| e.to_string())?;
+        names.push("files.json".into());
+        names.sort();
+        let (t, ih) = crate::torrent::make(&dir, id, &names, 1 << 18, mirrors, false).map_err(|e| e.to_string())?;
+        let cache = "public, max-age=31536000, immutable";
+        r2.put(bucket, &format!("{prefix}/{id}/files.json"), fj, "application/json", cache)?;
+        r2.put(bucket, &format!("{prefix}/t/{}.torrent", hex(&ih)), t, "application/x-bittorrent", cache)?;
+        println!("{id} {}", hex(&ih));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    Ok(())
 }
 
 /// Verifies a signed manifest against the expected key; returns the signed content.
@@ -430,6 +555,25 @@ pub fn magnets(from: &str, pk: Option<[u8; 32]>) -> Result<Vec<String>, String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn long_lines_do_not_stop_the_queue() {
+        let p = std::env::temp_dir().join(format!("bdx-push-{}", std::process::id()));
+        let mut t = b"a\nb\n".to_vec();
+        t.extend(vec![b'x'; 5 << 20]); t.push(b'\n');       // over one batch: goes alone
+        t.extend(vec![b'y'; 16 << 20]); t.push(b'\n');      // over MAX_LINE: skipped
+        t.extend(b"c\npart");
+        std::fs::write(&p, &t).unwrap();
+        let (mut f, len, mut off, mut got) = (std::fs::File::open(&p).unwrap(), t.len() as u64, 0u64, vec![]);
+        loop {
+            match next_batch(&mut f, off, len).unwrap() {
+                Batch::Lines(b) => { off += b.len() as u64; got.push(b.len()) }
+                Batch::TooLong(n) => { off += n; got.push(0) }
+                Batch::Wait => break,
+            }
+        }
+        let _ = std::fs::remove_file(&p);
+        assert_eq!(got, [4, (5 << 20) + 1, 0, 2]);
+    }
     #[test]
     fn sender_verdicts() {
         // honest: most samples alive

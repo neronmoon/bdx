@@ -1,0 +1,17 @@
+[package]
+name = "bdx"
+version = "0.1.0"
+edition = "2021"
+description = "Search every file in public torrents: play, download or copy a magnet link"
+
+[[bin]]
+name = "bdx"
+path = "src/main.rs"
+
+[dependencies]
+bdx-bt = { path = "../bt" }
+bdx-search = { path = "../search" }
+anyhow = "1"
+tokio = { version = "1", features = ["full"] }
+ratatui = "0.29"
+serde_json = "1"

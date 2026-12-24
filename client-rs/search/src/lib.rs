@@ -17,6 +17,8 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const BASE: &str = "https://bdx.balc.one/live";
+/// Key of the publisher of BASE: its manifest must be signed with it, and it finds the index in the DHT.
+pub const BASE_KEY: &str = "25ffabeb478c7bd86aecfdcaefebde1aae5a4d01f65b6a648d46a6221f687e3f";
 /// Torrents kept per result (across segments).
 const MAX_REFS: usize = 32;
 /// Full exact matches that make the typo pass unnecessary (see Index::search).
@@ -95,7 +97,10 @@ pub fn feeds(base: &str) -> Result<Vec<Feed>> {
         Ok(p) if !p.is_empty() => Some(std::fs::read_to_string(&p)?),
         _ => std::env::var("HOME").ok().and_then(|h| std::fs::read_to_string(format!("{h}/.config/bdx/feeds.json")).ok()),
     };
-    let Some(txt) = txt else { return Ok(vec![Feed { name: "default".into(), mirrors: vec![base.to_string()], pubkey: None, p2p: false, peers: vec![] }]) };
+    let Some(txt) = txt else {
+        let pubkey = if base.trim_end_matches('/') == BASE { unhex32(BASE_KEY) } else { None };
+        return Ok(vec![Feed { name: "default".into(), mirrors: vec![base.to_string()], p2p: pubkey.is_some(), pubkey, peers: vec![] }]);
+    };
     let v: Value = serde_json::from_str(&txt)?;
     v.as_array().ok_or_else(|| anyhow!("feeds: a JSON list expected"))?.iter().enumerate().map(|(i, f)| {
         let mirrors: Vec<String> = f["mirrors"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).map(|s| s.trim_end_matches('/').to_string()).collect()).unwrap_or_default();
@@ -179,14 +184,14 @@ impl Index {
             eprintln!("bdx: feed {} left out: {err}", f.name);
             Ok(None)
         })?;
-        let mut jobs: Vec<(String, Vec<String>, String, Option<p2p::Swarm>)> = vec![];
+        let mut jobs: Vec<(String, Vec<String>, String, Option<p2p::Swarm>, bool)> = vec![];
         let mut btihs = std::collections::HashSet::new();
         let mut seen = std::collections::HashSet::new();
         let mut info = vec![];
         let mut segs_all = vec![];
         let (mut ntor, mut ndocs, mut updated) = (0u64, 0u64, 0u64);
         for (f, g) in feeds.iter().zip(&got) {
-            let Some((mf, ok, order, swarm)) = g else { continue };
+            let Some((mf, ok, order, over)) = g else { continue };
             let segs = mf["segments"].as_array().ok_or_else(|| anyhow!("{}: manifest without segments", f.name))?;
             let canon = mf["path"].as_str().unwrap_or("").to_string();
             let mut n = 0;
@@ -200,21 +205,21 @@ impl Index {
                 let seg = bih(&s["btih"]);
                 btihs.extend(seg);
                 let swarm = (f.p2p && seg.is_some()).then(|| p2p::Swarm { seg, dicts, peers: f.peers.clone() });
-                jobs.push((id, order.clone(), canon.clone(), swarm));
+                jobs.push((id, order.clone(), canon.clone(), swarm, !over));
                 segs_all.push(s.clone());
                 ntor += s["ntorrents"].as_u64().unwrap_or(0);
                 ndocs += s["ndocs"].as_u64().unwrap_or(0);
                 n += 1;
             }
             updated = updated.max(mf["updated"].as_u64().unwrap_or(0));
-            info.push((f.name.clone(), if *swarm { "BitTorrent".into() } else { order[0].clone() }, n, *ok));
+            info.push((f.name.clone(), if *over { "BitTorrent".into() } else { order[0].clone() }, n, *ok));
             // dictionaries with their hashes (signed feeds list them)
             for d in mf["dicts"].as_array().cloned().unwrap_or_default() {
                 if let (Some(n), Some(h)) = (d[0].as_str(), d[1].as_str()) { DICT_SHA.lock().unwrap().insert(n.to_string(), h.to_string()); }
             }
         }
-        let cls = http::par_map(&jobs, jobs.len().max(1), |(id, mirrors, canon, swarm)| {
-            let rem = Remote::mirrors(agent.clone(), mirrors, id, canon, 12)?.with_swarm(swarm.clone());
+        let cls = http::par_map(&jobs, jobs.len().max(1), |(id, mirrors, canon, swarm, up)| {
+            let rem = Remote::mirrors(agent.clone(), mirrors, id, canon, 12)?.with_swarm(swarm.clone(), *up);
             let mut sha: HashMap<String, String> = DICT_SHA.lock().unwrap().clone();
             // content-addressed segment: files.json must hash to the id, and root.json to its entry there
             if let Some(h) = id.strip_prefix('c') {

@@ -7,7 +7,8 @@
    only rate-limits (per IP), size-limits and stores the batch in R2 under `incoming/<prefix>/`; the sender's IP is kept
    as a salted hash in the object name. The collector (`bdx-crawler collect`) reads the batches, **computes each
    infohash as sha1 of the info dictionary**, parses it, drops duplicates and appends new torrents to its metadata log,
-   which the publisher turns into segments. Infohashes cannot be forged this way, but torrents can be made up, so the
+   which the publisher turns into segments. A crawler that publishes can do the same itself with `--ingest <incoming prefix>`:
+   one process crawls, takes other crawlers' batches and publishes. Infohashes cannot be forged this way, but torrents can be made up, so the
    collector also **samples every batch for live peers in the DHT** (12 torrents while a sender is new, 3 later; a node
    that names peers for a decoy infohash too is not believed). A batch with too few live torrents is refused; a sender
    with over 20% malformed records or under 50% live samples is banned for 24 h (`<meta>.senders.json`). If the DHT does
@@ -23,12 +24,12 @@
 3. **Several publishers.** The client reads feeds from `$BDX_FEEDS` (JSON or a path) or `~/.config/bdx/feeds.json`:
    `[{"name": "...", "mirrors": ["https://host/prefix"], "pubkey": "<64 hex>"}]`. It searches the segments of all feeds
    at once, reads a segment shared by two feeds once, and leaves out a feed with a bad signature. Without the file it
-   uses the default index, unchecked.
+   uses the default index, whose key is built into the client.
 4. **Peer-to-peer.** With `--torrents 1` every segment is also a torrent (`<prefix>/t/<btih>.torrent`, web seeds = the
    mirrors, btih listed in the manifest). With `--snap-secs N` a manifest snapshot (`snap/<seq>.json`) is published as a
    torrent every N seconds and the publisher's key stores `{"ih": <snapshot infohash>}` as a BEP 44/46 mutable item in
    the DHT. `bdx-crawler dht-get --pubkey <key>` finds it without any server. The dictionaries are a torrent too
-   (`dicts_btih` in the manifest).
+   (`dicts_btih` in the manifest). `bdx-crawler backfill-torrents` adds torrents to segments published without them.
    **The client reads the index over BitTorrent itself** when every mirror of a feed with a key fails, or when the feed
    has no mirrors: DHT pointer → snapshot → only the pieces of the segments a search touches, each checked by SHA-1,
    cached in `~/.cache/bdx/index`. Feed options: `"p2p": false` turns it off, `"peers": ["ip:port"]` adds known seeders.
@@ -52,7 +53,7 @@ python3 dist/p2p_check.py bdx-crawler <pubkey> https://<host>/<prefix> mirror/  
 ```
 
 Ingest Worker: `cd dist/ingest && npx wrangler deploy`, then `npx wrangler secret put SALT`; set `INCOMING` in
-`wrangler.toml` to the collector's `--incoming` prefix. All publisher options are off by default.
+`wrangler.toml` to the collector's `--incoming` (or the crawler's `--ingest`) prefix. All publisher options are off by default.
 
 ## Verified (2026-12-24)
 
@@ -70,6 +71,14 @@ Ingest Worker: `cd dist/ingest && npx wrangler deploy`, then `npx wrangler secre
 | 13 batches: honest, made-up, malformed, mixed, a trusted sender turning bad | all 278 honest torrents published, no made-up one; 3 senders banned |
 | Search with no HTTP mirror (DHT pointer, then a local seeder) | same results as over HTTP; open 3 s, search 10–290 ms |
 | Search with a dead mirror | falls back to BitTorrent, open 6.5 s |
+
+The default index (https://bdx.balc.one/live) runs in this mode: signed manifest, a torrent for every segment, a DHT
+pointer, and batches from other crawlers taken by the crawler itself. To contribute:
+
+```sh
+bdx-crawler --duration 86400 --pps 600 --dial-rate 80 --meta-conc 150 --out ih.tsv --meta-out meta.jsonl \
+  --push https://bdx-ingest.krasnoperov-vital.workers.dev/push --filter https://bdx.balc.one/live/filter.bin
+```
 
 ## Limits
 

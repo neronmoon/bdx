@@ -28,6 +28,7 @@
 //!        [--nodes data/crawl/nodes.txt] [--near 8] [--near-prio 0] [--utp 1] [--pex 0] [--mse 1] [--par 4] [--hp 0.0]
 //!        [--wt wss://tracker --wt-sample 0.05 --wt-offers 3] [--dial-rate 0] [--ipv6 auto]
 //!        [--trap-port 0 --trap-share 0.2 --trap-conc 2000 --trap-cap 300000 --trap-in-max 300 --ann-max 500 --ann-empty 0] [--mem-mb 700]
+//!        [--dedup-only 1]   (remove repeats from the queues of --queue-dir and exit)
 //!        bdx-crawler probe --ih HEX --peers ip:port,... [--utp 1] [--pex 1] [--hp 1] [--fetch-secs 10]
 //!                          [--wt ws://127.0.0.1:PORT --wt-local 1]
 //!        bdx-crawler replay --jobs FILE [--conc 300] [feature flags]   (FILE from --jobs-out)
@@ -98,13 +99,14 @@ const S_DONE: u8 = 4;
 const S_RETRY: u8 = 5;
 
 /// What we know about one infohash, packed in 32 bits: which nodes showed it (a bit per IP hash,
-/// popcount ~ distinct nodes), state, failed attempts, demand (incoming get_peers seen).
+/// popcount ~ distinct nodes), state, failed attempts, demand (incoming get_peers seen), refresh cycle flag,
+/// qp: the lookup queue bucket that holds its valid copy (while st is S_QUEUED).
 #[derive(Default, Clone, Copy)]
-struct Ent { mask: u32, st: u8, tries: u8, dem: u8, rf: bool }
+struct Ent { mask: u32, st: u8, tries: u8, dem: u8, rf: bool, qp: u8 }
 
 impl Ent {
-    fn pack(&self) -> u32 { (self.mask & 0xffff) | (self.st as u32 & 7) << 16 | (self.tries.min(15) as u32) << 19 | (self.dem.min(3) as u32) << 23 | (self.rf as u32) << 25 }
-    fn unpack(v: u32) -> Ent { Ent { mask: v & 0xffff, st: ((v >> 16) & 7) as u8, tries: ((v >> 19) & 15) as u8, dem: ((v >> 23) & 3) as u8, rf: (v >> 25) & 1 == 1 } }
+    fn pack(&self) -> u32 { (self.mask & 0xffff) | (self.st as u32 & 7) << 16 | (self.tries.min(15) as u32) << 19 | (self.dem.min(3) as u32) << 23 | (self.rf as u32) << 25 | (self.qp as u32 & 31) << 26 }
+    fn unpack(v: u32) -> Ent { Ent { mask: v & 0xffff, st: ((v >> 16) & 7) as u8, tries: ((v >> 19) & 15) as u8, dem: ((v >> 23) & 3) as u8, rf: (v >> 25) & 1 == 1, qp: ((v >> 26) & 31) as u8 } }
 }
 
 fn ent(st: &State, ih: &[u8; 20]) -> Option<Ent> { st.tr.get(store::key(ih)).map(Ent::unpack) }
@@ -184,6 +186,58 @@ fn dec_job(b: &[u8]) -> Option<([u8; 20], Vec<SocketAddr>)> {
     while i < b.len() { ps.push(get_addr(b, &mut i)?); }
     Some((ih, ps))
 }
+
+/// Queue item checks (store::Valid): the exact layout each writer makes, so garbage in a file is recognized.
+fn ok_lk(b: &[u8]) -> bool { dec_lk(b).is_some_and(|(_, o, d, ex)| b.len() == 22 + o.iter().map(addr_len).sum::<usize>() + ex.iter().map(|(_, a)| 20 + addr_len(a)).sum::<usize>() && b[20] <= 3 && !d) }
+fn ok_job(b: &[u8]) -> bool { b.len() > 20 && dec_job(b).is_some() }
+fn ok_due(b: &[u8]) -> bool { b.get(..8).is_some_and(|t| (1_700_000_000..now_s() + 30 * 86400).contains(&u64::from_le_bytes(t.try_into().unwrap()))) }
+fn ok_retry(b: &[u8]) -> bool { b.len() == 29 && ok_due(b) }
+fn ok_refresh(b: &[u8]) -> bool {
+    if b.len() < 37 || !ok_due(b) { return false; }
+    let mut i = 37;
+    (0..b[36]).all(|_| get_addr(b, &mut i).is_some()) && i == b.len()
+}
+fn addr_len(a: &SocketAddr) -> usize { if a.is_ipv4() { 7 } else { 19 } }
+
+/// Start: the queues are the source of truth for what waits where. Every queue is read once, each infohash keeps one
+/// place (its state goes into the map, so a new sighting does not queue it again), repeats are removed from disk.
+/// Order of preference: metadata job, lookup someone asked for, waiting retry, plain lookup.
+fn restore(st: &mut State, metaq: &mut store::DiskPq) {
+    let t = Instant::now();
+    let State { tr, lkq, retry, refresh, relk, .. } = st;
+    let mut claim = |ih: &[u8], f: &dyn Fn(&mut Ent) -> bool| -> bool {
+        let k = store::key(ih.try_into().unwrap());
+        let mut e = tr.get(k).map(Ent::unpack).unwrap_or_default();
+        let ok = f(&mut e);
+        if ok { tr.set(k, e.pack()); }
+        ok
+    };
+    let free = |e: &mut Ent, s: u8| { let ok = e.st == S_NONE; if ok { e.st = s; } ok };
+    let (mut gm, mut gl, mut gr, mut gf) = (store::Gc::default(), store::Gc::default(), store::Gc::default(), store::Gc::default());
+    // bucket 31 last: its express copies carry a single peer, the first copy has them all
+    for p in (0..31).rev().chain([31]) { gm += metaq.compact(p, |it| claim(&it[..20], &|e| free(e, S_META))); }
+    let mut look = |claim: &mut dyn FnMut(&[u8], &dyn Fn(&mut Ent) -> bool) -> bool, r: std::ops::Range<usize>| for p in r.rev() {
+        gl += lkq.compact(p, |it| claim(&it[..20], &|e| { let ok = free(e, S_QUEUED); if ok { e.qp = p as u8; } ok }));
+    };
+    look(&mut claim, 8..store::NPRIO);
+    for q in retry.iter_mut().rev() { gr += q.compact(|it| claim(&it[8..28], &|e| { let ok = free(e, S_RETRY); if ok { e.tries = it[28].min(15); } ok })); }
+    look(&mut claim, 0..8);
+    let rf = |e: &mut Ent| !std::mem::replace(&mut e.rf, true);
+    for q in refresh.iter_mut() { gf += q.compact(|it| claim(&it[8..28], &rf)); }
+    gf += relk.compact(|it| claim(it, &rf));
+    for (n, g) in [("metadata", gm), ("lookup", gl), ("retry", gr), ("refresh", gf)] {
+        eprintln!("dedup {n}: {} of {} items kept, {} garbage bytes", g.kept, g.total, g.garbage);
+    }
+    eprintln!("dedup queues: {:.1}s", t.elapsed().as_secs_f64());
+}
+
+/// Queues a lookup: the copy in bucket p is now the valid one, a copy in another bucket is skipped when it comes up.
+fn enqueue(st: &mut State, e: &mut Ent, ih: &[u8; 20], p: usize, origin: Option<SocketAddr>) {
+    e.st = S_QUEUED;
+    e.qp = p as u8;
+    st.lkq.push(p, enc_lk(ih, origin, false, &[]));
+}
+
 /// a get_peers query not answered within this counts as lost (the lookup moves on without it)
 const Q_TIMEOUT: Duration = Duration::from_millis(1500);
 /// a refresh waits this long for the remembered nodes
@@ -287,7 +341,11 @@ struct State {
 
 #[derive(Default)]
 struct Stats {
+    /// repeated copies skipped when popped from the lookup queue
+    lk_stale: AtomicU64,
     filtered: AtomicU64,
+    /// torrents taken from other crawlers' batches
+    ingested: AtomicU64,
     sent: AtomicU64,
     resp: AtomicU64,
     samples: AtomicU64,
@@ -509,17 +567,16 @@ fn sight(st: &mut State, stats: &Stats, ih: &[u8], src: &str, from: SocketAddr, 
         e.st = S_DONE;
         stats.filtered.fetch_add(1, Relaxed);
     }
-    let before = prio(&e);
     e.mask |= ip_bit(&from);
     if src == "g" { e.dem = e.dem.saturating_add(1); }
     let p = prio(&e);
     let origin = if src == "s" { Some(from) } else { None };
     match e.st {
-        S_NONE => { e.st = S_QUEUED; st.lkq.push(p, enc_lk(&k, origin, false, &[])); }
-        // already queued: queue again higher (the lower copy is skipped when it comes up)
-        S_QUEUED if p > before => { st.lkq.push(p, enc_lk(&k, origin, false, &[])); stats.lk_bumped.fetch_add(1, Relaxed); }
+        S_NONE => enqueue(st, &mut e, &k, p, origin),
+        // already queued: a second copy only for a priority twice as high (1, 2, 4, 8, 16), not for every new node
+        S_QUEUED if p >= (2 * e.qp as usize).max(1) => { enqueue(st, &mut e, &k, p, origin); stats.lk_bumped.fetch_add(1, Relaxed); }
         // waiting for a retry but someone wants it now: don't wait
-        S_RETRY if src == "g" => { e.st = S_QUEUED; st.lkq.push(p, enc_lk(&k, None, false, &[])); stats.retry_now.fetch_add(1, Relaxed); }
+        S_RETRY if src == "g" => { enqueue(st, &mut e, &k, p, None); stats.retry_now.fetch_add(1, Relaxed); }
         _ => {}
     }
     put(st, &k, e);
@@ -552,11 +609,10 @@ fn due_retries(st: &mut State, stats: &Stats) {
             if it.len() < 29 { continue; }
             let ih: [u8; 20] = it[8..28].try_into().unwrap();
             let mut e = ent(st, &ih).unwrap_or_default();
-            // S_NONE: state from an earlier run (the map is rebuilt from the logs on start)
-            if e.st == S_RETRY || e.st == S_NONE {
-                if e.st == S_NONE { e.tries = it[28]; }
-                e.st = S_QUEUED;
-                st.lkq.push(prio(&e), enc_lk(&ih, None, false, &[]));
+            // another number of tries: a stale copy, the hash was looked up on demand and failed again since
+            if e.st == S_RETRY && e.tries == it[28].min(15) {
+                let p = prio(&e);
+                enqueue(st, &mut e, &ih, p, None);
                 put(st, &ih, e);
                 stats.retry_run.fetch_add(1, Relaxed);
             }
@@ -608,7 +664,11 @@ fn start_refresh(st: &mut State, stats: &Stats, it: &[u8]) {
     let mut i = 37;
     let mut addrs = vec![];
     for _ in 0..it[36] { match get_addr(it, &mut i) { Some(a) => addrs.push(a), None => break } }
-    if st.lookups.contains_key(&ih) { return; }
+    if st.lookups.contains_key(&ih) {
+        // looked up right now: that lookup puts it back on the cycle
+        if let Some(mut e) = ent(st, &ih) { e.rf = false; put(st, &ih, e); }
+        return;
+    }
     if addrs.is_empty() || now_s().saturating_sub(t_full) > HOLDERS_MAX_AGE / st.rf_div { start_full(st, stats, ih, None, &[], true); return; }
     let now = Instant::now();
     let mut l = new_lookup(Kind::Refresh, None);
@@ -1066,6 +1126,10 @@ fn dist_tools(a: Args, sc: &str) {
         }
         // alive --ih HEX: does the DHT know a peer of it
         "alive" => println!("{:?}", dhtkv::alive(&dist::unhex::<20>(&a.get("--ih", "")).expect("--ih: 40 hex"), a.num("--secs", "10"))),
+        "backfill-torrents" => {
+            let m: Vec<String> = a.get("--mirrors", "").split(',').filter(|s| !s.is_empty()).map(|s| format!("{}/", s.trim_end_matches('/'))).collect();
+            if let Err(e) = dist::backfill_torrents(&a.get("--pub-bucket", ""), &a.get("--pub-prefix", "live"), &m, &a.get("--tmp", "backfill")) { eprintln!("backfill-torrents: {e}"); std::process::exit(1); }
+        }
         "keygen" => match dist::keygen(&a.get("--out", "bdx.key")) {
             Ok(pk) => println!("{pk}"),
             Err(e) => { eprintln!("keygen: {e}"); std::process::exit(1); }
@@ -1106,7 +1170,7 @@ async fn main() {
         let pc = pub_cfg(&a, a.get("--meta-out", "meta.jsonl"), a.get("--pub-dir", "pub"));
         return tokio::task::spawn_blocking(move || pubr::run(pc)).await.unwrap();
     }
-    if let Some(sc) = raw.get(1).filter(|s| ["collect", "mirror", "magnets", "alive", "keygen", "dht-get", "dht-put", "backfill-files"].contains(&s.as_str())).cloned() {
+    if let Some(sc) = raw.get(1).filter(|s| ["collect", "mirror", "magnets", "alive", "backfill-torrents", "keygen", "dht-get", "dht-put", "backfill-files"].contains(&s.as_str())).cloned() {
         return tokio::task::spawn_blocking(move || dist_tools(Args(raw), &sc)).await.unwrap();
     }
     if raw.get(1).map(|s| s.as_str()) == Some("probe") { return probe(Args(raw)).await; }
@@ -1169,17 +1233,17 @@ async fn main() {
     let ctx = make_ctx(&args, false).await;
     let (launch_tx, mut launch_rx) = mpsc::unbounded_channel::<([u8; 20], Vec<SocketAddr>)>();
     let st = Arc::new(Mutex::new(State {
-        queue: VecDeque::new(), lkq: store::DiskPq::open(&qdir, "lookup", MEM_LK), gp_out: VecDeque::new(), requery: VecDeque::new(), pending: HashMap::new(),
+        queue: VecDeque::new(), lkq: store::DiskPq::open(&qdir, "lookup", MEM_LK, ok_lk), gp_out: VecDeque::new(), requery: VecDeque::new(), pending: HashMap::new(),
         lookups: HashMap::new(), timers: BinaryHeap::new(), ids: BTreeMap::new(),
         next_tid: 0, seen: HashSet::new(), fn_tried: HashSet::new(), responded: HashSet::new(), good: vec![],
         bep51: HashSet::new(), tr: store::Track::new(1 << 20),
-        retry: (0..RETRY_SECS.len()).map(|i| store::DiskFifo::open(&qdir.join(format!("retry{i}")), MEM_RETRY, store::Order::Fifo)).collect(),
+        retry: (0..RETRY_SECS.len()).map(|i| store::DiskFifo::open(&qdir.join(format!("retry{i}")), MEM_RETRY, store::Order::Fifo, ok_retry)).collect(),
         out: BufWriter::new(OpenOptions::new().create(true).append(true).open(&out_path).expect("open out")),
         near, launch: launch_tx,
         ann_hi: VecDeque::new(), ann_out: VecDeque::new(), trap: None, ann_empty: args.get("--ann-empty", "0") == "1",
         alpha: args.num("--alpha", "6"), lk_budget: args.num("--lk-budget", "60"),
-        refresh: (0..REFRESH_SECS.len()).map(|i| store::DiskFifo::open(&qdir.join(format!("refresh{i}")), MEM_REFRESH, store::Order::Fifo)).collect(),
-        relk: store::DiskFifo::open(&qdir.join("relookup"), MEM_REFRESH, store::Order::Fifo),
+        refresh: (0..REFRESH_SECS.len()).map(|i| store::DiskFifo::open(&qdir.join(format!("refresh{i}")), MEM_REFRESH, store::Order::Fifo, ok_refresh)).collect(),
+        relk: store::DiskFifo::open(&qdir.join("relookup"), MEM_REFRESH, store::Order::Fifo, |b| b.len() == 20),
         live: BufWriter::new(OpenOptions::new().create(true).append(true).open(&live_path).expect("open live")),
         rf_turn: false, rf_n: 0, rf_every: args.num::<u64>("--rf-every", "2").max(1), rf_div: args.num::<u64>("--refresh-div", "1").max(1), lk_early: args.get("--lk-early", "1") == "1",
         known: None,
@@ -1233,7 +1297,19 @@ async fn main() {
         eprintln!("dedup: {} known infohashes ({} log lines, {} with metadata), {} MB, {:.1}s; queues: lookup {} retry {}",
             s.tr.len(), n_out, n_meta, s.tr.bytes() >> 20, t.elapsed().as_secs_f64(), s.lkq.len(), s.retry.iter().map(|q| q.len()).sum::<usize>());
     }
-    let metaq = Arc::new(Mutex::new(store::DiskPq::open(&qdir, "meta", MEM_META)));
+    let metaq = Arc::new(Mutex::new(store::DiskPq::open(&qdir, "meta", MEM_META, ok_job)));
+    restore(&mut st.lock().unwrap(), &mut metaq.lock().unwrap());
+    // --dedup-only 1: clean the queues and exit
+    if args.get("--dedup-only", "0") == "1" {
+        let mut s = st.lock().unwrap();
+        s.lkq.save(); s.relk.save();
+        let State { retry, refresh, .. } = &mut *s;
+        for q in retry.iter_mut().chain(refresh.iter_mut()) { q.save(); }
+        metaq.lock().unwrap().save();
+        return;
+    }
+    // metadata jobs being fetched now: one per infohash; unfinished ones go back to the queue on exit
+    let running: Arc<Mutex<HashMap<[u8; 20], Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
     // --push URL: every fetched info dict also goes to <meta>.push and from there to the ingest endpoint
     let push_url = args.get("--push", "");
     let push_w: Option<Arc<Mutex<BufWriter<std::fs::File>>>> = if push_url.is_empty() { None } else {
@@ -1268,6 +1344,42 @@ async fn main() {
             true
         })
     };
+    // --ingest PREFIX: this publisher also takes metadata pushed by other crawlers (dist/ingest stores it in the bucket)
+    let incoming = args.get("--ingest", "");
+    if !incoming.is_empty() && !pub_bucket.is_empty() {
+        let ic = dist::IngestCfg { bucket: pub_bucket.clone(), prefix: args.get("--pub-prefix", "live"), incoming, every: args.num("--ingest-secs", "30"),
+            filter_secs: args.num("--pub-filter-secs", "3600"), check: args.get("--check-alive", "1") == "1", ingest: true, senders_path: format!("{meta_path}.senders.json") };
+        let (st1, st2, meta_out, stats, log, state) = (st.clone(), st.clone(), meta_out.clone(), stats.clone(), meta_path.clone(), format!("{pdir}/state.json"));
+        std::thread::spawn(move || {
+            let Some(r2) = pubr::R2::from_env() else { eprintln!("ingest: R2_* not set"); return };
+            dist::ingest_loop(ic, &r2, |ih| is_done(&st1, ih),
+                |fresh| {
+                    let mut w = meta_out.lock().unwrap();
+                    // marked first (the crawler itself may fetch one meanwhile), and given back if the write fails
+                    let mut took: Vec<([u8; 20], Ent)> = vec![];
+                    let mut text = String::new();
+                    for (ih, l) in fresh {
+                        let mut s = st2.lock().unwrap();
+                        let old = ent(&s, ih).unwrap_or_default();
+                        if old.st == S_DONE { continue; }
+                        put(&mut s, ih, Ent { st: S_DONE, ..old });
+                        took.push((*ih, old));
+                        text.push_str(l); text.push('\n');
+                    }
+                    if !dist::append_all(&mut w, &text) {
+                        let mut s = st2.lock().unwrap();
+                        for (ih, old) in took { put(&mut s, &ih, old); }
+                        return false;
+                    }
+                    stats.ingested.fetch_add(took.len() as u64, Relaxed);
+                    true
+                },
+                || {
+                    let punched = std::fs::read(&state).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).and_then(|v| v["punched"].as_u64()).unwrap_or(0);
+                    dist::log_bloom(&log, punched)
+                });
+        });
+    }
     let trap = if trap_port > 0 {
         let t = trap::Trap::new(trap_port, args.num("--trap-cap", "300000"));
         st.lock().unwrap().trap = Some(t.clone());
@@ -1317,7 +1429,7 @@ async fn main() {
             let (waiting, pq, wake, stats, st) = (waiting.clone(), pq.clone(), wake.clone(), stats.clone(), st.clone());
             tokio::spawn(async move {
                 while let Some(a) = rx.recv().await {
-                    let ihs = { let mut w = waiting.lock().unwrap(); let v = w.0.remove(&a).unwrap_or_default(); w.1 -= v.len().min(w.1); v };
+                    let ihs = { let mut w = waiting.lock().unwrap(); let mut v = w.0.remove(&a).unwrap_or_default(); w.1 -= v.len().min(w.1); v.sort_unstable(); v.dedup(); v };
                     for ih in ihs {
                         if is_done(&st, &ih) { continue; }
                         pq.lock().unwrap().push(31, enc_job(&ih, &[a]));
@@ -1353,13 +1465,15 @@ async fn main() {
             });
         }
         for _ in 0..meta_conc {
-            let (pq, wake, stats, ctx, save, st) = (pq.clone(), wake.clone(), stats.clone(), ctx.clone(), save.clone(), st.clone());
+            let (pq, wake, stats, ctx, save, st, running) = (pq.clone(), wake.clone(), stats.clone(), ctx.clone(), save.clone(), st.clone(), running.clone());
             tokio::spawn(async move {
                 loop {
                     let next = pq.lock().unwrap().pop();
                     let Some((_, item)) = next else { wake.notified().await; continue };
                     let Some((ih, peers)) = dec_job(&item) else { continue };
                     if is_done(&st, &ih) { continue; }
+                    // an express copy of a job that is already being fetched (its peer is among that job's peers)
+                    { let mut r = running.lock().unwrap(); if r.contains_key(&ih) { continue; } r.insert(ih, item); }
                     stats.meta_started.fetch_add(1, Relaxed);
                     let np = peers.len();
                     // peers stored with the metadata (the index hands them to clients): the one that answered first,
@@ -1373,6 +1487,7 @@ async fn main() {
                             save(ih, &info, "dht", np, &pa)
                         }
                         None => false };
+                    running.lock().unwrap().remove(&ih);
                     if !ok && !is_done(&st, &ih) { fail(&mut st.lock().unwrap(), &stats, ih); }
                     stats.meta_done.fetch_add(1, Relaxed);
                 }
@@ -1540,15 +1655,15 @@ async fn main() {
                                         };
                                         if !(s.rf_turn && maint(s)) {
                                             match s.lkq.pop() {
-                                                Some((_, item)) => {
+                                                Some((p, item)) => {
                                                     let Some((ih, origin, _deferred, extra)) = dec_lk(&item) else { return true };
-                                                    // dedup: a hash queued more than once (priority raised, demand, retry) is looked up once
-                                                    if s.lookups.contains_key(&ih) { return true; }
                                                     let Some(mut e) = ent(s, &ih) else { return true };
-                                                    // S_NONE: queued by an earlier run (states are not kept across runs, only done/known)
-                                                    if e.st != S_QUEUED && e.st != S_NONE { return true; }
+                                                    // dedup: only the copy in the bucket the map names is valid
+                                                    if e.st != S_QUEUED || e.qp as usize != p { stats.lk_stale.fetch_add(1, Relaxed); return true; }
                                                     e.st = S_LOOKUP;
                                                     put(s, &ih, e);
+                                                    // the refresh cycle is looking it up right now: its result counts
+                                                    if s.lookups.contains_key(&ih) { return true; }
                                                     start_full(s, &stats, ih, origin, &extra, false);
                                                 }
                                                 None => { if !maint(s) { return false; } }
@@ -1606,9 +1721,12 @@ async fn main() {
                 let mut buf = vec![0u8; 65536];
                 let deadline = tokio::time::sleep(Duration::from_secs(duration));
                 tokio::pin!(deadline);
+                // systemctl stop/restart: leave the loop, so the queues are saved below
+                let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("SIGTERM handler");
                 loop {
                     tokio::select! {
                         _ = &mut deadline => break,
+                        _ = term.recv() => { eprintln!("SIGTERM: saving the queues"); break }
                         r = sock.recv_from(&mut buf) => {
                             let Ok((n, from)) = r else { continue };
                             let Some(msg) = decode(&buf[..n]) else { continue };
@@ -1626,6 +1744,10 @@ async fn main() {
     {
         // persist the queues (memory part included) for the next run
         let mut s = st.lock().unwrap();
+        // lookups and jobs cut short start over in the next run
+        let cut: Vec<[u8; 20]> = s.lookups.keys().copied().collect();
+        for ih in cut { if let Some(mut e) = ent(&s, &ih).filter(|e| e.st == S_LOOKUP) { let p = e.qp as usize; enqueue(&mut s, &mut e, &ih, p, None); put(&mut s, &ih, e); } }
+        { let mut q = metaq.lock().unwrap(); for (_, item) in running.lock().unwrap().drain() { q.push(30, item); } }
         s.lkq.save();
         for q in s.retry.iter_mut() { q.save(); }
         for q in s.refresh.iter_mut() { q.save(); }
@@ -1642,7 +1764,7 @@ async fn main() {
     println!("{}", json!({"SUMMARY": {
         "secs": el.round(), "cpu_s": cpu_s(), "pps": pps, "near": near, "utp": ctx.utp_mode, "pex": ctx.pex, "hp": ctx.hp_sample, "mse": ctx.mse, "lk_queue": s.lkq.len(), "lk_queue_disk": s.lkq.disk_len(), "meta_queue": mq,
         "retry_queue": s.retry.iter().map(|q| q.len()).sum::<usize>(), "known_ih": s.tr.len(), "track_mb": s.tr.bytes() >> 20,
-        "lk_bumped": g(&stats.lk_bumped), "filtered": g(&stats.filtered), "retry_sched": g(&stats.retry_sched), "retry_run": g(&stats.retry_run), "retry_now": g(&stats.retry_now),
+        "lk_bumped": g(&stats.lk_bumped), "lk_stale": g(&stats.lk_stale), "filtered": g(&stats.filtered), "retry_sched": g(&stats.retry_sched), "retry_run": g(&stats.retry_run), "retry_now": g(&stats.retry_now),
         "sent": g(&stats.sent), "resp_ratio": (g(&stats.resp) as f64 / g(&stats.sent).max(1) as f64 * 1000.0).round() / 1000.0,
         "nodes": s.seen.len(), "ids": s.ids.len(), "bep51_nodes": s.bep51.len(), "unique_ih": ih, "ih_per_s": (ih as f64 / el).round(),
         "gp_sent": g(&stats.gp_sent), "gp_resp": g(&stats.gp_resp),

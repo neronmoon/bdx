@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["bt", "search", "music"]
+members = ["bt", "search", "music", "bdx"]
 
 [profile.release]
 opt-level = 3

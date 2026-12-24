@@ -9,6 +9,9 @@
 //! On exit save() writes the memory part to <file>.mem and the read cursor to <file>.cur;
 //! open() picks both up, so a restart continues where the last run stopped. A crash loses only
 //! the memory part (bounded by mem_cap) — those hashes come back when the DHT shows them again.
+//! compact() is the dedup pass run at every start: it reads the whole queue, drops items the caller does not want
+//! (repeats of a hash that is already queued somewhere) and skips bytes that are not records (a write torn by a kill,
+//! a stale cursor), then rewrites the file.
 
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
@@ -72,7 +75,63 @@ impl Track {
 #[derive(Clone, Copy, PartialEq)]
 pub enum Order { Fifo, Fresh }
 
+/// Tells a real item from garbage: a torn write or a stale cursor would otherwise block a queue for ever.
+pub type Valid = fn(&[u8]) -> bool;
+/// longer records do not exist (the largest is a metadata job with 64 IPv6 peers, 1236 bytes)
+const MAX_ITEM: usize = 2048;
+
+enum Rec { Item(usize), Short, Bad }
+
+fn rec(b: &[u8], i: usize, valid: Valid) -> Rec {
+    let Some(h) = b.get(i..i + 4) else { return Rec::Short };
+    let n = u32::from_le_bytes(h.try_into().unwrap()) as usize;
+    if n > MAX_ITEM { return Rec::Bad; }
+    match b.get(i + 4..i + 4 + n) { None => Rec::Short, Some(it) if valid(it) => Rec::Item(n), Some(_) => Rec::Bad }
+}
+
+/// Calls f(offset, item) for the records of b until it returns false. Garbage is skipped up to the next offset where
+/// two records follow each other. Returns (bytes consumed, garbage bytes); without eof an unfinished tail is left.
+fn records(b: &[u8], eof: bool, valid: Valid, mut f: impl FnMut(usize, &[u8]) -> bool) -> (usize, usize) {
+    let (mut i, mut bad, mut lost) = (0, 0, false);
+    while i < b.len() {
+        match rec(b, i, valid) {
+            Rec::Item(n) if !lost || !matches!(rec(b, i + 4 + n, valid), Rec::Bad) => {
+                lost = false;
+                if !f(i, &b[i + 4..i + 4 + n]) { return (i, bad); }
+                i += 4 + n;
+            }
+            Rec::Short if !eof => break,
+            _ => { lost = true; bad += 1; i += 1; }
+        }
+    }
+    (i, bad)
+}
+
+/// records() over a file from offset `from`, in blocks; returns the garbage bytes.
+fn scan_file(path: &Path, from: u64, valid: Valid, mut f: impl FnMut(u64, &[u8])) -> std::io::Result<u64> {
+    let mut h = File::open(path)?;
+    h.seek(SeekFrom::Start(from))?;
+    let (mut base, mut bad) = (from, 0u64);
+    let mut buf: Vec<u8> = vec![];
+    loop {
+        let old = buf.len();
+        let got = Read::by_ref(&mut h).take(8 << 20).read_to_end(&mut buf)?;
+        let (used, b) = records(&buf, got == 0, valid, |o, it| { f(base + o as u64, it); true });
+        bad += b as u64;
+        base += used as u64;
+        buf.drain(..used);
+        if got == 0 { return Ok(bad); }
+        debug_assert!(buf.len() < old + got || got < MAX_ITEM + 4);
+    }
+}
+
+/// What a dedup pass did.
+#[derive(Default, Clone, Copy)]
+pub struct Gc { pub total: u64, pub kept: u64, pub garbage: u64 }
+impl std::ops::AddAssign for Gc { fn add_assign(&mut self, o: Gc) { self.total += o.total; self.kept += o.kept; self.garbage += o.garbage; } }
+
 pub struct DiskFifo {
+    valid: Valid,
     mem: VecDeque<Vec<u8>>,
     mem_cap: usize,
     order: Order,
@@ -89,15 +148,16 @@ pub struct DiskFifo {
 }
 
 impl DiskFifo {
-    pub fn open(path: &Path, mem_cap: usize, order: Order) -> DiskFifo {
-        let mut q = DiskFifo { mem: VecDeque::new(), mem_cap, order, path: path.to_path_buf(), w: None, rpos: 0, wlen: 0, on_disk: 0, chunks: vec![], chunk_n: usize::MAX };
+    pub fn open(path: &Path, mem_cap: usize, order: Order, valid: Valid) -> DiskFifo {
+        let mut q = DiskFifo { valid, mem: VecDeque::new(), mem_cap, order, path: path.to_path_buf(), w: None, rpos: 0, wlen: 0, on_disk: 0, chunks: vec![], chunk_n: usize::MAX };
         q.wlen = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
         if let Ok(c) = std::fs::read_to_string(q.side("cur")) {
             let v: Vec<u64> = c.split_whitespace().filter_map(|x| x.parse().ok()).collect();
             if v.len() == 2 && v[0] <= q.wlen { q.rpos = v[0]; q.on_disk = v[1] as usize; }
         } else if q.wlen > 0 {
-            q.on_disk = count_items(path);
+            let _ = scan_file(path, 0, valid, |_, _| q.on_disk += 1);
         }
+        for e in ["new", "new2"] { let _ = std::fs::remove_file(q.side(e)); }
         if let Ok(c) = std::fs::read_to_string(q.side("chunks")) {
             q.chunks = c.split_whitespace().filter_map(|x| x.parse().ok()).filter(|&o| o >= q.rpos && o < q.wlen).collect();
             q.chunks.dedup();
@@ -135,6 +195,93 @@ impl DiskFifo {
         self.on_disk += 1;
     }
 
+    /// The dedup pass: keep() sees every item in the order it would be served (Fresh: newest first) and says whether it
+    /// stays. If the new file cannot be written (disk full) the old one stays: repeats are then skipped when popped.
+    pub fn compact(&mut self, mut keep: impl FnMut(&[u8]) -> bool) -> Gc {
+        if let Some(mut w) = self.w.take() { let _ = w.flush(); }
+        let mut gc = Gc { total: self.mem.len() as u64, ..Default::default() };
+        self.mem.retain(|it| keep(it));
+        gc.kept = self.mem.len() as u64;
+        if self.wlen == 0 { return gc; }
+        // a cursor that does not point at a record is stale: read everything, keep() drops what is already known
+        let mut head = vec![];
+        if let Ok(mut f) = File::open(&self.path) { let _ = f.seek(SeekFrom::Start(self.rpos)); let _ = f.take(MAX_ITEM as u64 + 4).read_to_end(&mut head); }
+        let from = if self.rpos < self.wlen && !matches!(rec(&head, 0, self.valid), Rec::Item(_)) { 0 } else { self.rpos };
+        let mut disk = Gc::default();
+        match self.rewrite(from, &mut keep, &mut disk) {
+            Ok((len, chunks)) => {
+                self.rpos = 0; self.wlen = len; self.on_disk = disk.kept as usize; self.chunks = chunks; self.chunk_n = usize::MAX;
+                // cursor first: a crash in between only makes the next start read consumed items again
+                self.sync();
+                if let Err(e) = std::fs::rename(self.side("new"), &self.path) { eprintln!("queue {}: {e}", self.path.display()); }
+            }
+            Err(e) => {
+                eprintln!("queue {}: dedup not written ({e}), old file kept", self.path.display());
+                for e in ["new", "new2"] { let _ = std::fs::remove_file(self.side(e)); }
+                // the old chunk list may not match the file: serve it oldest first
+                self.rpos = from; self.on_disk = disk.total as usize; self.chunks.clear(); self.chunk_n = usize::MAX;
+                disk.kept = disk.total;
+            }
+        }
+        gc += disk;
+        gc
+    }
+
+    /// Writes the kept items to <file>.new; returns its length and chunk offsets.
+    fn rewrite(&self, from: u64, keep: &mut dyn FnMut(&[u8]) -> bool, gc: &mut Gc) -> std::io::Result<(u64, Vec<u64>)> {
+        let put = |w: &mut BufWriter<File>, it: &[u8]| -> std::io::Result<u64> { w.write_all(&(it.len() as u32).to_le_bytes())?; w.write_all(it)?; Ok(4 + it.len() as u64) };
+        let new = |e: &str| -> std::io::Result<BufWriter<File>> { Ok(BufWriter::with_capacity(1 << 20, File::create(self.side(e))?)) };
+        if self.order == Order::Fifo {
+            let (mut w, mut len, mut err) = (new("new")?, 0, None);
+            gc.garbage = scan_file(&self.path, from, self.valid, |_, it| {
+                gc.total += 1;
+                if keep(it) { gc.kept += 1; if err.is_none() { match put(&mut w, it) { Ok(n) => len += n, Err(e) => err = Some(e) } } }
+            })?;
+            if let Some(e) = err { return Err(e); }
+            w.flush()?;
+            return Ok((len, vec![]));
+        }
+        // Fresh is served from the end of the file: cut it into chunks, visit them newest first, write the survivors
+        // of each chunk to new2, then copy these runs back into file order
+        let mut cuts: Vec<u64> = vec![];
+        gc.garbage = scan_file(&self.path, from, self.valid, |o, _| { if gc.total % self.mem_cap.max(1) as u64 == 0 { cuts.push(o); } gc.total += 1; })?;
+        let mut f = File::open(&self.path)?;
+        let mut runs: Vec<(u64, u64, usize)> = vec![];
+        let (mut end, mut off, mut buf) = (self.wlen, 0u64, vec![]);
+        let mut w = new("new2")?;
+        for &s in cuts.iter().rev() {
+            buf.clear();
+            f.seek(SeekFrom::Start(s))?;
+            Read::by_ref(&mut f).take(end - s).read_to_end(&mut buf)?;
+            end = s;
+            let mut its: Vec<(usize, usize)> = vec![];
+            records(&buf, true, self.valid, |o, it| { its.push((o + 4, it.len())); true });
+            let mut kept: Vec<(usize, usize)> = its.into_iter().rev().filter(|&(o, n)| keep(&buf[o..o + n])).collect();
+            kept.reverse();
+            if kept.is_empty() { continue; }
+            let mut len = 0;
+            for &(o, n) in &kept { len += put(&mut w, &buf[o..o + n])?; }
+            gc.kept += kept.len() as u64;
+            runs.push((off, len, kept.len()));
+            off += len;
+        }
+        w.flush()?;
+        drop(w);
+        let mut r = File::open(self.side("new2"))?;
+        let mut w = new("new")?;
+        let (mut chunks, mut n, mut len) = (vec![], usize::MAX, 0u64);
+        for &(o, l, k) in runs.iter().rev() {
+            if n.saturating_add(k) > self.mem_cap.max(1) { chunks.push(len); n = 0; }
+            n += k;
+            r.seek(SeekFrom::Start(o))?;
+            if std::io::copy(&mut Read::by_ref(&mut r).take(l), &mut w)? != l { return Err(std::io::ErrorKind::UnexpectedEof.into()); }
+            len += l;
+        }
+        w.flush()?;
+        let _ = std::fs::remove_file(self.side("new2"));
+        Ok((len, chunks))
+    }
+
     pub fn push(&mut self, item: Vec<u8>) {
         match self.order {
             Order::Fifo => {
@@ -170,6 +317,7 @@ impl DiskFifo {
             if self.wlen <= self.rpos {
                 let _ = OpenOptions::new().write(true).truncate(true).create(true).open(&self.path);
                 self.rpos = 0; self.wlen = 0; self.on_disk = 0; self.chunks.clear();
+                self.sync();
             }
             return;
         }
@@ -179,19 +327,19 @@ impl DiskFifo {
         let mut buf = vec![0u8; want];
         let got = f.read(&mut buf).unwrap_or(0);
         buf.truncate(got);
-        let mut i = 0;
-        while i + 4 <= buf.len() && self.mem.len() < self.mem_cap.max(1) {
-            let n = u32::from_le_bytes(buf[i..i + 4].try_into().unwrap()) as usize;
-            if i + 4 + n > buf.len() { break; }
-            self.mem.push_back(buf[i + 4..i + 4 + n].to_vec());
-            i += 4 + n; self.on_disk = self.on_disk.saturating_sub(1);
-        }
+        let (mem, cap) = (&mut self.mem, self.mem_cap.max(1));
+        let before = mem.len();
+        let eof = self.rpos + got as u64 >= self.wlen;
+        let (i, _) = records(&buf, eof, self.valid, |_, it| { if mem.len() >= cap { return false; } mem.push_back(it.to_vec()); true });
+        self.on_disk = self.on_disk.saturating_sub(self.mem.len() - before);
         self.rpos += i as u64;
         if self.rpos >= self.wlen || self.on_disk == 0 {
             // everything on disk was read: start the file over
             self.w = None;
             let _ = OpenOptions::new().write(true).truncate(true).create(true).open(&self.path);
             self.rpos = 0; self.wlen = 0; self.on_disk = 0; self.chunks.clear(); self.chunk_n = usize::MAX;
+            // at once: an old cursor over a restarted file points into the middle of a record after a kill
+            self.sync();
         }
     }
 
@@ -226,22 +374,16 @@ impl DiskFifo {
     }
 }
 
-fn count_items(path: &Path) -> usize {
-    let Ok(b) = std::fs::read(path) else { return 0 };
-    let (mut i, mut n) = (0, 0);
-    while i + 4 <= b.len() { i += 4 + u32::from_le_bytes(b[i..i + 4].try_into().unwrap()) as usize; n += 1; }
-    n
-}
-
 pub const NPRIO: usize = 32;
 
 pub struct DiskPq { b: Vec<DiskFifo> }
 
 impl DiskPq {
-    pub fn open(dir: &Path, name: &str, mem_cap: usize) -> DiskPq {
+    pub fn open(dir: &Path, name: &str, mem_cap: usize, valid: Valid) -> DiskPq {
         let _ = std::fs::create_dir_all(dir);
-        DiskPq { b: (0..NPRIO).map(|i| DiskFifo::open(&dir.join(format!("{name}.p{i:02}")), mem_cap, Order::Fresh)).collect() }
+        DiskPq { b: (0..NPRIO).map(|i| DiskFifo::open(&dir.join(format!("{name}.p{i:02}")), mem_cap, Order::Fresh, valid)).collect() }
     }
+    pub fn compact(&mut self, prio: usize, keep: impl FnMut(&[u8]) -> bool) -> Gc { self.b[prio].compact(keep) }
     pub fn push(&mut self, prio: usize, item: Vec<u8>) { self.b[prio.min(NPRIO - 1)].push(item); }
     pub fn pop(&mut self) -> Option<(usize, Vec<u8>)> {
         for p in (0..NPRIO).rev() {
@@ -263,7 +405,7 @@ mod tests {
     #[test]
     fn fifo_spills_and_keeps_order() {
         let d = dir("fifo");
-        let mut q = DiskFifo::open(&d.join("q"), 3, Order::Fifo);
+        let mut q = DiskFifo::open(&d.join("q"), 3, Order::Fifo, |_| true);
         for i in 0..10u32 { q.push(i.to_le_bytes().to_vec()); }
         assert_eq!(q.len(), 10);
         let got: Vec<u32> = std::iter::from_fn(|| q.pop()).map(|b| u32::from_le_bytes(b[..4].try_into().unwrap())).collect();
@@ -274,12 +416,12 @@ mod tests {
     #[test]
     fn fresh_never_drops_and_survives_restart() {
         let d = dir("fresh");
-        let mut q = DiskFifo::open(&d.join("q"), 4, Order::Fresh);
+        let mut q = DiskFifo::open(&d.join("q"), 4, Order::Fresh, |_| true);
         for i in 0..100u32 { q.push(i.to_le_bytes().to_vec()); }
         let first: Vec<u32> = (0..2).map(|_| u32::from_le_bytes(q.pop().unwrap()[..4].try_into().unwrap())).collect();
         assert_eq!(first, vec![99, 98]); // newest first
         q.save(); drop(q);
-        let mut q = DiskFifo::open(&d.join("q"), 4, Order::Fresh);
+        let mut q = DiskFifo::open(&d.join("q"), 4, Order::Fresh, |_| true);
         assert_eq!(q.len(), 98);
         let mut all: Vec<u32> = std::iter::from_fn(|| q.pop()).map(|b| u32::from_le_bytes(b[..4].try_into().unwrap())).collect();
         all.sort();
@@ -300,7 +442,7 @@ mod tests {
     #[test]
     fn pq_serves_highest_first() {
         let d = dir("pq");
-        let mut q = DiskPq::open(&d, "x", 2);
+        let mut q = DiskPq::open(&d, "x", 2, |_| true);
         for i in 0..50u32 { q.push((i % 5) as usize, i.to_le_bytes().to_vec()); }
         let ps: Vec<usize> = std::iter::from_fn(|| q.pop()).map(|(p, _)| p).collect();
         assert_eq!(ps.len(), 50);
@@ -312,17 +454,57 @@ mod tests {
         let d = std::env::temp_dir().join(format!("bdxq-fresh-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap();
         // a file from before chunks: 0..5 spilled by Fifo
-        { let mut q = DiskFifo::open(&d.join("q"), 0, Order::Fifo); for i in 0..5u8 { q.push(vec![i]); } q.save(); }
-        let mut q = DiskFifo::open(&d.join("q"), 2, Order::Fresh);
+        { let mut q = DiskFifo::open(&d.join("q"), 0, Order::Fifo, |_| true); for i in 0..5u8 { q.push(vec![i]); } q.save(); }
+        let mut q = DiskFifo::open(&d.join("q"), 2, Order::Fresh, |_| true);
         for i in 10..20u8 { q.push(vec![i]); }
         let mut got = vec![];
         for _ in 0..5 { got.push(q.pop().unwrap()[0]); }
         q.sync(); q.save();
-        let mut q = DiskFifo::open(&d.join("q"), 2, Order::Fresh);
+        let mut q = DiskFifo::open(&d.join("q"), 2, Order::Fresh, |_| true);
         while let Some(x) = q.pop() { got.push(x[0]); }
         // memory 19,18; newest chunk 17,16; then 15,14 ... 10; legacy oldest first
         assert_eq!(got, vec![19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 0, 1, 2, 3, 4]);
         assert_eq!(q.len(), 0);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn it(v: u32) -> Vec<u8> { let mut b = vec![0xAB; 4]; b.extend_from_slice(&v.to_le_bytes()); b }
+    fn ok(b: &[u8]) -> bool { b.len() == 8 && b[..4] == [0xAB; 4] }
+    fn val(b: &[u8]) -> u32 { u32::from_le_bytes(b[4..].try_into().unwrap()) }
+
+    #[test]
+    fn compact_drops_repeats_and_keeps_the_newest() {
+        let d = dir("gc");
+        let mut q = DiskFifo::open(&d.join("q"), 3, Order::Fresh, ok);
+        for i in 0..40u32 { q.push(it(i % 10)); }
+        q.save(); drop(q);
+        let mut q = DiskFifo::open(&d.join("q"), 3, Order::Fresh, ok);
+        let mut seen = std::collections::HashSet::new();
+        let g = q.compact(|b| seen.insert(val(b)));
+        assert_eq!((g.total, g.kept, g.garbage), (40, 10, 0));
+        assert_eq!(q.len(), 10);
+        for i in 100..105 { q.push(it(i)); }
+        let got: Vec<u32> = std::iter::from_fn(|| q.pop()).map(|b| val(&b)).collect();
+        assert_eq!(got, vec![104, 103, 102, 101, 100, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0]);
+    }
+
+    #[test]
+    fn garbage_does_not_block_a_queue() {
+        let d = dir("torn");
+        let p = d.join("q");
+        let write = |from: u32, to: u32| { let mut b = vec![]; for i in from..to { b.extend_from_slice(&8u32.to_le_bytes()); b.extend_from_slice(&it(i)); } b };
+        // a record cut by a kill, then appends of the next run; the cursor points into the middle of a record
+        let mut b = write(0, 50); b.truncate(b.len() - 5); b.extend(write(50, 100));
+        std::fs::write(&p, &b).unwrap();
+        std::fs::write(d.join("q.cur"), "7 99").unwrap();
+        let mut q = DiskFifo::open(&p, 10, Order::Fifo, ok);
+        let g = q.compact(|_| true);
+        assert_eq!((g.total, g.garbage), (99, 7));
+        let got: Vec<u32> = std::iter::from_fn(|| q.pop()).map(|b| val(&b)).collect();
+        assert_eq!(got, (0..100).filter(|&i| i != 49).collect::<Vec<_>>());
+        // and without a dedup pass, garbage met while serving is skipped too
+        std::fs::write(&p, &b).unwrap(); let _ = std::fs::remove_file(d.join("q.cur"));
+        let mut q = DiskFifo::open(&p, 10, Order::Fifo, ok);
+        assert_eq!(std::iter::from_fn(|| q.pop()).count(), 99);
     }
 }

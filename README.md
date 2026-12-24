@@ -77,4 +77,4 @@ scanning. `--dial-rate` caps new connections per second.
 | `client-rs/bt` | BitTorrent streaming library |
 | `client-rs/music` | `bdx-music` / `bdx-video` terminal player |
 | `dist/ingest` | Cloudflare Worker that accepts metadata from crawlers |
-| `dist/serve.py`, `dist/p2p_check.py` | Range-capable static server for mirrors; end-to-end check of the peer-to-peer path |
+| `dist/serve.py`, `dist/seed.py`, `dist/p2p_check.py` | Range-capable static server and BitTorrent seeder for mirrors; end-to-end check of the peer-to-peer path |

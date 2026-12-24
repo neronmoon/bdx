@@ -55,6 +55,9 @@ pub struct Remote {
     canon: String,
     cur: std::sync::Arc<AtomicUsize>,
     threads: usize,
+    /// the same files over BitTorrent: used once every mirror has failed (`p2p` set), or alone without mirrors
+    swarm: Option<crate::p2p::Swarm>,
+    p2p: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Counters of one search on one remote.
@@ -68,7 +71,7 @@ pub struct Counters {
 impl Remote {
     pub fn new(agent: ureq::Agent, base: &str, threads: usize) -> Result<Remote> {
         let (origin, path) = split_url(base)?;
-        Ok(Remote { agent, bases: vec![Base { origin, path: path.clone(), root: path }], canon: String::new(), cur: Default::default(), threads })
+        Ok(Remote { agent, bases: vec![Base { origin, path: path.clone(), root: path }], canon: String::new(), cur: Default::default(), threads, swarm: None, p2p: Default::default() })
     }
 
     /// A remote served by several mirrors (tried in order, the next one on errors): `roots` are the mirrors' bases
@@ -79,9 +82,13 @@ impl Remote {
             let path = if sub.is_empty() { root.clone() } else { format!("{root}/{sub}") };
             Ok(Base { origin, path, root })
         }).collect::<Result<Vec<_>>>()?;
-        if bases.is_empty() { bail!("no mirrors"); }
-        Ok(Remote { agent, bases, canon: canon.trim_end_matches('/').to_string(), cur: Default::default(), threads })
+        Ok(Remote { agent, bases, canon: canon.trim_end_matches('/').to_string(), cur: Default::default(), threads, swarm: None, p2p: Default::default() })
     }
+
+    /// Is this remote read over BitTorrent now?
+    pub fn over_p2p(&self) -> bool { self.swarm.is_some() && (self.bases.is_empty() || self.p2p.load(Ordering::Relaxed)) }
+
+    pub fn with_swarm(mut self, s: Option<crate::p2p::Swarm>) -> Remote { self.swarm = s; self }
 
     fn url_at(&self, b: &Base, name: &str) -> String {
         if let Some(rest) = name.strip_prefix('/') {
@@ -103,7 +110,20 @@ impl Remote {
     }
 
     pub fn get(&self, name: &str, off: u64, ln: Option<u64>) -> Result<Vec<u8>> {
-        let tries = 6u32.max(2 * self.bases.len() as u32);
+        let Some(sw) = &self.swarm else { return self.http_get(name, off, ln) };
+        if !self.bases.is_empty() && !self.p2p.load(Ordering::Relaxed) {
+            match self.http_get(name, off, ln) {
+                Ok(b) => return Ok(b),
+                Err(_) => self.p2p.store(true, Ordering::Relaxed),
+            }
+        }
+        sw.get(name, off, ln)
+    }
+
+    fn http_get(&self, name: &str, off: u64, ln: Option<u64>) -> Result<Vec<u8>> {
+        if self.bases.is_empty() { bail!("{name}: no mirrors"); }
+        // with a swarm to fall back on there is no point in insisting
+        let tries = if self.swarm.is_some() { 2 } else { 6u32 }.max(2 * self.bases.len() as u32);
         for att in 0..tries {
             let at = self.cur.load(Ordering::Relaxed) % self.bases.len();
             // with mirrors, every failure moves on to the next one

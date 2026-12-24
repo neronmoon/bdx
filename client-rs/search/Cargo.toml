@@ -9,6 +9,9 @@ name = "bdx_search"
 
 [dependencies]
 anyhow = "1"
+bdx-bt = { path = "../bt" }
+sha1 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time"] }
 base64 = "0.22"
 blake2 = "0.10"
 ed25519-dalek = "2"

@@ -39,7 +39,7 @@ impl Dist {
 pub(crate) struct R2 { host: String, key: String, secret: String, http: reqwest::blocking::Client }
 
 /// S3 URI encoding: unreserved characters stay, the rest is %XX (and '/' too unless it separates a key's parts)
-fn uenc(s: &str, slash: bool) -> String {
+pub(crate) fn uenc(s: &str, slash: bool) -> String {
     let mut o = String::new();
     for &b in s.as_bytes() {
         if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) || (slash && b == b'/') { o.push(b as char); } else { o += &format!("%{b:02X}"); }
@@ -173,7 +173,8 @@ fn manifest(c: &Cfg, st: &Value, dicts: &Value) -> Vec<u8> {
     // the prefix path lets a mirror map absolute names (shared dictionaries) to its own root
     m["path"] = json!(format!("/{}", c.prefix));
     m["mirrors"] = json!(c.dist.mirrors);
-    m["dicts"] = dicts.clone();
+    m["dicts"] = dicts["list"].clone();
+    if dicts["btih"].is_string() { m["dicts_btih"] = dicts["btih"].clone(); }
     m["seq"] = json!(now());
     if let Some(seed) = &c.dist.sign {
         use ed25519_dalek::Signer;
@@ -331,6 +332,19 @@ pub fn run(c: Cfg) {
         if let Err(e) = r2.put(&c.bucket, &format!("{}/{n}", c.dict_key.trim_start_matches('/')), body, "application/octet-stream", IMMUTABLE) { log(&e); }
     }
     let dicts = json!(dicts);
+    // the dictionaries as a torrent too (<prefix>/dicts/<name>/...): a reader without any HTTP mirror needs them
+    let mut dicts_btih = Value::Null;
+    if let (true, Some(name)) = (c.dist.torrents, c.dict_key.strip_prefix(&format!("/{}/dicts/", c.prefix))) {
+        let names: Vec<String> = ["del-dict.bin", "pre-dict.bin", "zdict.bin"].iter().map(|s| s.to_string()).collect();
+        match crate::torrent::make(&c.dicts, name, &names, 1 << 18, &c.dist.webseeds("dicts/"), false) {
+            Ok((t, ih)) => match r2.put(&c.bucket, &format!("{}/t/{}.torrent", c.prefix, hexs(&ih)), t, "application/x-bittorrent", IMMUTABLE) {
+                Ok(()) => dicts_btih = json!(hexs(&ih)),
+                Err(e) => log(&e),
+            },
+            Err(e) => log(&format!("dictionary torrent: {e}")),
+        }
+    }
+    let dicts = json!({"list": dicts, "btih": dicts_btih});
     let mut last_snap: Option<Instant> = None;
     let mut st = load_state(&c);
     log(&format!("start: offset {}, {} segments", st["offset"], st["segments"].as_array().unwrap().len()));

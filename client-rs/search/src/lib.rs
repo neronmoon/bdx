@@ -6,6 +6,7 @@ pub mod client;
 pub mod common;
 pub mod files;
 pub mod http;
+pub mod p2p;
 mod ucd;
 
 use anyhow::{anyhow, bail, Result};
@@ -66,6 +67,10 @@ pub struct Feed {
     pub name: String,
     pub mirrors: Vec<String>,
     pub pubkey: Option<[u8; 32]>,
+    /// Read over BitTorrent when no mirror answers (needs the key: it is what the DHT is asked for).
+    pub p2p: bool,
+    /// Peers known to seed the index, besides those the DHT and trackers give.
+    pub peers: Vec<std::net::SocketAddr>,
 }
 
 pub(crate) fn sha256_hex(b: &[u8]) -> String {
@@ -82,20 +87,23 @@ fn unhex32(s: &str) -> Option<[u8; 32]> {
 }
 
 /// Feeds: $BDX_FEEDS (JSON, or a path to it), else ~/.config/bdx/feeds.json, else the single base given.
-/// Format: [{"name": "...", "mirrors": ["https://host/prefix", ...], "pubkey": "<64 hex>"}].
+/// Format: [{"name": "...", "mirrors": ["https://host/prefix", ...], "pubkey": "<64 hex>", "p2p": true, "peers": ["ip:port"]}].
+/// "p2p" is on by default for feeds with a key; such a feed may have no mirrors at all.
 pub fn feeds(base: &str) -> Result<Vec<Feed>> {
     let txt = match std::env::var("BDX_FEEDS") {
         Ok(v) if v.trim_start().starts_with('[') => Some(v),
         Ok(p) if !p.is_empty() => Some(std::fs::read_to_string(&p)?),
         _ => std::env::var("HOME").ok().and_then(|h| std::fs::read_to_string(format!("{h}/.config/bdx/feeds.json")).ok()),
     };
-    let Some(txt) = txt else { return Ok(vec![Feed { name: "default".into(), mirrors: vec![base.to_string()], pubkey: None }]) };
+    let Some(txt) = txt else { return Ok(vec![Feed { name: "default".into(), mirrors: vec![base.to_string()], pubkey: None, p2p: false, peers: vec![] }]) };
     let v: Value = serde_json::from_str(&txt)?;
     v.as_array().ok_or_else(|| anyhow!("feeds: a JSON list expected"))?.iter().enumerate().map(|(i, f)| {
         let mirrors: Vec<String> = f["mirrors"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).map(|s| s.trim_end_matches('/').to_string()).collect()).unwrap_or_default();
-        if mirrors.is_empty() { return Err(anyhow!("feed {i}: no mirrors")); }
         let pubkey = match f["pubkey"].as_str() { Some(s) => Some(unhex32(s).ok_or_else(|| anyhow!("feed {i}: bad pubkey"))?), None => None };
-        Ok(Feed { name: f["name"].as_str().map(String::from).unwrap_or_else(|| format!("feed{i}")), mirrors, pubkey })
+        let p2p = pubkey.is_some() && f["p2p"].as_bool().unwrap_or(true);
+        if mirrors.is_empty() && !p2p { return Err(anyhow!("feed {i}: no mirrors, and no pubkey to find it in the DHT")); }
+        let peers = f["peers"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()?.parse().ok()).collect()).unwrap_or_default();
+        Ok(Feed { p2p, peers, name: f["name"].as_str().map(String::from).unwrap_or_else(|| format!("feed{i}")), mirrors, pubkey })
     }).collect()
 }
 
@@ -156,44 +164,57 @@ impl Index {
                     Ok((mf, ok)) => {
                         let mut order = f.mirrors.clone();
                         order.rotate_left(i);
-                        return Ok(Some((mf, ok, order)));
+                        return Ok(Some((mf, ok, order, false)));
                     }
                     Err(e) => err = anyhow!("{}: {e}", m),
+                }
+            }
+            if let (true, Some(pk)) = (f.p2p, f.pubkey.as_ref()) {
+                match p2p::manifest(pk, &f.peers).and_then(|b| Ok(serde_json::from_slice(&b)?)).and_then(|mf| check_manifest(mf, Some(pk))) {
+                    Ok((mf, ok)) => return Ok(Some((mf, ok, f.mirrors.clone(), true))),
+                    Err(e) => err = anyhow!("{err}; over BitTorrent: {e}"),
                 }
             }
             if feeds.len() == 1 { return Err(err); }
             eprintln!("bdx: feed {} left out: {err}", f.name);
             Ok(None)
         })?;
-        let mut jobs: Vec<(String, Vec<String>, String)> = vec![];
+        let mut jobs: Vec<(String, Vec<String>, String, Option<p2p::Swarm>)> = vec![];
+        let mut btihs = std::collections::HashSet::new();
         let mut seen = std::collections::HashSet::new();
         let mut info = vec![];
         let mut segs_all = vec![];
         let (mut ntor, mut ndocs, mut updated) = (0u64, 0u64, 0u64);
         for (f, g) in feeds.iter().zip(&got) {
-            let Some((mf, ok, order)) = g else { continue };
+            let Some((mf, ok, order, swarm)) = g else { continue };
             let segs = mf["segments"].as_array().ok_or_else(|| anyhow!("{}: manifest without segments", f.name))?;
             let canon = mf["path"].as_str().unwrap_or("").to_string();
             let mut n = 0;
+            let bih = |v: &Value| v.as_str().and_then(bt::unhex);
+            let dicts = bih(&mf["dicts_btih"]);
+            btihs.extend(dicts);
             for s in segs {
                 let id = s["id"].as_str().unwrap_or_default().to_string();
                 // content ids are global: the same segment from two feeds is the same bytes
                 if id.starts_with('c') && !seen.insert(id.clone()) { continue; }
-                jobs.push((id, order.clone(), canon.clone()));
+                let seg = bih(&s["btih"]);
+                btihs.extend(seg);
+                let swarm = (f.p2p && seg.is_some()).then(|| p2p::Swarm { seg, dicts, peers: f.peers.clone() });
+                jobs.push((id, order.clone(), canon.clone(), swarm));
                 segs_all.push(s.clone());
                 ntor += s["ntorrents"].as_u64().unwrap_or(0);
                 ndocs += s["ndocs"].as_u64().unwrap_or(0);
                 n += 1;
             }
             updated = updated.max(mf["updated"].as_u64().unwrap_or(0));
-            info.push((f.name.clone(), order[0].clone(), n, *ok));
+            info.push((f.name.clone(), if *swarm { "BitTorrent".into() } else { order[0].clone() }, n, *ok));
             // dictionaries with their hashes (signed feeds list them)
             for d in mf["dicts"].as_array().cloned().unwrap_or_default() {
                 if let (Some(n), Some(h)) = (d[0].as_str(), d[1].as_str()) { DICT_SHA.lock().unwrap().insert(n.to_string(), h.to_string()); }
             }
         }
-        let cls = http::par_map(&jobs, jobs.len().max(1), |(id, mirrors, canon)| {
-            let rem = Remote::mirrors(agent.clone(), mirrors, id, canon, 12)?;
+        let cls = http::par_map(&jobs, jobs.len().max(1), |(id, mirrors, canon, swarm)| {
+            let rem = Remote::mirrors(agent.clone(), mirrors, id, canon, 12)?.with_swarm(swarm.clone());
             let mut sha: HashMap<String, String> = DICT_SHA.lock().unwrap().clone();
             // content-addressed segment: files.json must hash to the id, and root.json to its entry there
             if let Some(h) = id.strip_prefix('c') {
@@ -204,6 +225,7 @@ impl Index {
             }
             Client::open_checked(rem, &mut Counters::default(), &sha)
         })?;
+        if cls.iter().any(|c| c.rem.over_p2p()) { p2p::prune(&btihs); }
         let mf = if feeds.len() == 1 && got[0].is_some() { got[0].as_ref().unwrap().0.clone() } else {
             serde_json::json!({"segments": segs_all, "ntorrents": ntor, "ndocs": ndocs, "updated": updated})
         };

@@ -1042,7 +1042,7 @@ fn pub_cfg(a: &Args, log: String, dir: String) -> pubr::Cfg {
             content_ids: a.get("--content-ids", "0") == "1", torrents: a.get("--torrents", "0") == "1", snap_secs: a.num("--snap-secs", "0") } }
 }
 
-/// collect | mirror | keygen | dht-get | dht-put | backfill-files (see dist.rs)
+/// collect | mirror | magnets | alive | keygen | dht-get | dht-put | backfill-files (see dist.rs)
 fn dist_tools(a: Args, sc: &str) {
     match sc {
         "collect" => {
@@ -1051,12 +1051,21 @@ fn dist_tools(a: Args, sc: &str) {
             let pc = pub_cfg(&a, log, dir);
             let incoming = a.get("--incoming", &format!("incoming/{}/", pc.prefix));
             dist::collect(dist::CollectCfg { pc, incoming, every: a.num("--ingest-secs", "20"), filter_secs: a.num("--filter-secs", "600"),
-                known: a.get("--known", "").split(',').filter(|s| !s.is_empty()).map(String::from).collect(), ingest: a.get("--ingest", "1") == "1" });
+                known: a.get("--known", "").split(',').filter(|s| !s.is_empty()).map(String::from).collect(), ingest: a.get("--ingest", "1") == "1", check: a.get("--check-alive", "1") == "1" });
         }
         "mirror" => {
             let pk = Some(a.get("--pubkey", "")).filter(|s| !s.is_empty()).map(|s| dist::unhex::<32>(&s).expect("--pubkey: 64 hex"));
             if let Err(e) = dist::mirror(&a.get("--from", ""), &a.get("--out", "mirror"), pk) { eprintln!("mirror: {e}"); std::process::exit(1); }
         }
+        "magnets" => {
+            let pk = Some(a.get("--pubkey", "")).filter(|s| !s.is_empty()).map(|s| dist::unhex::<32>(&s).expect("--pubkey: 64 hex"));
+            match dist::magnets(&a.get("--from", ""), pk) {
+                Ok(v) => for m in v { println!("{m}"); },
+                Err(e) => { eprintln!("magnets: {e}"); std::process::exit(1); }
+            }
+        }
+        // alive --ih HEX: does the DHT know a peer of it
+        "alive" => println!("{:?}", dhtkv::alive(&dist::unhex::<20>(&a.get("--ih", "")).expect("--ih: 40 hex"), a.num("--secs", "10"))),
         "keygen" => match dist::keygen(&a.get("--out", "bdx.key")) {
             Ok(pk) => println!("{pk}"),
             Err(e) => { eprintln!("keygen: {e}"); std::process::exit(1); }
@@ -1097,7 +1106,7 @@ async fn main() {
         let pc = pub_cfg(&a, a.get("--meta-out", "meta.jsonl"), a.get("--pub-dir", "pub"));
         return tokio::task::spawn_blocking(move || pubr::run(pc)).await.unwrap();
     }
-    if let Some(sc) = raw.get(1).filter(|s| ["collect", "mirror", "keygen", "dht-get", "dht-put", "backfill-files"].contains(&s.as_str())).cloned() {
+    if let Some(sc) = raw.get(1).filter(|s| ["collect", "mirror", "magnets", "alive", "keygen", "dht-get", "dht-put", "backfill-files"].contains(&s.as_str())).cloned() {
         return tokio::task::spawn_blocking(move || dist_tools(Args(raw), &sc)).await.unwrap();
     }
     if raw.get(1).map(|s| s.as_str()) == Some("probe") { return probe(Args(raw)).await; }

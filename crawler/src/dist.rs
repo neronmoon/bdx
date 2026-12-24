@@ -113,7 +113,66 @@ fn load_known(paths: &[String], known: &mut HashSet<[u8; 20]>) {
     }
 }
 
+/// What a sender (salted hash of its IP, from the batch name) has sent so far.
+#[derive(Default, Clone)]
+struct Sender { good: u64, bad: u64, checked: u64, alive: u64, banned_until: u64 }
+
+/// Batches a sender must pass before only spot checks are made, torrents checked per batch until then and after.
+const PROBATION: u64 = 48;
+const SAMPLE_NEW: usize = 12;
+const SAMPLE_OLD: usize = 3;
+/// Below this share of torrents with peers a batch is refused; a sender that stays below it is banned.
+const MIN_ALIVE: f64 = 0.5;
+const BAN_SECS: u64 = 24 * 3600;
+
+#[derive(Debug, PartialEq)]
+enum Verdict { Accept, Reject, Ban, Unknown }
+
+impl Sender {
+    /// Counts one batch (good/bad records, `known` sampled torrents the DHT gave an answer for, `alive` of them with
+    /// peers, `asked` sampled) and decides what to do with it. Unknown changes nothing: the batch is tried again later.
+    fn judge(&mut self, good: u64, bad: u64, asked: u64, known: u64, alive: u64, now: u64) -> Verdict {
+        if asked > 0 && known * 2 < asked { return Verdict::Unknown; }
+        self.good += good;
+        self.bad += bad;
+        self.checked += known;
+        self.alive += alive;
+        let v = if self.bad >= 20 && self.bad * 5 > self.good + self.bad { Verdict::Ban }
+            else if self.checked >= SAMPLE_NEW as u64 && (self.alive as f64) < MIN_ALIVE * self.checked as f64 { Verdict::Ban }
+            // a few old-sender samples may be unlucky; a batch where none is alive is not
+            else if known > 0 && if known >= 6 { (alive as f64) < MIN_ALIVE * known as f64 } else { alive == 0 } { Verdict::Reject }
+            else { Verdict::Accept };
+        // recent behaviour counts more than old
+        if self.checked > 400 { self.checked /= 2; self.alive /= 2; }
+        if self.good + self.bad > 20000 { self.good /= 2; self.bad /= 2; }
+        if v == Verdict::Ban { *self = Sender { banned_until: now + BAN_SECS, ..Default::default() }; }
+        v
+    }
+}
+
+fn load_senders(path: &str) -> std::collections::HashMap<String, Sender> {
+    let v: Value = std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
+    let g = |s: &Value, k: &str| s[k].as_u64().unwrap_or(0);
+    v.as_object().map(|o| o.iter().map(|(k, s)| (k.clone(), Sender { good: g(s, "good"), bad: g(s, "bad"), checked: g(s, "checked"), alive: g(s, "alive"), banned_until: g(s, "banned_until") })).collect()).unwrap_or_default()
+}
+
+fn save_senders(path: &str, m: &std::collections::HashMap<String, Sender>) {
+    let o: serde_json::Map<String, Value> = m.iter().map(|(k, s)| (k.clone(), json!({"good": s.good, "bad": s.bad, "checked": s.checked, "alive": s.alive, "banned_until": s.banned_until}))).collect();
+    if std::fs::write(format!("{path}.tmp"), Value::Object(o).to_string()).is_ok() { let _ = std::fs::rename(format!("{path}.tmp"), path); }
+}
+
+/// Looks for peers of the given infohashes in the DHT, all at once: (answers, how many have peers).
+fn sample_alive(ihs: &[[u8; 20]]) -> (u64, u64) {
+    let r: Vec<Option<bool>> = std::thread::scope(|s| {
+        let hs: Vec<_> = ihs.iter().map(|ih| s.spawn(move || crate::dhtkv::alive(ih, 10))).collect();
+        hs.into_iter().map(|h| h.join().unwrap_or(None)).collect()
+    });
+    (r.iter().flatten().count() as u64, r.iter().filter(|x| **x == Some(true)).count() as u64)
+}
+
 pub struct CollectCfg {
+    /// check samples of every batch for live peers (off only for closed setups)
+    pub check: bool,
     pub pc: pubr::Cfg,
     /// R2 key prefix the ingest endpoint writes to ("incoming/<feed>/")
     pub incoming: String,
@@ -137,6 +196,8 @@ pub fn collect(cc: CollectCfg) {
     let pc = cc.pc;
     std::thread::spawn(move || pubr::run(pc));
     let mut out = BufWriter::new(std::fs::OpenOptions::new().create(true).append(true).open(&log_path).expect("open log"));
+    let senders_path = format!("{log_path}.senders.json");
+    let mut senders = load_senders(&senders_path);
     let mut last_filter: Option<Instant> = None;
     let mut known_at_filter = usize::MAX;
     loop {
@@ -155,25 +216,52 @@ pub fn collect(cc: CollectCfg) {
                 Ok(mut keys) => {
                     keys.sort();
                     for (k, _) in keys {
+                        // <ms>-<sender>-<random>.jsonl.gz
+                        let by = k.rsplit('/').next().and_then(|n| n.split('-').nth(1)).unwrap_or("?").to_string();
+                        if senders.get(&by).is_some_and(|s| s.banned_until > now()) {
+                            log(&format!("ingest {k}: sender banned, dropped"));
+                            let _ = r2.delete(&bucket, &k);
+                            continue;
+                        }
                         let (st, body) = match r2.get(&bucket, &k) { Ok(x) => x, Err(e) => { log(&e); continue } };
                         if st != 200 { log(&format!("get {k}: HTTP {st}")); continue; }
-                        let (mut new, mut dup, mut bad) = (0, 0, 0);
-                        for l in gunzip(&body, 256 << 20).unwrap_or_default().split(|&c| c == b'\n').filter(|l| !l.is_empty()) {
+                        let (mut dup, mut bad) = (0u64, 0u64);
+                        let mut fresh: Vec<([u8; 20], String)> = vec![];
+                        let mut inbatch: HashSet<[u8; 20]> = HashSet::new();
+                        // a body that does not unpack is as bad as a batch of bad records
+                        let raw = gunzip(&body, 256 << 20).unwrap_or_else(|| { bad += 20; vec![] });
+                        for l in raw.split(|&c| c == b'\n').filter(|l| !l.is_empty()) {
                             let Ok(r) = serde_json::from_slice::<Value>(l) else { bad += 1; continue };
                             let Some(info) = r["info"].as_str().and_then(|s| b64().decode(s).ok()) else { bad += 1; continue };
                             // the infohash is computed here, never taken from the record
                             let ih = sha1(&info);
-                            if known.contains(&ih) { dup += 1; continue; }
+                            if known.contains(&ih) || inbatch.contains(&ih) { dup += 1; continue; }
                             let pa: Vec<String> = r["pa"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).filter(|s| s.parse::<std::net::SocketAddr>().is_ok()).map(String::from).collect()).unwrap_or_default();
                             match meta_line(&ih, &info, r["via"].as_str().unwrap_or("push"), r["np"].as_u64().unwrap_or(0), &pa, r["t"].as_u64().unwrap_or(now()).min(now())) {
-                                Some(line) => { let _ = writeln!(out, "{line}"); known.insert(ih); new += 1; }
+                                Some(line) => { inbatch.insert(ih); fresh.push((ih, line)); }
                                 None => bad += 1,
                             }
                         }
+                        // infohashes are honest by construction, but the torrents may be made up: do some have peers?
+                        let s = senders.entry(by.clone()).or_default();
+                        let n = if !cc.check { 0 } else if s.checked < PROBATION { SAMPLE_NEW } else { SAMPLE_OLD };
+                        let pick: Vec<[u8; 20]> = { use rand::seq::SliceRandom; fresh.choose_multiple(&mut rand::thread_rng(), n).map(|x| x.0).collect() };
+                        let (answers, alive) = sample_alive(&pick);
+                        let v = s.judge(fresh.len() as u64 + dup, bad, pick.len() as u64, answers, alive, now());
+                        let line = format!("ingest {k}: {} new, {dup} known, {bad} bad, {alive}/{answers} of {} sampled have peers", fresh.len(), pick.len());
+                        match v {
+                            Verdict::Unknown => { log(&format!("{line}: no DHT answers, kept for later")); break; }
+                            Verdict::Reject => log(&format!("{line}: refused")),
+                            Verdict::Ban => log(&format!("{line}: refused, sender banned for {} h", BAN_SECS / 3600)),
+                            Verdict::Accept => {
+                                for (ih, l) in &fresh { let _ = writeln!(out, "{l}"); known.insert(*ih); }
+                                log(&line);
+                            }
+                        }
+                        save_senders(&senders_path, &senders);
                         if out.flush().is_ok() {
                             match r2.delete(&bucket, &k) { Ok(_) => {}, Err(e) => log(&format!("delete {k}: {e}")) }
                         }
-                        log(&format!("ingest {k}: {new} new, {dup} known, {bad} bad"));
                     }
                 }
             }
@@ -237,6 +325,10 @@ pub fn mirror(from: &str, out: &str, pk: Option<[u8; 32]>) -> Result<(), String>
         bytes += b.len() as u64; got += 1;
         save(rel, &b)?;
     }
+    if let Some(bt) = m["dicts_btih"].as_str() {
+        let rel = format!("t/{bt}.torrent");
+        if !have(&rel, None) { if let Some(b) = get(&format!("{from}/{rel}"))? { if hex(&sha1_info(&b).unwrap_or_default()) == bt { save(&rel, &b)?; got += 1; } } }
+    }
     for s in m["segments"].as_array().cloned().unwrap_or_default() {
         let id = s["id"].as_str().unwrap_or("").to_string();
         let Some(fj) = get(&format!("{from}/{id}/files.json"))? else { skipped.push(id); continue };
@@ -255,6 +347,19 @@ pub fn mirror(from: &str, out: &str, pk: Option<[u8; 32]>) -> Result<(), String>
         if let Some(bt) = s["btih"].as_str() {
             let rel = format!("t/{bt}.torrent");
             if !have(&rel, None) { if let Some(b) = get(&format!("{from}/{rel}"))? { if hex(&sha1_info(&b).unwrap_or_default()) == bt { save(&rel, &b)?; got += 1; } } }
+        }
+    }
+    // the newest manifest snapshot the DHT points to: with it a seeding mirror serves readers that have no HTTP at all
+    if let Some(ih) = pk.and_then(|pk| crate::dhtkv::get(&pk, b"", 15)).and_then(|i| crate::bencode::decode(&i.v)?.get(b"ih")?.bytes().map(hex)) {
+        let rel = format!("snap/{ih}.torrent");
+        if !have(&rel, None) {
+            if let Some(t) = get(&format!("{from}/{rel}"))? {
+                let name = crate::bencode::decode(&t).and_then(|d| d.get(b"info")?.get(b"name")?.bytes().map(|b| String::from_utf8_lossy(b).into_owned())).unwrap_or_default();
+                let safe = !name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'.') && !name.starts_with('.');
+                if safe && hex(&sha1_info(&t).unwrap_or_default()) == ih {
+                    if let Some(b) = get(&format!("{from}/snap/{name}"))? { save(&format!("snap/{name}"), &b)?; save(&rel, &t)?; got += 2; }
+                }
+            }
         }
     }
     // the manifest last: a mirror never lists a segment it does not have
@@ -301,3 +406,47 @@ pub fn keygen(path: &str) -> Result<String, String> {
 }
 
 pub fn read_key(path: &str) -> Option<[u8; 32]> { unhex::<32>(&std::fs::read_to_string(path).ok()?) }
+
+/// Magnet links of a published index: the dictionaries and every segment, with the mirrors as web seeds (ws=).
+pub fn magnets(from: &str, pk: Option<[u8; 32]>) -> Result<Vec<String>, String> {
+    let from = from.trim_end_matches('/');
+    let mf: Value = http().get(format!("{from}/manifest.json?{}", now())).send().and_then(|r| r.error_for_status()).and_then(|r| r.bytes())
+        .map_err(|e| e.to_string()).and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()))?;
+    let m = match pk { Some(pk) => verify_manifest(&mf, &pk)?, None => mf };
+    let mut roots: Vec<String> = m["mirrors"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).map(|s| s.trim_end_matches('/').to_string()).collect()).unwrap_or_default();
+    if roots.is_empty() { roots.push(from.to_string()); }
+    let one = |btih: &str, name: &str, sub: &str| -> String {
+        let ws: String = roots.iter().map(|r| format!("&ws={}", pubr::uenc(&format!("{r}/{sub}"), false))).collect();
+        format!("magnet:?xt=urn:btih:{btih}&dn={name}{ws}")
+    };
+    let mut out = vec![];
+    if let (Some(bt), Some(n)) = (m["dicts_btih"].as_str(), m["dicts"][0][0].as_str().and_then(|n| n.rsplit('/').nth(1))) { out.push(one(bt, n, "dicts/")); }
+    for s in m["segments"].as_array().into_iter().flatten() {
+        if let (Some(bt), Some(id)) = (s["btih"].as_str(), s["id"].as_str()) { out.push(one(bt, id, "")); }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn sender_verdicts() {
+        // honest: most samples alive
+        let mut s = Sender::default();
+        for _ in 0..5 { assert_eq!(s.judge(50, 0, 12, 12, 11, 100), Verdict::Accept); }
+        // one made-up batch from a trusted sender is refused, more of them get it banned
+        assert_eq!(s.judge(50, 0, 3, 3, 0, 100), Verdict::Reject);
+        let mut n = 0;
+        while s.judge(50, 0, 3, 3, 0, 100) != Verdict::Ban { n += 1; assert!(n < 40); }
+        assert_eq!(s.banned_until, 100 + BAN_SECS);
+        // a new sender of made-up torrents is banned at once
+        assert_eq!(Sender::default().judge(40, 0, 12, 12, 0, 100), Verdict::Ban);
+        // garbage records
+        assert_eq!(Sender::default().judge(0, 30, 0, 0, 0, 100), Verdict::Ban);
+        // no DHT: no decision, nothing counted
+        let mut u = Sender::default();
+        assert_eq!(u.judge(40, 0, 12, 3, 0, 100), Verdict::Unknown);
+        assert_eq!(u.good + u.checked, 0);
+    }
+}

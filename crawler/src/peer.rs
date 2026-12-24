@@ -99,6 +99,8 @@ pub struct Ctx {
     pub job_peers: usize,
     /// peers that connected before (any transport) are tried first
     pub good_first: bool,
+    /// leave out addresses that never pay off (junk.rs)
+    pub junk: bool,
     pub dial_bucket: std::sync::Mutex<(f64, std::time::Instant)>,
     /// addresses that refused or ignored both transports recently: not dialed again for DEAD_TTL
     pub dead: std::sync::Mutex<std::collections::HashMap<SocketAddr, std::time::Instant>>,
@@ -250,7 +252,8 @@ async fn attempt(ctx: Arc<Ctx>, ih: [u8; 20], a: SocketAddr, deadline: Instant, 
     let Some((s, tr)) = d else {
         st.conn_fail.fetch_add(1, Relaxed);
         ctx.mark_dead(a);
-        if ctx.trace { eprintln!("PT {t_conn} -1 {t_conn} noconn"); }
+        crate::junk::note(&a, false);
+        if ctx.trace { eprintln!("PT {t_conn} -1 {t_conn} noconn {a} {}", crate::hex(&ih)); }
         return (a, None, none(), false)
     };
     ctx.mark_good(a, tr);
@@ -283,7 +286,8 @@ async fn attempt(ctx: Arc<Ctx>, ih: [u8; 20], a: SocketAddr, deadline: Instant, 
             }
         }
     }
-    if ctx.trace { eprintln!("PT {t_conn} {t_hs} {} {}", t0.elapsed().as_millis(), if g.info.is_some() { "ok".into() } else { format!("{:?}", g.fail) }); }
+    if ctx.trace { eprintln!("PT {t_conn} {t_hs} {} {} {a} {}", t0.elapsed().as_millis(), if g.info.is_some() { "ok".into() } else { format!("{:?}", g.fail) }, crate::hex(&ih)); }
+    crate::junk::note(&a, g.info.is_some());
     match g.fail {
         Some(Fail::Handshake) => st.f_handshake.fetch_add(1, Relaxed),
         Some(Fail::NoExt) => st.f_noext.fetch_add(1, Relaxed),
@@ -321,6 +325,7 @@ pub async fn job(ctx: Arc<Ctx>, ih: [u8; 20], peers: Vec<SocketAddr>, total: Dur
 pub async fn job_ex(ctx: Arc<Ctx>, ih: [u8; 20], peers: Vec<SocketAddr>, total: Duration) -> Option<(Vec<u8>, SocketAddr)> {
     // with a connection budget, a job waits for its first dial before its clock starts: queued jobs
     // don't burn their time (or the budget, with dials past their deadline) while others connect
+    let peers = if ctx.junk { crate::junk::order(peers) } else { peers };
     let mut prepaid = false;
     if ctx.dial_rate > 0.0 && peers.iter().any(|p| !ctx.is_dead(p)) {
         ctx.dial_permit(ctx.dial_cost(), None).await;

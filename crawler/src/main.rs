@@ -46,6 +46,7 @@
 
 #![recursion_limit = "256"]
 
+mod junk;
 mod bencode;
 mod bloom;
 mod dhtkv;
@@ -351,6 +352,8 @@ struct State {
     yld: [[u64; 5]; CLASSES],
     /// finish a full lookup once this many peers are known (0: ask all the closest nodes)
     lk_enough: usize,
+    /// made-up peers don't count toward lk_enough (junk.rs)
+    junk: bool,
     /// infohashes the collector already has (--filter): no lookup, no metadata
     known: Option<Arc<bloom::Bloom>>,
 }
@@ -916,7 +919,7 @@ fn handle(st: &mut State, stats: &Stats, id: &[u8; 20], from: SocketAddr, msg: &
                                     None => {}
                                 }
                             }
-                            let enough = st.lk_enough > 0 && l.peers.len() >= st.lk_enough;
+                            let enough = st.lk_enough > 0 && l.peers.len() >= st.lk_enough && (!st.junk || junk::useful(&l.peers) >= st.lk_enough);
                             if l.kind == Kind::Full && (enough || st.lk_early && l.origin == Some(from) && !peers.is_empty()) {
                                 // the sampling node already has peers: enough for metadata now; the refresh
                                 // cycle does the full lookup later (holders older than the max age)
@@ -1016,6 +1019,7 @@ async fn make_ctx(a: &Args, allow_local: bool) -> Arc<peer::Ctx> {
         dial_to: Duration::from_millis(a.num("--dial-ms", "2000")),
         job_peers: a.num("--job-peers", "0"),
         good_first: a.get("--good-first", "0") == "1",
+        junk: a.get("--junk", "1") == "1",
         hp_sample: a.num("--hp", "0"),
         opts: meta::Opts {
             idle: Duration::from_millis(a.num("--idle-ms", "6000")),
@@ -1336,7 +1340,7 @@ async fn main() {
         live: hashlog::append(&live_path, hashlog::LIVE).expect("open live"),
         rf_turn: false, rf_n: 0, rf_every: args.num::<u64>("--rf-every", "2").max(1), rf_div: args.num::<u64>("--refresh-div", "1").max(1), lk_early: args.get("--lk-early", "1") == "1",
         cls: HashMap::new(), yld: Default::default(),
-        lk_enough: args.num("--lk-enough", "3"),        known: None,
+        lk_enough: args.num("--lk-enough", "3"), junk: args.get("--junk", "1") == "1", known: None,
     }));
     // --filter URL: the collector's Bloom filter of infohashes it has (refetched every --filter-secs)
     let filter_url = args.get("--filter", "");
@@ -1669,8 +1673,8 @@ async fn main() {
                             format!("{} lk={l} pk={p} peers={q} jobs={j} meta={m} ({:.1}/1000pk)", CLASS_NAMES[c], 1000.0 * m as f64 / p.max(1) as f64) }).collect();
                         eprintln!("yield: {} | sampled={} new={}", y.join(" | "), stats.samples.load(Relaxed), stats.new_ih.load(Relaxed));
                         let (used, free) = heap_mb();
-                        eprintln!("mem: rss={} heap={used} free={free} track={} | queue={} requery={} seen={} fn={} resp={} ids={} good={} pending={} gp_out={} timers={} dead={} good_tr={}",
-                            rss_mb(), x.tr.bytes() >> 20, x.queue.len(), x.requery.len(), x.seen.len(), x.fn_tried.len(), x.responded.len(), x.ids.len(), x.good.len(),
+                        eprintln!("mem: rss={} heap={used} free={free} track={} junk_ports={} | queue={} requery={} seen={} fn={} resp={} ids={} good={} pending={} gp_out={} timers={} dead={} good_tr={}",
+                            rss_mb(), x.tr.bytes() >> 20, junk::bad_ports(), x.queue.len(), x.requery.len(), x.seen.len(), x.fn_tried.len(), x.responded.len(), x.ids.len(), x.good.len(),
                             x.pending.len(), x.gp_out.len(), x.timers.len(), ctx.dead.lock().unwrap().len(), ctx.good_tr.lock().unwrap().len());
                     }
                     if x.bep51.len() > SEEN_CAP / 4 { x.bep51.clear(); }

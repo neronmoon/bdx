@@ -1,0 +1,248 @@
+//! Which DHT node to ask for hashes next (BEP 51). A node shows ~20 of the hashes it holds and a new selection once its
+//! interval is over. Most of what comes back is known already, so nodes are grouped by how many untried hashes they
+//! showed last time, and the group (or the queue of nodes never asked) that brings the most per packet goes first.
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::sync::LazyLock;
+use std::time::{Duration, Instant};
+
+/// groups by untried hashes in the last answer: 0, 1-2, 3-5, 6 and more; the last one: never asked
+pub const GROUPS: usize = 5;
+pub const NEW: usize = GROUPS - 1;
+pub const NAMES: [&str; GROUPS] = ["0", "1-2", "3-5", "6+", "new"];
+/// nodes kept for another visit in each group, IPv4 (12 bytes each) and IPv6 (24): nearly all ask for 6 hours of rest,
+/// and ~1500 nodes answer a second
+const CAP4: usize = 1_000_000;
+const CAP6: usize = 150_000;
+/// this part of the picks goes to a random group, to keep measuring all of them
+const EXPLORE: f64 = 0.05;
+/// a group's yield counts from this many packets on
+const MIN_SENT: f64 = 300.0;
+
+/// bytes of one saved node
+const REC: usize = 1 + 8 + 16 + 2;
+
+fn unix() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) }
+
+/// Nodes by the time they may be asked again, in seconds since the first use.
+#[derive(Default)]
+struct Due { v4: BinaryHeap<Reverse<(u32, [u8; 6])>>, v6: BinaryHeap<Reverse<(u32, [u8; 18])>> }
+
+impl Due {
+    fn push(&mut self, t: u32, a: SocketAddr) -> bool {
+        let p = a.port().to_be_bytes();
+        match a.ip() {
+            IpAddr::V4(x) => { let o = x.octets(); let ok = self.v4.len() < CAP4; if ok { self.v4.push(Reverse((t, [o[0], o[1], o[2], o[3], p[0], p[1]]))); } ok }
+            IpAddr::V6(x) => { let mut b = [0; 18]; b[..16].copy_from_slice(&x.octets()); b[16..].copy_from_slice(&p); let ok = self.v6.len() < CAP6; if ok { self.v6.push(Reverse((t, b))); } ok }
+        }
+    }
+    fn first(&self) -> Option<u32> { [self.v4.peek().map(|x| x.0.0), self.v6.peek().map(|x| x.0.0)].into_iter().flatten().min() }
+    fn pop(&mut self) -> Option<SocketAddr> {
+        let t = self.first()?;
+        if self.v4.peek().is_some_and(|x| x.0.0 == t) { self.v4.pop().map(|x| addr4(&x.0.1)) } else { self.v6.pop().map(|x| addr6(&x.0.1)) }
+    }
+    fn len(&self) -> usize { self.v4.len() + self.v6.len() }
+    fn iter(&self) -> impl Iterator<Item = (u32, SocketAddr)> + '_ {
+        self.v4.iter().map(|x| (x.0.0, addr4(&x.0.1))).chain(self.v6.iter().map(|x| (x.0.0, addr6(&x.0.1))))
+    }
+}
+
+fn addr4(b: &[u8; 6]) -> SocketAddr { SocketAddr::from(([b[0], b[1], b[2], b[3]], u16::from_be_bytes([b[4], b[5]]))) }
+fn addr6(b: &[u8; 18]) -> SocketAddr { SocketAddr::from((<[u8; 16]>::try_from(&b[..16]).unwrap(), u16::from_be_bytes([b[16], b[17]]))) }
+
+/// zero of the clock in Due
+static T0: LazyLock<Instant> = LazyLock::new(Instant::now);
+fn secs(t: Instant) -> u32 { t.saturating_duration_since(*T0).as_secs() as u32 }
+
+#[derive(Default)]
+pub struct Nodes {
+    due: [Due; NEW],
+    /// asked, no answer yet: the group it was picked from
+    asked: HashMap<SocketAddr, u8>,
+    /// packets sent and untried hashes received, fading out over ~5 minutes
+    avg: [(f64, f64); GROUPS],
+    /// answers by the interval the node asked for: up to 5 min, 1 h, 3 h, longer
+    iv: [u64; 4],
+}
+
+pub fn group(fresh: usize) -> usize { match fresh { 0 => 0, 1..=2 => 1, 3..=5 => 2, _ => 3 } }
+
+impl Nodes {
+    /// Group to ask now, None: nobody is due and there is no new node. r: a random number in 0..1
+    pub fn pick(&self, now: Instant, has_new: bool, r: f64) -> Option<usize> {
+        let ready: Vec<usize> = (0..GROUPS).filter(|g| if *g == NEW { has_new } else { self.due[*g].first().is_some_and(|t| t <= secs(now)) }).collect();
+        if r < EXPLORE && !ready.is_empty() { return Some(ready[(r / EXPLORE * ready.len() as f64) as usize % ready.len()]); }
+        ready.into_iter().max_by(|a, b| self.rate(*a).total_cmp(&self.rate(*b)))
+    }
+
+    /// untried hashes per packet; a group not measured yet comes first
+    pub fn rate(&self, g: usize) -> f64 { if self.avg[g].0 < MIN_SENT { f64::MAX } else { self.avg[g].1 / self.avg[g].0 } }
+
+    /// Takes the next node of a group that pick() returned (not of NEW: those wait in the caller's queue).
+    pub fn pop(&mut self, g: usize) -> Option<SocketAddr> { self.due[g].pop() }
+
+    pub fn sent(&mut self, a: SocketAddr, g: usize) {
+        // the silent ones are never taken out one by one
+        if self.asked.len() > 100_000 { self.asked.clear(); }
+        self.asked.insert(a, g as u8);
+        self.avg[g].0 += 1.0;
+    }
+
+    /// An answer with this many untried hashes; again: when the node will have others to show.
+    pub fn answered(&mut self, a: SocketAddr, fresh: usize, again: Option<Instant>) {
+        if let Some(g) = self.asked.remove(&a) { self.avg[g as usize].1 += fresh as f64; }
+        let g = group(fresh);
+        if let Some(t) = again { self.due[g].push(secs(t), a); }
+    }
+
+    pub fn interval(&mut self, secs: u64) { self.iv[match secs { 0..=300 => 0, 301..=3600 => 1, 3601..=10800 => 2, _ => 3 }] += 1; }
+
+    /// Writes who is due when: a restart must not forget it, those nodes show 10-40 times more untried hashes per packet
+    /// than nodes never asked. Record: group, due (unix s), IPv6 (or mapped IPv4) address, port.
+    pub fn save(&self, path: &str) -> std::io::Result<usize> {
+        let (now, unix) = (secs(Instant::now()), unix());
+        let mut v = Vec::with_capacity(self.len() * REC);
+        for (g, h) in self.due.iter().enumerate() {
+            for (t, a) in h.iter() {
+                v.push(g as u8);
+                v.extend_from_slice(&(unix + t.saturating_sub(now) as u64).to_le_bytes());
+                let ip = match a.ip() { IpAddr::V4(x) => x.to_ipv6_mapped(), IpAddr::V6(x) => x };
+                v.extend_from_slice(&ip.octets());
+                v.extend_from_slice(&a.port().to_le_bytes());
+            }
+        }
+        let tmp = format!("{path}.tmp");
+        std::fs::write(&tmp, &v)?;
+        std::fs::rename(&tmp, path)?;
+        Ok(v.len() / REC)
+    }
+
+    /// Reads the file back; returns the nodes in it. No file: nothing.
+    pub fn load(&mut self, path: &str) -> Vec<SocketAddr> {
+        let (now, unix) = (Instant::now(), unix());
+        let mut out = vec![];
+        for r in std::fs::read(path).unwrap_or_default().chunks_exact(REC) {
+            let (g, due) = (r[0] as usize, u64::from_le_bytes(r[1..9].try_into().unwrap()));
+            let ip = Ipv6Addr::from(<[u8; 16]>::try_from(&r[9..25]).unwrap());
+            let a = SocketAddr::new(ip.to_ipv4_mapped().map_or(IpAddr::V6(ip), IpAddr::V4), u16::from_le_bytes([r[25], r[26]]));
+            // 6 h is the longest interval there is
+            if g < NEW && self.due[g].push(secs(now + Duration::from_secs(due.saturating_sub(unix).min(21_600))), a) { out.push(a); }
+        }
+        out
+    }
+
+    /// Every 10 s: older results count less.
+    pub fn fade(&mut self) { for a in &mut self.avg { a.0 *= 0.97; a.1 *= 0.97; } }
+
+    pub fn len(&self) -> usize { self.due.iter().map(|h| h.len()).sum() }
+
+    pub fn report(&self) -> String {
+        (0..GROUPS).map(|g| format!("{} {:.2}/pk ({:.0}% of packets, {} wait)", NAMES[g], self.avg[g].1 / self.avg[g].0.max(1.0),
+            100.0 * self.avg[g].0 / self.avg.iter().map(|a| a.0).sum::<f64>().max(1.0), if g == NEW { 0 } else { self.due[g].len() })).collect::<Vec<_>>().join(" | ") + &format!(" | intervals to 5m/1h/3h/more: {:?}", self.iv)
+    }
+}
+
+/// Addresses met in the last 6-12 hours (two Bloom filters taking turns, 64 MB together): a node must not be asked again
+/// before its interval is over, and there are far more of them than a hash set can hold. About 1 in 200 is taken for
+/// a known one at 20 million addresses.
+pub struct Seen { cur: Vec<u64>, old: Vec<u64>, turned: Instant, n: usize }
+
+const SEEN_BITS: u64 = 1 << 28;
+const SEEN_TURN: Duration = Duration::from_secs(6 * 3600);
+
+impl Seen {
+    pub fn new() -> Seen { Seen { cur: vec![0; (SEEN_BITS / 64) as usize], old: vec![0; (SEEN_BITS / 64) as usize], turned: Instant::now(), n: 0 } }
+
+    /// false: met before
+    pub fn insert(&mut self, a: SocketAddr) -> bool {
+        use std::hash::{BuildHasher, RandomState};
+        static KEY: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+        if self.turned.elapsed() >= SEEN_TURN {
+            std::mem::swap(&mut self.cur, &mut self.old);
+            self.cur.fill(0);
+            self.turned = Instant::now();
+        }
+        let h = KEY.hash_one(a);
+        let at = |i: u64| { let b = (h & 0xffff_ffff).wrapping_add(i.wrapping_mul(h >> 32 | 1)) % SEEN_BITS; ((b / 64) as usize, 1u64 << (b % 64)) };
+        let has = |v: &Vec<u64>| (0..4).all(|i| { let (w, m) = at(i); v[w] & m != 0 });
+        // met in the turn before: not renewed, or a node mentioned often would never be asked again
+        if has(&self.cur) || has(&self.old) { return false; }
+        for i in 0..4 { let (w, m) = at(i); self.cur[w] |= m; }
+        self.n += 1;
+        true
+    }
+
+    /// addresses met since the start
+    pub fn len(&self) -> usize { self.n }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn a(i: u32) -> SocketAddr { SocketAddr::from((i.to_be_bytes(), 6881)) }
+
+    #[test]
+    fn the_best_group_goes_first() {
+        let (mut n, t) = (Nodes::default(), Instant::now());
+        assert_eq!(n.pick(t, false, 0.5), None);
+        for i in 0..400 { n.sent(a(i), NEW); n.answered(a(i), if i % 2 == 0 { 8 } else { 0 }, Some(t)); }
+        assert_eq!(n.len(), 400);
+        // both groups are unmeasured, so they are tried before new nodes (4 per packet)
+        for g in [3, 0] { for _ in 0..150 { let x = n.pop(g).unwrap(); for _ in 0..2 { n.sent(x, g); } n.answered(x, if g == 3 { 9 } else { 0 }, None); } }
+        assert_eq!(n.pick(t, true, 0.5), Some(3));
+        while n.pop(3).is_some() {}
+        assert_eq!(n.pick(t, true, 0.5), Some(NEW));
+        // nobody else left: the poor group is still better than nothing
+        assert_eq!(n.pick(t, false, 0.5), Some(0));
+        // a small part of the picks looks at every group that is ready
+        assert_eq!((n.pick(t, true, 0.0), n.pick(t, true, 0.049)), (Some(0), Some(NEW)));
+    }
+
+    #[test]
+    fn the_schedule_survives_a_restart() {
+        let p = std::env::temp_dir().join(format!("bdx-nodes-{}", std::process::id()));
+        let p = p.to_str().unwrap();
+        let (mut n, t) = (Nodes::default(), Instant::now());
+        let v6: SocketAddr = "[2a00::1]:7000".parse().unwrap();
+        n.answered(a(1), 9, Some(t));
+        n.answered(v6, 1, Some(t + Duration::from_secs(1000)));
+        assert_eq!(n.save(p).unwrap(), 2);
+        assert_eq!(std::mem::size_of::<Reverse<(u32, [u8; 6])>>(), 12);
+        let mut m = Nodes::default();
+        let mut got = m.load(p);
+        std::fs::remove_file(p).unwrap();
+        got.sort();
+        assert_eq!(got, [a(1), v6]);
+        let now = Instant::now();
+        assert_eq!((m.pick(now, false, 0.5), m.pop(3)), (Some(3), Some(a(1))));
+        assert_eq!((m.pick(now + Duration::from_secs(900), false, 0.5), m.pick(now + Duration::from_secs(1002), false, 0.5)), (None, Some(1)));
+        assert!(Nodes::default().load("/nonexistent").is_empty());
+    }
+
+    #[test]
+    fn seen_addresses_are_not_new() {
+        let mut s = Seen::new();
+        let n = (0..200_000).filter(|i| s.insert(a(*i))).count();
+        assert!(n > 199_900, "{n}");
+        assert_eq!((0..200_000).filter(|i| s.insert(a(*i))).count(), 0);
+        // one turn later they are still known, after two they are not
+        let back = Instant::now().checked_sub(SEEN_TURN);
+        if let Some(b) = back {
+            s.turned = b;
+            assert!(!s.insert(a(1)));
+            s.turned = b;
+            assert!(s.insert(a(1)) && !s.insert(a(1)));
+        }
+    }
+
+    #[test]
+    fn a_node_waits_for_its_interval() {
+        let (mut n, t) = (Nodes::default(), Instant::now());
+        n.sent(a(1), NEW);
+        n.answered(a(1), 7, Some(t + Duration::from_secs(60)));
+        assert_eq!(n.pick(t, false, 0.5), None);
+        assert_eq!(n.pick(t + Duration::from_secs(61), false, 0.5), Some(3));
+        assert_eq!(n.pop(3), Some(a(1)));
+    }
+}

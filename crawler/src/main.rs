@@ -48,6 +48,7 @@
 
 mod junk;
 mod mmsg;
+mod nodes;
 mod bencode;
 mod bloom;
 mod dhtkv;
@@ -91,7 +92,6 @@ const SEEN_CAP: usize = 1_000_000;
 /// nodes waiting to be asked for samples (--node-queue): answers bring new nodes ~10x faster than they are asked
 const NODE_QUEUE: &str = "200000";
 /// BEP 51 nodes waiting for their interval to pass
-const REQUERY_CAP: usize = 200_000;
 /// peer -> waiting swarms entries (--express)
 const WAITING_CAP: usize = 200_000;
 /// retry delays after a lookup without peers or a failed metadata job: 10 min, 1 h, 6 h, then daily, forever
@@ -323,14 +323,14 @@ struct State {
     lkq: store::DiskPq,
     gp_out: VecDeque<([u8; 20], SocketAddr)>,
     /// by due time: intervals differ from 1 min to 6 h
-    requery: BinaryHeap<Reverse<(Instant, SocketAddr)>>,
+    requery: nodes::Nodes,
     node_queue: usize,
     pending: HashMap<u32, ([u8; 20], Instant)>,
     lookups: HashMap<[u8; 20], Lookup>,
     timers: BinaryHeap<Reverse<(Instant, [u8; 20], u8)>>,
     ids: BTreeMap<[u8; 20], SocketAddr>,
     next_tid: u32,
-    seen: HashSet<SocketAddr>,
+    seen: nodes::Seen,
     fn_tried: HashSet<SocketAddr>,
     responded: HashSet<SocketAddr>,
     good: Vec<SocketAddr>,
@@ -379,6 +379,8 @@ struct State {
     hot_on: bool,
     /// lookups started, those without a fresh hash at hand, and what the latter take (see next_share, Filler)
     starts: u64,
+    /// untried hashes shown by nodes so far
+    fresh_n: usize,
     fills: u64,
     filler: Filler,
     /// share of packets that goes to lookups now
@@ -647,13 +649,11 @@ fn sight(st: &mut State, stats: &Stats, ih: &[u8], src: &str, from: SocketAddr) 
         let q = &mut st.hot[if e.tries > 0 { 0 } else { p.min(HOT_PRIO - 1) }];
         if q.len() >= HOT_CAP { q.pop_front(); }
         q.push_back((k, from, Instant::now()));
+        if e.tries == 0 { st.fresh_n += 1; }
     }
     Some(k)
 }
 
-/// Nodes list only hashes announced to them lately, so a hash sampled a moment ago has live peers and that node knows them,
-/// while the disk queue is mostly swarms that have died since. Looked up first: highest priority, newest sighting.
-/// Nothing is lost when an entry falls out: the copy in the disk queue stays.
 /// What to look up once no fresh hash waits: hashes that failed before and were shown again, or the queue on disk.
 /// The one that brings more metadata per packet gets most of the turns, the other enough to keep measuring it.
 #[derive(Default)]
@@ -684,6 +684,9 @@ fn next_share(share: f64, filler: f64, fresh: usize, min: f64, max: f64) -> f64 
     (share + d).clamp(min.min(max), max)
 }
 
+/// Nodes list only hashes announced to them lately, so a hash sampled a moment ago has live peers and that node knows them,
+/// while the disk queue is mostly swarms that have died since. Looked up first: highest priority, newest sighting.
+/// Nothing is lost when an entry falls out: the copy in the disk queue stays.
 const HOT_PRIO: usize = 8;
 const HOT_CAP: usize = 4096;
 const HOT_AGE: Duration = Duration::from_secs(120);
@@ -1053,15 +1056,17 @@ fn handle(st: &mut State, stats: &Stats, id: &[u8; 20], from: SocketAddr, msg: &
             }
             if let Some(s) = r.get(b"samples").and_then(|n| n.bytes()) {
                 stats.samples.fetch_add((s.len() / 20) as u64, Relaxed);
+                let had = st.fresh_n;
                 for c in s.chunks_exact(20) {
                     sight(st, stats, c, "s", from);
                 }
                 let iv = r.get(b"interval").and_then(|x| x.int()).unwrap_or(300).clamp(60, 21600) as u64;
                 let num = r.get(b"num").and_then(|x| x.int()).unwrap_or(0);
                 st.bep51.insert(from);
-                if num > (s.len() / 20) as i64 && st.requery.len() < REQUERY_CAP {
-                    st.requery.push(Reverse((Instant::now() + Duration::from_secs(iv), from)));
-                }
+                st.requery.interval(iv);
+                // everything it holds was in this answer: look again when new hashes may have come
+                let wait = if num > (s.len() / 20) as i64 { iv } else { iv.max(3600) };
+                st.requery.answered(from, st.fresh_n - had, Some(Instant::now() + Duration::from_secs(wait)));
             }
             None
         }
@@ -1443,9 +1448,9 @@ async fn main() {
     let ctx = make_ctx(&args, false).await;
     let (launch_tx, mut launch_rx) = mpsc::unbounded_channel::<([u8; 20], Vec<SocketAddr>)>();
     let st = Arc::new(Mutex::new(State {
-        queue: VecDeque::new(), lkq: store::DiskPq::open(&qdir, "lookup", MEM_LK, ok_lk), gp_out: VecDeque::new(), requery: BinaryHeap::new(), node_queue: args.num("--node-queue", NODE_QUEUE), pending: HashMap::new(),
+        queue: VecDeque::new(), lkq: store::DiskPq::open(&qdir, "lookup", MEM_LK, ok_lk), gp_out: VecDeque::new(), requery: nodes::Nodes::default(), node_queue: args.num("--node-queue", NODE_QUEUE), pending: HashMap::new(),
         lookups: HashMap::new(), timers: BinaryHeap::new(), ids: BTreeMap::new(),
-        next_tid: 0, seen: HashSet::new(), fn_tried: HashSet::new(), responded: HashSet::new(), good: vec![],
+        next_tid: 0, seen: nodes::Seen::new(), fn_tried: HashSet::new(), responded: HashSet::new(), good: vec![],
         bep51: HashSet::new(), tr: store::Track::new(1 << 20),
         retry: (0..RETRY_SECS.len()).map(|i| store::DiskFifo::open(&qdir.join(format!("retry{i}")), MEM_RETRY, store::Order::Fifo, ok_retry)).collect(),
         out: hashlog::append(&out_path, hashlog::IH).expect("open out"),
@@ -1460,7 +1465,7 @@ async fn main() {
         cls: HashMap::new(), yld: Default::default(),
         lk_enough: args.num("--lk-enough", "3"), junk: args.get("--junk", "1") == "1", known: None,
         hot: vec![VecDeque::new(); HOT_PRIO], hot_on: args.get("--hot", "1") == "1", cls_next: None,
-        starts: 0, fills: 0, filler: Filler::default(), share: gp_max,
+        fresh_n: 0, starts: 0, fills: 0, filler: Filler::default(), share: gp_max,
     }));
     // --filter URL: the collector's Bloom filter of infohashes it has (refetched every --filter-secs)
     let filter_url = args.get("--filter", "");
@@ -1633,6 +1638,14 @@ async fn main() {
         Some(t)
     } else { None };
 
+    // who showed hashes in earlier runs, and when each may be asked again
+    let due_path = qdir.join("sample-due.bin").to_string_lossy().to_string();
+    {
+        let mut s = st.lock().unwrap();
+        let v = s.requery.load(&due_path);
+        eprintln!("loaded {} nodes to ask again from {due_path}", v.len()); // they count as met
+        for a in v { s.seen.insert(a); }
+    }
     // saved nodes first (they answered last time, most do BEP 51), then the bootstrap routers
     let saved = load_nodes(&nodes_path);
     eprintln!("loaded {} saved nodes from {nodes_path}", saved.len());
@@ -1742,7 +1755,7 @@ async fn main() {
 
     // metrics + pending cleanup
     {
-        let (st, stats, meta_out, nodes_path, ctx, trap, metaq) = (st.clone(), stats.clone(), meta_out.clone(), nodes_path.clone(), ctx.clone(), trap.clone(), metaq.clone());
+        let (st, stats, meta_out, nodes_path, ctx, trap, metaq, due_path) = (st.clone(), stats.clone(), meta_out.clone(), nodes_path.clone(), ctx.clone(), trap.clone(), metaq.clone(), due_path.clone());
         tokio::spawn(async move {
             let t0 = Instant::now();
             let (mut ls, mut lr, mut li, mut lg, mut lm) = (0u64, 0u64, 0u64, 0u64, 0u64);
@@ -1775,7 +1788,7 @@ async fn main() {
                     // soft memory limit: past it, shed every rebuildable set at once
                     if rss_mb() > mem_mb {
                         stats.mem_shed.fetch_add(1, Relaxed);
-                        x.seen.clear(); x.fn_tried.clear(); x.responded.clear(); x.bep51.clear();
+                        x.fn_tried.clear(); x.responded.clear(); x.bep51.clear();
                         x.ann_out.clear(); x.ann_hi.clear();
                         // every second node: lookups need near nodes in the whole ID space
                         let mut odd = false;
@@ -1783,12 +1796,14 @@ async fn main() {
                         x.queue.truncate(NODES_SAVE_MAX); x.queue.shrink_to_fit();
                         ctx.dead.lock().unwrap().clear();
                         ctx.good_tr.lock().unwrap().clear();
-                        x.seen.shrink_to_fit(); x.fn_tried.shrink_to_fit(); x.responded.shrink_to_fit();                    }
-                    if x.seen.len() > SEEN_CAP { x.seen.clear(); }
+                        x.fn_tried.shrink_to_fit(); x.responded.shrink_to_fit();
+                    }
                     if x.fn_tried.len() > SEEN_CAP { x.fn_tried.clear(); }
                     if x.responded.len() > SEEN_CAP { x.responded.clear(); }
                     if t0.elapsed().as_secs() / 60 != mem_min {
                         mem_min = t0.elapsed().as_secs() / 60;
+                        // for a crash; a clean stop saves it too
+                        if mem_min % 10 == 0 { if let Err(e) = x.requery.save(&due_path) { eprintln!("{due_path}: {e}"); } }
                         let y: Vec<String> = (0..CLASSES).map(|c| { let [l, p, q, j, m] = x.yld[c];
                             format!("{} lk={l} pk={p} peers={q} jobs={j} meta={m} ({:.1}/1000pk)", CLASS_NAMES[c], 1000.0 * m as f64 / p.max(1) as f64) }).collect();
                         eprintln!("yield: {} | sampled={} new={}", y.join(" | "), stats.samples.load(Relaxed), stats.new_ih.load(Relaxed));
@@ -1797,6 +1812,7 @@ async fn main() {
                                 format!("{i} lk={l} pk/lk={:.1} with peers={:.0}% peers/lk={:.1} dials={d} meta={m} ({:.1}/1000pk {:.1}/1000dials {:.1}/1000lk)", k(p, l), 100.0 * k(w, l), k(n, l), 1000.0 * k(m, p), 1000.0 * k(m, d), 1000.0 * k(m, l)) }).collect();
                             eprintln!("ab: {}", v.join(" | "));
                         }
+                        eprintln!("sampling, untried hashes: {}", x.requery.report());
                         eprintln!("mix: lookups {:.1}% of packets, disk queue {:.0}% of the fillers, fresh waiting {}", x.share * 100.0, x.filler.disk() * 100.0, x.hot[1..].iter().map(|q| q.len()).sum::<usize>());
                         let (used, free) = heap_mb();
                         eprintln!("mem: rss={} heap={used} free={free} track={} junk_ports={} | queue={} requery={} seen={} fn={} resp={} ids={} good={} pending={} gp_out={} timers={} dead={} good_tr={}",
@@ -1903,6 +1919,7 @@ async fn main() {
                                         let y = |c: &[usize]| c.iter().fold((0, 0), |a, c| (a.0 + s.yld[*c][Y_PK], a.1 + s.yld[*c][Y_META]));
                                         let tot = [y(&[7]), y(&[0, 1, 2])];
                                         s.filler.update(tot);
+                                        s.requery.fade();
                                     }
                                 }
                                 let share = if lk_backlog == 0 || s.lkq.len() <= lk_backlog { gp_share } else if s.hot_on { s.share } else { gp_max };
@@ -1982,10 +1999,12 @@ async fn main() {
                                 while b.len() < n {
                                     let tid: [u8; 2] = rng.gen();
                                     let target: [u8; 20] = rng.gen();
-                                    if let Some(&Reverse((due, a))) = s.requery.peek() {
-                                        if due <= now { s.requery.pop(); b.push((a, query(Q::Sample, &id, &target, &tid), false)); continue; }
+                                    if let Some(g) = s.requery.pick(now, !s.queue.is_empty(), rng.gen()) {
+                                        let (a, k) = if g == nodes::NEW { s.queue.pop_front().unwrap() } else { (s.requery.pop(g).unwrap(), Q::Sample) };
+                                        if matches!(k, Q::Sample) { s.requery.sent(a, g); }
+                                        b.push((a, query(k, &id, &target, &tid), false));
+                                        continue;
                                     }
-                                    if let Some((a, k)) = s.queue.pop_front() { b.push((a, query(k, &id, &target, &tid), false)); continue; }
                                     if gp(s, &mut b) { continue; }
                                     if s.good.is_empty() { break; }
                                     let a = s.good[rng.gen_range(0..s.good.len())];
@@ -2059,6 +2078,7 @@ async fn main() {
     let _ = meta_out.lock().unwrap().flush();
     let s = st.lock().unwrap();
     save_nodes(&s, &nodes_path);
+    if let Err(e) = s.requery.save(&due_path) { eprintln!("{due_path}: {e}"); }
     let el = t0.elapsed().as_secs_f64();
     let ih = stats.new_ih.load(Relaxed);
     let ok = stats.meta_ok.load(Relaxed);

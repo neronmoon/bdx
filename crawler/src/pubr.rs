@@ -380,7 +380,7 @@ pub fn run(c: Cfg) {
     let mut behind = false;
     loop {
         if !behind { std::thread::sleep(Duration::from_secs(c.seg_secs)); }
-        behind = std::fs::metadata(&c.log).map(|m| m.len()).unwrap_or(0) > st["offset"].as_u64().unwrap_or(0) + c.seg_bytes;
+        behind = std::fs::metadata(&c.log).map(|m| m.len()).unwrap_or(0) > st["offset"].as_u64().unwrap_or(0) + 2 * c.seg_bytes; // a whole segment more is waiting; a small rest waits for its turn
         // level 0: new complete lines of the log
         let a = st["offset"].as_u64().unwrap();
         let probe = format!("{}/work/probe", c.dir);

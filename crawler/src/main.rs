@@ -23,12 +23,13 @@
 //!    gave us tokens; peers downloading that torrent dial us (TCP or uTP, plain or MSE), which gets
 //!    through their NAT, and we take the metadata from them. --trap-share of the packet budget.
 //!
-//! Usage: bdx-crawler --duration 120 --pps 2000 --out data/crawl/ih.tsv
+//! Usage: bdx-crawler --duration 120 --pps 2000 --out data/crawl/ih.bin
 //!        [--meta-out data/crawl/meta.jsonl] [--meta-conc 500] [--gp-share 0.5] [--fetch-secs 6] [--port 0]
 //!        [--nodes data/crawl/nodes.txt] [--near 8] [--near-prio 0] [--utp 1] [--pex 0] [--mse 1] [--par 4] [--hp 0.0]
 //!        [--wt wss://tracker --wt-sample 0.05 --wt-offers 3] [--dial-rate 0] [--ipv6 auto]
 //!        [--trap-port 0 --trap-share 0.2 --trap-conc 2000 --trap-cap 300000 --trap-in-max 300 --ann-max 500 --ann-empty 0] [--mem-mb 700]
-//!        [--dedup-only 1]   (remove repeats from the queues of --queue-dir and exit)
+//!        bdx-crawler log-dump FILE   (a binary log as text: ih.bin, *.done.bin, live.bin)
+//!        [--live-mb 512] [--dedup-only 1]   (remove repeats from the queues of --queue-dir and exit)
 //!        bdx-crawler probe --ih HEX --peers ip:port,... [--utp 1] [--pex 1] [--hp 1] [--fetch-secs 10]
 //!                          [--wt ws://127.0.0.1:PORT --wt-local 1]
 //!        bdx-crawler replay --jobs FILE [--conc 300] [feature flags]   (FILE from --jobs-out)
@@ -36,9 +37,9 @@
 //! 6. Nothing found is dropped, everything is deduplicated (store.rs): every infohash ever seen sits in
 //!    one compact map (12 bytes: which nodes showed it, demand, state, failed attempts) loaded at start from
 //!    --out and --meta-out, so restarts don't redo work. Lookups wait in a 32-level priority queue (distinct
-//!    nodes holding the hash, +demand from incoming get_peers, -failed attempts), metadata jobs in another
+//!    nodes holding the hash, -failed attempts), metadata jobs in another
 //!    (live peers), both spilling to --queue-dir on disk. A lookup without peers or a failed job is retried
-//!    after 10 min, 1 h, 6 h, then daily (a get_peers from someone pulls it forward).
+//!    after 10 min, 1 h, 6 h, then daily. Incoming get_peers teach us new hashes but don't raise priority.
 //! Known-good nodes are loaded from --nodes at start (before the bootstrap routers) and saved back
 //! every 10 s and at exit, so a restart doesn't depend on the routers answering.
 //! Prints metrics every 10 s and a final "SUMMARY {...}" line.
@@ -49,6 +50,7 @@ mod bencode;
 mod bloom;
 mod dhtkv;
 mod dist;
+mod hashlog;
 mod torrent;
 mod meta;
 mod mse;
@@ -84,6 +86,12 @@ const BOOTSTRAP: &[&str] = &[
 const NODES_SAVE_MAX: usize = 5000;
 const IDS_CAP: usize = 1_000_000;
 const SEEN_CAP: usize = 1_000_000;
+/// nodes waiting to be asked for samples (--node-queue): answers bring new nodes ~10x faster than they are asked
+const NODE_QUEUE: &str = "200000";
+/// BEP 51 nodes waiting for their interval to pass
+const REQUERY_CAP: usize = 200_000;
+/// peer -> waiting swarms entries (--express)
+const WAITING_CAP: usize = 200_000;
 /// retry delays after a lookup without peers or a failed metadata job: 10 min, 1 h, 6 h, then daily, forever
 const RETRY_SECS: [u64; 4] = [600, 3600, 6 * 3600, 24 * 3600];
 /// items kept in memory per queue bucket; the rest waits on disk (nothing is dropped)
@@ -114,13 +122,10 @@ fn put(st: &mut State, ih: &[u8; 20], e: Ent) { st.tr.set(store::key(ih), e.pack
 fn is_done(st: &Mutex<State>, ih: &[u8; 20]) -> bool { ent(&st.lock().unwrap(), ih).is_some_and(|e| e.st == S_DONE) }
 
 /// Lookup priority 0..31: distinct nodes that hold the hash (more nodes ~ more announcing peers),
-/// +8/+12 when someone is looking for it right now, -2 per failed attempt.
+/// -2 per failed attempt. Demand (incoming get_peers) doesn't count: 13% of the hashes others ask for have peers
+/// against 90% of the sampled ones, 0.9 against 11 metadata per 1000 packets (exp/13).
 fn prio(e: &Ent) -> usize {
-    let mut p = e.mask.count_ones() as i32;
-    if e.dem > 0 { p += 8; }
-    if e.dem > 2 { p += 4; }
-    p -= 2 * e.tries as i32;
-    p.clamp(0, 31) as usize
+    (e.mask.count_ones() as i32 - 2 * e.tries as i32).clamp(0, 31) as usize
 }
 
 fn ip_bit(a: &SocketAddr) -> u32 {
@@ -202,9 +207,12 @@ fn addr_len(a: &SocketAddr) -> usize { if a.is_ipv4() { 7 } else { 19 } }
 /// Start: the queues are the source of truth for what waits where. Every queue is read once, each infohash keeps one
 /// place (its state goes into the map, so a new sighting does not queue it again), repeats are removed from disk.
 /// Order of preference: metadata job, lookup someone asked for, waiting retry, plain lookup.
-fn restore(st: &mut State, metaq: &mut store::DiskPq) {
+/// With a snapshot of the map (saved by a clean stop) only the short metadata queue is read.
+fn restore(st: &mut State, metaq: &mut store::DiskPq, snap: bool) {
     let t = Instant::now();
     let State { tr, lkq, retry, refresh, relk, .. } = st;
+    // work that was in flight at the stop is in the queues again; jobs are claimed below
+    if snap { tr.each_mut(|v| { let mut e = Ent::unpack(*v); if matches!(e.st, S_LOOKUP | S_META) { e.st = S_NONE; *v = e.pack(); } }); }
     let mut claim = |ih: &[u8], f: &dyn Fn(&mut Ent) -> bool| -> bool {
         let k = store::key(ih.try_into().unwrap());
         let mut e = tr.get(k).map(Ent::unpack).unwrap_or_default();
@@ -216,6 +224,7 @@ fn restore(st: &mut State, metaq: &mut store::DiskPq) {
     let (mut gm, mut gl, mut gr, mut gf) = (store::Gc::default(), store::Gc::default(), store::Gc::default(), store::Gc::default());
     // bucket 31 last: its express copies carry a single peer, the first copy has them all
     for p in (0..31).rev().chain([31]) { gm += metaq.compact(p, |it| claim(&it[..20], &|e| free(e, S_META))); }
+    if snap { eprintln!("dedup metadata: {} of {} items kept; other queues as saved, {:.1}s", gm.kept, gm.total, t.elapsed().as_secs_f64()); return; }
     let mut look = |claim: &mut dyn FnMut(&[u8], &dyn Fn(&mut Ent) -> bool) -> bool, r: std::ops::Range<usize>| for p in r.rev() {
         gl += lkq.compact(p, |it| claim(&it[..20], &|e| { let ok = free(e, S_QUEUED); if ok { e.qp = p as u8; } ok }));
     };
@@ -295,7 +304,9 @@ struct State {
     /// lookups waiting for get_peers budget, by priority; overflow on disk
     lkq: store::DiskPq,
     gp_out: VecDeque<([u8; 20], SocketAddr)>,
-    requery: VecDeque<(Instant, SocketAddr)>,
+    /// by due time: intervals differ from 1 min to 6 h
+    requery: BinaryHeap<Reverse<(Instant, SocketAddr)>>,
+    node_queue: usize,
     pending: HashMap<u32, ([u8; 20], Instant)>,
     lookups: HashMap<[u8; 20], Lookup>,
     timers: BinaryHeap<Reverse<(Instant, [u8; 20], u8)>>,
@@ -335,6 +346,11 @@ struct State {
     rf_div: u64,
     /// finish a lookup when the sampling node itself returns peers (1 packet instead of ~17)
     lk_early: bool,
+    /// which kind of lookup each hash in work came from, and what the kinds bring (the yield: line)
+    cls: HashMap<[u8; 20], u8>,
+    yld: [[u64; 5]; CLASSES],
+    /// finish a full lookup once this many peers are known (0: ask all the closest nodes)
+    lk_enough: usize,
     /// infohashes the collector already has (--filter): no lookup, no metadata
     known: Option<Arc<bloom::Bloom>>,
 }
@@ -393,6 +409,8 @@ struct Stats {
 
 /// IPv6 in use (a global IPv6 route exists and --ipv6 isn't 0): v6 addresses are dropped otherwise.
 pub static V6: AtomicBool = AtomicBool::new(false);
+/// set at the end of a run (under the state lock): metadata that arrives later is not accepted
+static STOPPING: AtomicBool = AtomicBool::new(false);
 
 pub fn public(ip: IpAddr) -> bool {
     match ip {
@@ -472,6 +490,18 @@ fn rss_mb() -> u64 {
         .map(|kb| kb / 1024).unwrap_or(0)
 }
 
+/// glibc heap, MB: (in use, freed but kept by the allocator).
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn heap_mb() -> (usize, usize) {
+    #[repr(C)]
+    struct Mallinfo2 { arena: usize, ordblks: usize, smblks: usize, hblks: usize, hblkhd: usize, usmblks: usize, fsmblks: usize, uordblks: usize, fordblks: usize, keepcost: usize }
+    extern "C" { fn mallinfo2() -> Mallinfo2; }
+    let m = unsafe { mallinfo2() };
+    ((m.uordblks + m.hblkhd) >> 20, m.fordblks >> 20)
+}
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn heap_mb() -> (usize, usize) { (0, 0) }
+
 fn now_s() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() }
 
 fn xor(a: &[u8; 20], b: &[u8; 20]) -> [u8; 20] {
@@ -548,8 +578,8 @@ fn unhex(s: &str) -> Option<[u8; 20]> {
 
 /// Returns true if the infohash is new.
 /// Every sighting of an infohash: logged to --out once, its priority raised by distinct nodes
-/// that hold it and by demand (incoming get_peers), a lookup queued unless one is pending or done.
-fn sight(st: &mut State, stats: &Stats, ih: &[u8], src: &str, from: SocketAddr, peer: Option<SocketAddr>) -> Option<[u8; 20]> {
+/// that hold it, a lookup queued unless one is pending or done. Demand (incoming get_peers) is only counted.
+fn sight(st: &mut State, stats: &Stats, ih: &[u8], src: &str, from: SocketAddr) -> Option<[u8; 20]> {
     let Ok(k) = <[u8; 20]>::try_from(ih) else { return None };
     let cur = ent(st, &k);
     if cur.is_none() {
@@ -559,24 +589,21 @@ fn sight(st: &mut State, stats: &Stats, ih: &[u8], src: &str, from: SocketAddr, 
             "g" => stats.new_gp.fetch_add(1, Relaxed),
             _ => stats.new_ann.fetch_add(1, Relaxed),
         };
-        let p = peer.map(|p| p.to_string()).unwrap_or_default();
-        let _ = writeln!(st.out, "{}\t{}\t{}\t{}", hex(&k), src, now_s(), p);
+        let _ = st.out.write_all(&hashlog::ih_rec(&k, now_s()));
     }
     let mut e = cur.unwrap_or_default();
     if cur.is_none() && st.known.as_ref().is_some_and(|b| b.has(&k)) {
         e.st = S_DONE;
         stats.filtered.fetch_add(1, Relaxed);
     }
-    e.mask |= ip_bit(&from);
-    if src == "g" { e.dem = e.dem.saturating_add(1); }
+    // a node that asks for the hash is looking for it, not holding it: known from demand alone, it stays in the last bucket
+    if src == "g" { e.dem = e.dem.saturating_add(1); } else { e.mask |= ip_bit(&from); }
     let p = prio(&e);
     let origin = if src == "s" { Some(from) } else { None };
     match e.st {
         S_NONE => enqueue(st, &mut e, &k, p, origin),
         // already queued: a second copy only for a priority twice as high (1, 2, 4, 8, 16), not for every new node
         S_QUEUED if p >= (2 * e.qp as usize).max(1) => { enqueue(st, &mut e, &k, p, origin); stats.lk_bumped.fetch_add(1, Relaxed); }
-        // waiting for a retry but someone wants it now: don't wait
-        S_RETRY if src == "g" => { enqueue(st, &mut e, &k, p, None); stats.retry_now.fetch_add(1, Relaxed); }
         _ => {}
     }
     put(st, &k, e);
@@ -620,6 +647,16 @@ fn due_retries(st: &mut State, stats: &Stats) {
     }
 }
 
+/// kinds of lookups: never tried, tried before, someone asked for it, refresh cycle
+const CLASSES: usize = 4;
+const CLASS_NAMES: [&str; CLASSES] = ["new", "retry", "wanted", "relook"];
+/// columns of State::yld
+const Y_LK: usize = 0;
+const Y_PK: usize = 1;
+const Y_PEERS: usize = 2;
+const Y_JOB: usize = 3;
+const Y_META: usize = 4;
+
 const T_STEP: u8 = 0;
 const T_FINAL: u8 = 1;
 
@@ -643,6 +680,11 @@ fn start_full(st: &mut State, stats: &Stats, ih: [u8; 20], origin: Option<Socket
     let now = Instant::now();
     let mut l = new_lookup(Kind::Full, origin);
     l.relk = relk;
+    let e = ent(st, &ih).unwrap_or_default();
+    let c = if relk { 3 } else if e.dem > 0 { 2 } else if e.tries > 0 { 1 } else { 0 };
+    if st.cls.len() > 200_000 { st.cls.clear(); }
+    st.cls.insert(ih, c);
+    st.yld[c as usize][Y_LK] += 1;
     let mut c = nearest(&st.ids, &ih, 2 * st.near.max(1));
     c.extend_from_slice(extra);
     c.sort_by_key(|(i, _)| xor(i, &ih));
@@ -742,9 +784,17 @@ fn finish(st: &mut State, stats: &Stats, ih: [u8; 20]) {
     ord.sort_by_key(|x| Reverse(x.0));
     l.peers = ord.into_iter().map(|x| x.1).collect();
     let np = l.peers.len();
-    let _ = writeln!(st.live, "{}\t{}\t{}\t{}\t{}", hex(&ih), now_s(), np, if l.kind == Kind::Full { "f" } else { "r" }, l.holders.len());
+    let _ = st.live.write_all(&hashlog::live_rec(&ih, now_s(), np, l.kind == Kind::Full, l.holders.len()));
     stats.lk_pk.fetch_add(l.pk as u64, Relaxed);
     let mut e = ent(st, &ih).unwrap_or_default();
+    if l.kind == Kind::Full {
+        if let Some(&c) = st.cls.get(&ih) {
+            let y = &mut st.yld[c as usize];
+            y[Y_PK] += l.pk as u64;
+            if np > 0 { y[Y_PEERS] += 1; }
+            if np > 0 && matches!(e.st, S_LOOKUP | S_RETRY | S_NONE | S_QUEUED) { y[Y_JOB] += 1; } else { st.cls.remove(&ih); }
+        }
+    }
     if l.kind == Kind::Refresh {
         if np == 0 {
             // the remembered nodes have nothing now: find the current ones
@@ -830,10 +880,11 @@ fn handle(st: &mut State, stats: &Stats, id: &[u8; 20], from: SocketAddr, msg: &
                 let nid: [u8; 20] = nid;
                 if a.port() == 0 || !public(a.ip()) { continue; }
                 got_nodes.push((nid, a));
-                if st.seen.insert(a) {
+                if st.ids.len() < IDS_CAP { st.ids.insert(nid, a); }
+                // a full queue: the node is not marked as seen, so it gets in when it shows up again
+                if (st.node_queue == 0 || st.queue.len() < st.node_queue) && st.seen.insert(a) {
                     if a.is_ipv6() { stats.nodes6.fetch_add(1, Relaxed); }
                     st.queue.push_back((a, Q::Sample));
-                    if st.ids.len() < IDS_CAP { st.ids.insert(nid, a); }
                 }
             }
             // get_peers answer: 4-byte transaction id maps back to the infohash
@@ -865,7 +916,8 @@ fn handle(st: &mut State, stats: &Stats, id: &[u8; 20], from: SocketAddr, msg: &
                                     None => {}
                                 }
                             }
-                            if l.kind == Kind::Full && st.lk_early && l.origin == Some(from) && !peers.is_empty() {
+                            let enough = st.lk_enough > 0 && l.peers.len() >= st.lk_enough;
+                            if l.kind == Kind::Full && (enough || st.lk_early && l.origin == Some(from) && !peers.is_empty()) {
                                 // the sampling node already has peers: enough for metadata now; the refresh
                                 // cycle does the full lookup later (holders older than the max age)
                                 finish(st, stats, ih);
@@ -884,13 +936,13 @@ fn handle(st: &mut State, stats: &Stats, id: &[u8; 20], from: SocketAddr, msg: &
             if let Some(s) = r.get(b"samples").and_then(|n| n.bytes()) {
                 stats.samples.fetch_add((s.len() / 20) as u64, Relaxed);
                 for c in s.chunks_exact(20) {
-                    sight(st, stats, c, "s", from, None);
+                    sight(st, stats, c, "s", from);
                 }
                 let iv = r.get(b"interval").and_then(|x| x.int()).unwrap_or(300).clamp(60, 21600) as u64;
                 let num = r.get(b"num").and_then(|x| x.int()).unwrap_or(0);
                 st.bep51.insert(from);
-                if num > (s.len() / 20) as i64 {
-                    st.requery.push_back((Instant::now() + Duration::from_secs(iv), from));
+                if num > (s.len() / 20) as i64 && st.requery.len() < REQUERY_CAP {
+                    st.requery.push(Reverse((Instant::now() + Duration::from_secs(iv), from)));
                 }
             }
             None
@@ -909,7 +961,7 @@ fn handle(st: &mut State, stats: &Stats, id: &[u8; 20], from: SocketAddr, msg: &
                         let implied = a.get(b"implied_port").and_then(|x| x.int()).unwrap_or(0) == 1;
                         let port = if implied { from.port() } else { a.get(b"port").and_then(|x| x.int()).unwrap_or(0) as u16 };
                         let peer = SocketAddr::new(from.ip(), port);
-                        if let Some(k) = sight(st, stats, ih, "a", from, Some(peer)) {
+                        if let Some(k) = sight(st, stats, ih, "a", from) {
                             // the announcing peer has it: fetch right away unless a job is running or done
                             if let Some(mut e) = ent(st, &k) {
                                 if port != 0 && matches!(e.st, S_NONE | S_QUEUED | S_LOOKUP | S_RETRY) {
@@ -924,8 +976,8 @@ fn handle(st: &mut State, stats: &Stats, id: &[u8; 20], from: SocketAddr, msg: &
                 }
                 b"find_node" => Some(reply(id, tid, b"5:nodes0:")),
                 b"get_peers" => {
-                    // someone wants this swarm right now: demand raises its lookup priority
-                    if let Some(ih) = a.get(b"info_hash").and_then(|x| x.bytes()) { sight(st, stats, ih, "g", from, None); }
+                    // a new hash is learned this way too
+                    if let Some(ih) = a.get(b"info_hash").and_then(|x| x.bytes()) { sight(st, stats, ih, "g", from); }
                     Some(reply(id, tid, b"5:nodes0:5:token4:bdx1"))
                 }
                 b"sample_infohashes" => Some(reply(id, tid, b"8:intervali300e5:nodes0:3:numi0e7:samples0:")),
@@ -966,6 +1018,7 @@ async fn make_ctx(a: &Args, allow_local: bool) -> Arc<peer::Ctx> {
         good_first: a.get("--good-first", "0") == "1",
         hp_sample: a.num("--hp", "0"),
         opts: meta::Opts {
+            idle: Duration::from_millis(a.num("--idle-ms", "6000")),
             pex_wait: Duration::from_millis(a.num("--pex-wait-ms", "1500")),
             hp_targets: a.num("--hp-targets", "4"),
             hp_wait: Duration::from_millis(a.num("--hp-wait-ms", "4000")),
@@ -975,6 +1028,10 @@ async fn make_ctx(a: &Args, allow_local: bool) -> Arc<peer::Ctx> {
         good_tr: Mutex::new(HashMap::new()),
         good_tx: Mutex::new(None),
         dial_rate: a.num("--dial-rate", "0"),
+        hs_to: Duration::from_millis(a.num("--hs-ms", "6000")),
+        dial_tries: a.num("--dial-tries", "2"),
+        sim_loss: a.num("--sim-loss", "0"),
+        trace: std::env::var_os("BDX_PTRACE").is_some(),
         dial_bucket: Mutex::new((0.0, std::time::Instant::now())),
     })
 }
@@ -986,7 +1043,16 @@ fn init_v6(a: &Args) {
 
 fn trap_opts(_a: &Args) -> meta::Opts {
     // nothing uses PEX from incoming peers: release the slot as soon as a peer has no metadata
-    meta::Opts { pex_wait: Duration::from_millis(0), hp_targets: 0, hp_wait: Duration::from_millis(0) }
+    meta::Opts { idle: Duration::from_secs(10), pex_wait: Duration::from_millis(0), hp_targets: 0, hp_wait: Duration::from_millis(0) }
+}
+
+/// True for an empty or missing file too.
+fn ends_with_newline(p: &str) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(p) else { return true };
+    let mut b = [0u8; 1];
+    if f.seek(SeekFrom::End(-1)).is_err() { return true; }
+    f.read_exact(&mut b).is_err() || b[0] == b'\n'
 }
 
 /// Trap test: listen on --trap-port for --ih and wait for one peer to dial in and hand over metadata.
@@ -1037,16 +1103,24 @@ async fn replay(a: Args) {
     let sem = Arc::new(Semaphore::new(a.num("--conc", "300")));
     let fetch = Duration::from_secs(a.num("--fetch-secs", "6"));
     let ok = Arc::new(AtomicU64::new(0));
+    // --fail-out FILE: the jobs that gave nothing, in the same format (to measure what a retry brings)
+    let failed = Arc::new(Mutex::new(vec![]));
     let t0 = Instant::now();
     let mut js = tokio::task::JoinSet::new();
     for (ih, peers) in jobs.iter().cloned() {
-        let (sem, ctx, ok) = (sem.clone(), ctx.clone(), ok.clone());
+        let (sem, ctx, ok, failed) = (sem.clone(), ctx.clone(), ok.clone(), failed.clone());
         js.spawn(async move {
             let _p = sem.acquire_owned().await;
-            if peer::job(ctx, ih, peers, fetch).await.as_deref().and_then(meta::parse).is_some() { ok.fetch_add(1, Relaxed); }
+            if peer::job(ctx, ih, peers, fetch).await.as_deref().and_then(meta::parse).is_some() { ok.fetch_add(1, Relaxed); } else { failed.lock().unwrap().push(ih); }
         });
     }
     while js.join_next().await.is_some() {}
+    let fo = a.get("--fail-out", "");
+    if !fo.is_empty() {
+        let f: HashSet<[u8; 20]> = failed.lock().unwrap().iter().copied().collect();
+        let t: String = jobs.iter().filter(|j| f.contains(&j.0)).map(|(h, p)| format!("{}\t{}\n", hex(h), p.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(","))).collect();
+        std::fs::write(&fo, t).expect("write --fail-out");
+    }
     println!("{}", json!({"REPLAY": {"jobs": jobs.len(), "ok": ok.load(Relaxed), "secs": t0.elapsed().as_secs_f64().round(),
         "cpu_s": cpu_s(), "peer": ctx.stats.json(), "wt": ctx.wt.as_ref().map(|w| w.stats.json())}}));
 }
@@ -1104,6 +1178,8 @@ fn pub_cfg(a: &Args, log: String, dir: String) -> pubr::Cfg {
 
 /// collect | mirror | magnets | alive | keygen | dht-get | dht-put | backfill-files (see dist.rs)
 fn dist_tools(a: Args, sc: &str) {
+    let nodes = a.get("--nodes", "");
+    if !nodes.is_empty() { *dhtkv::SEEDS.lock().unwrap() = load_nodes(&nodes).into_iter().filter(|a| a.is_ipv4()).collect(); }
     match sc {
         "collect" => {
             let log = a.get("--meta-out", "data/collect/meta.jsonl");
@@ -1173,6 +1249,10 @@ async fn main() {
     if let Some(sc) = raw.get(1).filter(|s| ["collect", "mirror", "magnets", "alive", "backfill-torrents", "keygen", "dht-get", "dht-put", "backfill-files"].contains(&s.as_str())).cloned() {
         return tokio::task::spawn_blocking(move || dist_tools(Args(raw), &sc)).await.unwrap();
     }
+    if raw.get(1).map(|s| s.as_str()) == Some("log-dump") {
+        if let Err(e) = hashlog::dump(raw.get(2).map(|s| s.as_str()).unwrap_or("")) { if e.kind() != std::io::ErrorKind::BrokenPipe { eprintln!("log-dump: {e}"); std::process::exit(1); } }
+        return;
+    }
     if raw.get(1).map(|s| s.as_str()) == Some("probe") { return probe(Args(raw)).await; }
     if raw.get(1).map(|s| s.as_str()) == Some("replay") { return replay(Args(raw)).await; }
     if raw.get(1).map(|s| s.as_str()) == Some("trap") { return trap_probe(Args(raw)).await; }
@@ -1194,8 +1274,15 @@ async fn main() {
     let duration: u64 = args.num("--duration", "120");
     let pps: u64 = args.num("--pps", "2000");
     let port: u16 = args.num("--port", "0");
-    let out_path = args.get("--out", "ih.tsv");
-    let meta_path = args.get("--meta-out", &format!("{}.meta.jsonl", out_path.trim_end_matches(".tsv")));
+    // binary logs (hashlog.rs); names ending in .tsv are the text logs of older versions, converted below
+    let out_arg = args.get("--out", "ih.bin");
+    let out_path = hashlog::bin(&out_arg);
+    let stem = out_path.trim_end_matches(".bin").to_string();
+    let meta_path = args.get("--meta-out", &format!("{stem}.meta.jsonl"));
+    // before the publisher starts: it appends to the .done list
+    for (text, to, rec) in [(format!("{stem}.tsv"), out_path.clone(), hashlog::IH), (format!("{meta_path}.done"), hashlog::done_path(&meta_path), hashlog::DONE)] {
+        if let Err(e) = hashlog::convert(&text, &to, rec) { eprintln!("log: converting {text}: {e}"); std::process::exit(1); }
+    }
     let meta_conc: usize = args.num("--meta-conc", "500");
     let gp_share: f64 = args.num("--gp-share", "0.5");
     // share of get_peers while the lookup queue is over --lk-backlog: below 1.0 so sampling never stops
@@ -1205,7 +1292,7 @@ async fn main() {
     // Discovery outruns lookups ~50x; extra samples only grow the hash map without ever being processed.
     let lk_backlog: usize = args.num("--lk-backlog", "0");
     // --rotate-secs: every N seconds the meta and live logs are renamed to <path>.<unix time> and reopened,
-    // so a publisher can take finished chunks; published infohashes go to <meta>.done (one hex per line).
+    // so a publisher can take finished chunks; published infohashes go to <meta>.done.bin.
     let pub_bucket = args.get("--pub-bucket", "");
     // the streaming publisher tails the meta log by byte offset, so the log is never rotated under it
     let pdir = args.get("--pub-dir", &format!("{}/pub", std::path::Path::new(&meta_path).parent().map(|p| p.to_string_lossy().into_owned()).filter(|p| !p.is_empty()).unwrap_or(".".into())));
@@ -1217,7 +1304,9 @@ async fn main() {
     let fetch_secs: u64 = args.num("--fetch-secs", "6");
     let near: usize = args.num("--near", "8");
     let jobs_out = args.get("--jobs-out", "");
-    let live_path = args.get("--live-out", &format!("{}.live.tsv", out_path.trim_end_matches(".tsv")));
+    let live_path = hashlog::bin(&args.get("--live-out", &format!("{stem}.live.bin")));
+    // the liveness log keeps the last one to two times this much: a full file becomes <file>.prev
+    let live_mb: u64 = args.num("--live-mb", "512");
     let nodes_path = args.get("--nodes", "data/crawl/nodes.txt");
     let qdir = std::path::PathBuf::from(args.get("--queue-dir", &format!("{}/queue",
         std::path::Path::new(&out_path).parent().map(|p| p.to_string_lossy().to_string()).filter(|p| !p.is_empty()).unwrap_or(".".into()))));
@@ -1233,20 +1322,21 @@ async fn main() {
     let ctx = make_ctx(&args, false).await;
     let (launch_tx, mut launch_rx) = mpsc::unbounded_channel::<([u8; 20], Vec<SocketAddr>)>();
     let st = Arc::new(Mutex::new(State {
-        queue: VecDeque::new(), lkq: store::DiskPq::open(&qdir, "lookup", MEM_LK, ok_lk), gp_out: VecDeque::new(), requery: VecDeque::new(), pending: HashMap::new(),
+        queue: VecDeque::new(), lkq: store::DiskPq::open(&qdir, "lookup", MEM_LK, ok_lk), gp_out: VecDeque::new(), requery: BinaryHeap::new(), node_queue: args.num("--node-queue", NODE_QUEUE), pending: HashMap::new(),
         lookups: HashMap::new(), timers: BinaryHeap::new(), ids: BTreeMap::new(),
         next_tid: 0, seen: HashSet::new(), fn_tried: HashSet::new(), responded: HashSet::new(), good: vec![],
         bep51: HashSet::new(), tr: store::Track::new(1 << 20),
         retry: (0..RETRY_SECS.len()).map(|i| store::DiskFifo::open(&qdir.join(format!("retry{i}")), MEM_RETRY, store::Order::Fifo, ok_retry)).collect(),
-        out: BufWriter::new(OpenOptions::new().create(true).append(true).open(&out_path).expect("open out")),
+        out: hashlog::append(&out_path, hashlog::IH).expect("open out"),
         near, launch: launch_tx,
         ann_hi: VecDeque::new(), ann_out: VecDeque::new(), trap: None, ann_empty: args.get("--ann-empty", "0") == "1",
-        alpha: args.num("--alpha", "6"), lk_budget: args.num("--lk-budget", "60"),
+        alpha: args.num("--alpha", "6"), lk_budget: args.num("--lk-budget", "10"),
         refresh: (0..REFRESH_SECS.len()).map(|i| store::DiskFifo::open(&qdir.join(format!("refresh{i}")), MEM_REFRESH, store::Order::Fifo, ok_refresh)).collect(),
         relk: store::DiskFifo::open(&qdir.join("relookup"), MEM_REFRESH, store::Order::Fifo, |b| b.len() == 20),
-        live: BufWriter::new(OpenOptions::new().create(true).append(true).open(&live_path).expect("open live")),
+        live: hashlog::append(&live_path, hashlog::LIVE).expect("open live"),
         rf_turn: false, rf_n: 0, rf_every: args.num::<u64>("--rf-every", "2").max(1), rf_div: args.num::<u64>("--refresh-div", "1").max(1), lk_early: args.get("--lk-early", "1") == "1",
-        known: None,
+        cls: HashMap::new(), yld: Default::default(),
+        lk_enough: args.num("--lk-enough", "3"),        known: None,
     }));
     // --filter URL: the collector's Bloom filter of infohashes it has (refetched every --filter-secs)
     let filter_url = args.get("--filter", "");
@@ -1258,15 +1348,33 @@ async fn main() {
     let stats = Arc::new(Stats::default());
     stats.ann_rate.store(20, Relaxed);
     let sem = Arc::new(Semaphore::new(meta_conc));
+    // A clean stop leaves the map in <queue-dir>/state.snap, tagged with the log sizes and the time of the last full pass.
+    // It is used once: after a crash, a change of the logs, or a day without a full pass everything is read again.
+    let flen = |p: &str| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+    let snap_path = qdir.join("state.snap");
+    let only = args.get("--dedup-only", "0") == "1";
+    let snap = {
+        let t = Instant::now();
+        let mut s = st.lock().unwrap();
+        let tag = if only { None } else { s.tr.load(&snap_path, |t| {
+            let ok = t[0] == flen(&out_path) && t[1] == flen(&meta_path) && now_s().saturating_sub(t[2]) < 86400;
+            if !ok { eprintln!("dedup: snapshot refused: logs {}+{} bytes, saved with {}+{}, last full pass {} s ago", flen(&out_path), flen(&meta_path), t[0], t[1], now_s().saturating_sub(t[2])); }
+            ok
+        }) };
+        let _ = std::fs::remove_file(&snap_path);
+        if tag.is_some() { eprintln!("dedup: {} known infohashes from the snapshot, {} MB, {:.1}s", s.tr.len(), s.tr.bytes() >> 20, t.elapsed().as_secs_f64()); }
+        tag
+    };
+    let full_pass = snap.map_or_else(now_s, |t| t[2]);
+    let meta_log = meta_path.clone();
     // dedup across runs: infohashes already logged to --out and already fetched (--meta-out)
-    {
+    if snap.is_none() {
         let t = Instant::now();
         let mut kv: Vec<(u64, u32)> = vec![];
-        let lines = |p: &str| std::fs::File::open(p).ok().map(|f| std::io::BufRead::lines(std::io::BufReader::new(f)).map_while(Result::ok));
-        if let Some(ls) = lines(&out_path) { for l in ls { if let Some(k) = unhex20(&l) { kv.push((store::key(&k), 0)); } } }
+        hashlog::each(&out_path, hashlog::IH, |r| kv.push((store::key(r[..20].try_into().unwrap()), 0))).expect("read --out");
         let n_out = kv.len();
         let done = Ent { st: S_DONE, ..Default::default() }.pack();
-        // the live meta log, chunks rotated but not yet published (<meta>.<unix>), and published ones (<meta>.done)
+        // the live meta log, chunks rotated but not yet published (<meta>.<unix>), and published ones (<meta>.done.bin)
         let mut metas = vec![meta_path.clone()];
         let mp = std::path::Path::new(&meta_path);
         let (mdir, mname) = (mp.parent().map(|p| p.to_path_buf()).filter(|p| !p.as_os_str().is_empty()).unwrap_or(".".into()), mp.file_name().unwrap().to_string_lossy().to_string());
@@ -1276,7 +1384,7 @@ async fn main() {
                 if n.strip_prefix(&format!("{mname}.")).is_some_and(|x| !x.is_empty() && x.bytes().all(|c| c.is_ascii_digit())) { metas.push(e.path().to_string_lossy().to_string()); }
             }
         }
-        // the publisher frees (hole-punches) the head of the live log; its infohashes are in <meta>.done
+        // the publisher frees (hole-punches) the head of the live log; its infohashes are in <meta>.done.bin
         let punched: u64 = std::fs::read_to_string(format!("{pdir}/state.json")).ok()
             .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()).and_then(|v| v["punched"].as_u64()).unwrap_or(0);
         for p in &metas {
@@ -1290,7 +1398,7 @@ async fn main() {
                 for l in ls { if let Some(k) = l.find("\"ih\":\"").and_then(|i| l.get(i + 6..)).and_then(unhex20) { kv.push((store::key(&k), done)); } }
             }
         }
-        if let Some(ls) = lines(&format!("{meta_path}.done")) { for l in ls { if let Some(k) = unhex20(&l) { kv.push((store::key(&k), done)); } } }
+        hashlog::each(&hashlog::done_path(&meta_path), hashlog::DONE, |r| kv.push((store::key(r.try_into().unwrap()), done))).expect("read .done.bin");
         let n_meta = kv.len() - n_out;
         let mut s = st.lock().unwrap();
         s.tr.bulk(kv);
@@ -1298,9 +1406,9 @@ async fn main() {
             s.tr.len(), n_out, n_meta, s.tr.bytes() >> 20, t.elapsed().as_secs_f64(), s.lkq.len(), s.retry.iter().map(|q| q.len()).sum::<usize>());
     }
     let metaq = Arc::new(Mutex::new(store::DiskPq::open(&qdir, "meta", MEM_META, ok_job)));
-    restore(&mut st.lock().unwrap(), &mut metaq.lock().unwrap());
+    restore(&mut st.lock().unwrap(), &mut metaq.lock().unwrap(), snap.is_some());
     // --dedup-only 1: clean the queues and exit
-    if args.get("--dedup-only", "0") == "1" {
+    if only {
         let mut s = st.lock().unwrap();
         s.lkq.save(); s.relk.save();
         let State { retry, refresh, .. } = &mut *s;
@@ -1314,11 +1422,16 @@ async fn main() {
     let push_url = args.get("--push", "");
     let push_w: Option<Arc<Mutex<BufWriter<std::fs::File>>>> = if push_url.is_empty() { None } else {
         let p = format!("{meta_path}.push");
-        let w = Arc::new(Mutex::new(BufWriter::new(OpenOptions::new().create(true).append(true).open(&p).expect("open push"))));
+        let mut f = OpenOptions::new().create(true).append(true).open(&p).expect("open push");
+        // a killed run can leave half a record at the end: close the line, so it doesn't spoil the next one
+        if !ends_with_newline(&p) { let _ = f.write_all(b"\n"); }
+        let w = Arc::new(Mutex::new(BufWriter::new(f)));
         let (w2, secs) = (w.clone(), args.num("--push-secs", "60"));
         std::thread::spawn(move || dist::pusher(p, push_url, secs, w2));
         Some(w)
     };
+    // --meta-slim 1: only infohashes in the metadata log (for a crawler that pushes: the names and files are in <meta>.push)
+    let slim = args.get("--meta-slim", "0") == "1";
     let save = {
         let (stats, meta_out, st, push_w) = (stats.clone(), meta_out.clone(), st.clone(), push_w.clone());
         Arc::new(move |ih: [u8; 20], info: &[u8], via: &str, np: usize, pa: &[SocketAddr]| -> bool {
@@ -1327,15 +1440,16 @@ async fn main() {
                 // dedup: metadata of one infohash is written once, across runs too
                 let mut s = st.lock().unwrap();
                 let mut e = ent(&s, &ih).unwrap_or_default();
-                if e.st == S_DONE { return false; }
+                if e.st == S_DONE || STOPPING.load(Relaxed) { return false; }
                 e.st = S_DONE;
                 put(&mut s, &ih, e);
+                if let Some(c) = s.cls.remove(&ih) { s.yld[c as usize][Y_META] += 1; }
             }
             stats.meta_ok.fetch_add(1, Relaxed);
             stats.files.fetch_add(m.files.len() as u64, Relaxed);
-            let line = json!({"ih": hex(&ih), "name": m.name, "plen": m.piece_len, "t": now_s(), "via": via, "np": np, "pa": pa.iter().filter(|a| a.port() != 0).take(8).map(|a| a.to_string()).collect::<Vec<_>>(),
+            let line = if slim { json!({"ih": hex(&ih)}) } else { json!({"ih": hex(&ih), "name": m.name, "plen": m.piece_len, "t": now_s(), "via": via, "np": np, "pa": pa.iter().filter(|a| a.port() != 0).take(8).map(|a| a.to_string()).collect::<Vec<_>>(),
                 "files": m.files.iter().enumerate().map(|(i, (p, l))| match m.roots.get(i).filter(|r| !r.is_empty()) {
-                    Some(r) => json!([p, l, r]), None => json!([p, l]) }).collect::<Vec<_>>()});
+                    Some(r) => json!([p, l, r]), None => json!([p, l]) }).collect::<Vec<_>>()}) };
             let _ = writeln!(meta_out.lock().unwrap(), "{line}");
             if let Some(pw) = &push_w {
                 let pa: Vec<String> = pa.iter().filter(|a| a.port() != 0).take(8).map(|a| a.to_string()).collect();
@@ -1348,7 +1462,7 @@ async fn main() {
     let incoming = args.get("--ingest", "");
     if !incoming.is_empty() && !pub_bucket.is_empty() {
         let ic = dist::IngestCfg { bucket: pub_bucket.clone(), prefix: args.get("--pub-prefix", "live"), incoming, every: args.num("--ingest-secs", "30"),
-            filter_secs: args.num("--pub-filter-secs", "3600"), check: args.get("--check-alive", "1") == "1", ingest: true, senders_path: format!("{meta_path}.senders.json") };
+            filter_secs: args.num("--pub-filter-secs", "3600"), check: args.get("--check-alive", "1") == "1", ingest: true, senders_path: format!("{meta_path}.senders.json"), par: args.num("--ingest-par", "4") };
         let (st1, st2, meta_out, stats, log, state) = (st.clone(), st.clone(), meta_out.clone(), stats.clone(), meta_path.clone(), format!("{pdir}/state.json"));
         std::thread::spawn(move || {
             let Some(r2) = pubr::R2::from_env() else { eprintln!("ingest: R2_* not set"); return };
@@ -1358,6 +1472,8 @@ async fn main() {
                     // marked first (the crawler itself may fetch one meanwhile), and given back if the write fails
                     let mut took: Vec<([u8; 20], Ent)> = vec![];
                     let mut text = String::new();
+                    // the batch stays in the bucket and is taken by the next run
+                    if STOPPING.load(Relaxed) { return false; }
                     for (ih, l) in fresh {
                         let mut s = st2.lock().unwrap();
                         let old = ent(&s, ih).unwrap_or_default();
@@ -1396,6 +1512,7 @@ async fn main() {
     // saved nodes first (they answered last time, most do BEP 51), then the bootstrap routers
     let saved = load_nodes(&nodes_path);
     eprintln!("loaded {} saved nodes from {nodes_path}", saved.len());
+    *dhtkv::SEEDS.lock().unwrap() = saved.iter().filter(|a| a.is_ipv4()).copied().collect();
     {
         let mut s = st.lock().unwrap();
         for a in saved { if s.seen.insert(a) { s.queue.push_back((a, Q::Sample)); } }
@@ -1457,17 +1574,20 @@ async fn main() {
                     pq.lock().unwrap().push(if good { 31 } else { live.min(30) }, enc_job(&ih, &peers));
                     if express && !good {
                         let mut w = waiting.lock().unwrap();
-                        if w.1 > 500_000 { w.0 = Default::default(); w.1 = 0; }
+                        if w.1 > WAITING_CAP { w.0 = Default::default(); w.1 = 0; }
                         for p in peers.iter().filter(|p| !ctx.is_dead(p)).take(16) { w.0.entry(*p).or_default().push(ih); w.1 += 1; }
                     }
                     wake.notify_one();
                 }
             });
         }
+        let push_max: u64 = args.num::<u64>("--push-max-mb", "4000") << 20;
         for _ in 0..meta_conc {
             let (pq, wake, stats, ctx, save, st, running) = (pq.clone(), wake.clone(), stats.clone(), ctx.clone(), save.clone(), st.clone(), running.clone());
             tokio::spawn(async move {
                 loop {
+                    // the receiver is slower than we are: jobs wait in their queue
+                    while dist::PUSH_LAG.load(Relaxed) > push_max { tokio::time::sleep(Duration::from_secs(2)).await; }
                     let next = pq.lock().unwrap().pop();
                     let Some((_, item)) = next else { wake.notified().await; continue };
                     let Some((ih, peers)) = dec_job(&item) else { continue };
@@ -1504,6 +1624,7 @@ async fn main() {
             let (mut ls, mut lr, mut li, mut lg, mut lm) = (0u64, 0u64, 0u64, 0u64, 0u64);
             let mut last_in = 0u64;
             let mut last_rot = Instant::now();
+            let mut mem_min = 0;
             let (meta_path, live_path) = (meta_path.clone(), live_path.clone());
             loop {
                 tokio::time::sleep(Duration::from_secs(10)).await;
@@ -1532,19 +1653,35 @@ async fn main() {
                         stats.mem_shed.fetch_add(1, Relaxed);
                         x.seen.clear(); x.fn_tried.clear(); x.responded.clear(); x.bep51.clear();
                         x.ann_out.clear(); x.ann_hi.clear();
-                        let keep = x.ids.len() / 2;
-                        while x.ids.len() > keep { x.ids.pop_first(); }
+                        // every second node: lookups need near nodes in the whole ID space
+                        let mut odd = false;
+                        x.ids.retain(|_, _| { odd = !odd; odd });
+                        x.queue.truncate(NODES_SAVE_MAX); x.queue.shrink_to_fit();
                         ctx.dead.lock().unwrap().clear();
                         ctx.good_tr.lock().unwrap().clear();
-                        x.seen.shrink_to_fit(); x.fn_tried.shrink_to_fit(); x.responded.shrink_to_fit();
+                        x.seen.shrink_to_fit(); x.fn_tried.shrink_to_fit(); x.responded.shrink_to_fit();                    }
+                    if x.seen.len() > SEEN_CAP { x.seen.clear(); }
+                    if x.fn_tried.len() > SEEN_CAP { x.fn_tried.clear(); }
+                    if x.responded.len() > SEEN_CAP { x.responded.clear(); }
+                    if t0.elapsed().as_secs() / 60 != mem_min {
+                        mem_min = t0.elapsed().as_secs() / 60;
+                        let y: Vec<String> = (0..CLASSES).map(|c| { let [l, p, q, j, m] = x.yld[c];
+                            format!("{} lk={l} pk={p} peers={q} jobs={j} meta={m} ({:.1}/1000pk)", CLASS_NAMES[c], 1000.0 * m as f64 / p.max(1) as f64) }).collect();
+                        eprintln!("yield: {} | sampled={} new={}", y.join(" | "), stats.samples.load(Relaxed), stats.new_ih.load(Relaxed));
+                        let (used, free) = heap_mb();
+                        eprintln!("mem: rss={} heap={used} free={free} track={} | queue={} requery={} seen={} fn={} resp={} ids={} good={} pending={} gp_out={} timers={} dead={} good_tr={}",
+                            rss_mb(), x.tr.bytes() >> 20, x.queue.len(), x.requery.len(), x.seen.len(), x.fn_tried.len(), x.responded.len(), x.ids.len(), x.good.len(),
+                            x.pending.len(), x.gp_out.len(), x.timers.len(), ctx.dead.lock().unwrap().len(), ctx.good_tr.lock().unwrap().len());
                     }
-                    if x.seen.len() > SEEN_CAP { x.seen.clear(); x.fn_tried.clear(); x.responded.clear(); }
                     if x.bep51.len() > SEEN_CAP / 4 { x.bep51.clear(); }
                     x.lkq.sync();
                     for q in x.retry.iter_mut() { q.sync(); }
                     for q in x.refresh.iter_mut() { q.sync(); }
                     x.relk.sync();
                     let _ = x.live.flush();
+                    if std::fs::metadata(&live_path).is_ok_and(|m| m.len() > live_mb << 20) && std::fs::rename(&live_path, format!("{live_path}.prev")).is_ok() {
+                        if let Ok(f) = hashlog::append(&live_path, hashlog::LIVE) { x.live = f; }
+                    }
                     rfq = x.refresh.iter().map(|q| q.len()).sum::<usize>() + x.relk.len();
                     (x.seen.len(), x.lkq.len(), x.bep51.len(), x.ids.len(), x.lookups.len(), x.retry.iter().map(|q| q.len()).sum::<usize>())
                 };
@@ -1562,7 +1699,7 @@ async fn main() {
                     let mut x = st.lock().unwrap();
                     let _ = x.live.flush();
                     if std::fs::rename(&live_path, format!("{live_path}.{ts}")).is_ok() {
-                        if let Ok(f) = OpenOptions::new().create(true).append(true).open(&live_path) { x.live = BufWriter::new(f); }
+                        if let Ok(f) = hashlog::append(&live_path, hashlog::LIVE) { x.live = f; }
                     }
                 }
                 let mq = { let mut q = metaq.lock().unwrap(); q.sync(); q.len() };
@@ -1640,6 +1777,8 @@ async fn main() {
                                 // one get_peers packet: pending follow-ups first, else start a new lookup
                                 let gp = |s: &mut State, b: &mut Vec<(SocketAddr, Vec<u8>, bool)>| -> bool {
                                     if s.gp_out.is_empty() {
+                                        // just started, no nodes known yet: a lookup would fail at once
+                                        if s.ids.len() < 200 && !s.queue.is_empty() { return false; }
                                         if s.lookups.len() >= LK_MAX { return false; }
                                         // one start in --rf-every goes to the refresh cycle (due refreshes, then full re-lookups):
                                         // new hashes bring metadata, refreshes only keep peer counts fresh
@@ -1682,8 +1821,8 @@ async fn main() {
                                 while b.len() < n {
                                     let tid: [u8; 2] = rng.gen();
                                     let target: [u8; 20] = rng.gen();
-                                    if let Some(&(due, a)) = s.requery.front() {
-                                        if due <= now { s.requery.pop_front(); b.push((a, query(Q::Sample, &id, &target, &tid), false)); continue; }
+                                    if let Some(&Reverse((due, a))) = s.requery.peek() {
+                                        if due <= now { s.requery.pop(); b.push((a, query(Q::Sample, &id, &target, &tid), false)); continue; }
                                     }
                                     if let Some((a, k)) = s.queue.pop_front() { b.push((a, query(k, &id, &target, &tid), false)); continue; }
                                     if gp(s, &mut b) { continue; }
@@ -1723,10 +1862,12 @@ async fn main() {
                 tokio::pin!(deadline);
                 // systemctl stop/restart: leave the loop, so the queues are saved below
                 let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("SIGTERM handler");
+                let mut int = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).expect("SIGINT handler");
                 loop {
                     tokio::select! {
                         _ = &mut deadline => break,
                         _ = term.recv() => { eprintln!("SIGTERM: saving the queues"); break }
+                        _ = int.recv() => { eprintln!("SIGINT: saving the queues"); break }
                         r = sock.recv_from(&mut buf) => {
                             let Ok((n, from)) = r else { continue };
                             let Some(msg) = decode(&buf[..n]) else { continue };
@@ -1739,13 +1880,20 @@ async fn main() {
         })
     };
     let _ = tokio::task::spawn_blocking(move || dht.join()).await;
-    let _ = st.lock().unwrap().out.flush();
+    // no new metadata from here on: the log must stay as it is when the map is saved. Writes already begun finish first.
+    { let mut s = st.lock().unwrap(); STOPPING.store(true, Relaxed); let _ = s.out.flush(); }
+    tokio::time::sleep(Duration::from_millis(100)).await;
     let _ = meta_out.lock().unwrap().flush();
+    if let Some(w) = &push_w { let _ = w.lock().unwrap().flush(); }
+    // taken before the map is saved: metadata written after this makes the sizes differ, so the next start reads the logs
+    let tag = [flen(&out_path), flen(&meta_log), full_pass];
     {
         // persist the queues (memory part included) for the next run
         let mut s = st.lock().unwrap();
         // lookups and jobs cut short start over in the next run
         let cut: Vec<[u8; 20]> = s.lookups.keys().copied().collect();
+        // a refresh cut short: a full lookup in the next run
+        for ih in &cut { if s.lookups[ih].kind == Kind::Refresh || s.lookups[ih].relk { s.relk.push(ih.to_vec()); } }
         for ih in cut { if let Some(mut e) = ent(&s, &ih).filter(|e| e.st == S_LOOKUP) { let p = e.qp as usize; enqueue(&mut s, &mut e, &ih, p, None); put(&mut s, &ih, e); } }
         { let mut q = metaq.lock().unwrap(); for (_, item) in running.lock().unwrap().drain() { q.push(30, item); } }
         s.lkq.save();
@@ -1755,6 +1903,8 @@ async fn main() {
         let _ = s.live.flush();
     }
     let mq = { let mut q = metaq.lock().unwrap(); q.save(); q.len() };
+    if let Err(e) = st.lock().unwrap().tr.save(&snap_path, &tag) { eprintln!("snapshot: {e}"); let _ = std::fs::remove_file(&snap_path); }
+    let _ = meta_out.lock().unwrap().flush();
     let s = st.lock().unwrap();
     save_nodes(&s, &nodes_path);
     let el = t0.elapsed().as_secs_f64();

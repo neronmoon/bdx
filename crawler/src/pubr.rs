@@ -36,7 +36,7 @@ impl Dist {
     fn webseeds(&self, sub: &str) -> Vec<String> { self.mirrors.iter().map(|m| format!("{}/{sub}", m.trim_end_matches('/'))).collect() }
 }
 
-pub(crate) struct R2 { host: String, key: String, secret: String, http: reqwest::blocking::Client }
+pub(crate) struct R2 { scheme: String, host: String, key: String, secret: String, http: reqwest::blocking::Client }
 
 /// S3 URI encoding: unreserved characters stay, the rest is %XX (and '/' too unless it separates a key's parts)
 pub(crate) fn uenc(s: &str, slash: bool) -> String {
@@ -78,7 +78,12 @@ fn amz_date(t: u64) -> (String, String) {
 impl R2 {
     pub(crate) fn from_env() -> Option<R2> {
         let g = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
-        Some(R2 { host: format!("{}.r2.cloudflarestorage.com", g("R2_ACCOUNT")?), key: g("R2_KEY")?, secret: g("R2_SECRET")?,
+        // R2_ENDPOINT (http://host:port): another S3 server, for tests
+        let (scheme, host) = match g("R2_ENDPOINT") {
+            Some(e) => { let (s, h) = e.split_once("://")?; (s.to_string(), h.to_string()) }
+            None => ("https".to_string(), format!("{}.r2.cloudflarestorage.com", g("R2_ACCOUNT")?)),
+        };
+        Some(R2 { scheme, host, key: g("R2_KEY")?, secret: g("R2_SECRET")?,
             http: reqwest::blocking::Client::builder().timeout(Duration::from_secs(120)).build().ok()? })
     }
     /// One signed S3 request (retried on transport errors and 5xx); returns the status and body of the answer.
@@ -98,12 +103,16 @@ impl R2 {
             for p in ["auto", "s3", "aws4_request"] { k = hmac(&k, p.as_bytes()); }
             let sig = hexs(&hmac(&k, sts.as_bytes()));
             let auth = format!("AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature={sig}", self.key);
-            let url = if qs.is_empty() { format!("https://{}{path}", self.host) } else { format!("https://{}{path}?{qs}", self.host) };
+            let url = if qs.is_empty() { format!("{}://{}{path}", self.scheme, self.host) } else { format!("{}://{}{path}?{qs}", self.scheme, self.host) };
             let mut rq = self.http.request(method.parse().unwrap(), url).header("x-amz-date", &ts).header("x-amz-content-sha256", &ph).header("authorization", auth);
             if method == "PUT" { rq = rq.header("content-type", ctype).header("cache-control", cache).body(body.clone()); }
             match rq.send() {
                 Ok(r) if r.status().is_server_error() || r.status().as_u16() == 429 => err = format!("HTTP {}", r.status()),
-                Ok(r) => { let st = r.status().as_u16(); return Ok((st, r.bytes().map(|b| b.to_vec()).unwrap_or_default())); }
+                Ok(r) => {
+                    let st = r.status().as_u16();
+                    // a body cut short is an error to retry, not an empty object (a pushed batch would be judged bad and deleted)
+                    match r.bytes() { Ok(b) => return Ok((st, b.to_vec())), Err(e) => err = format!("body: {e}") }
+                }
                 Err(e) => err = e.to_string(),
             }
             std::thread::sleep(Duration::from_secs(1 << att));
@@ -438,7 +447,7 @@ fn save_done(log_path: &str, a: u64, b: u64) -> std::io::Result<()> {
     let mut f = std::fs::File::open(log_path)?;
     f.seek(SeekFrom::Start(a))?;
     let mut r = std::io::BufReader::new(f);
-    let mut out = std::io::BufWriter::new(std::fs::OpenOptions::new().create(true).append(true).open(format!("{log_path}.done"))?);
+    let mut out = crate::hashlog::append(&crate::hashlog::done_path(log_path), crate::hashlog::DONE)?;
     // every line that starts in [a, b]: a line begun before a was listed by the previous call
     let mut pos = a;
     let mut l = vec![];
@@ -451,7 +460,7 @@ fn save_done(log_path: &str, a: u64, b: u64) -> std::io::Result<()> {
         // compact serde_json: "ih":"<40 hex>" (a quote inside a string value is always escaped)
         if let Some(i) = l.windows(6).position(|w| w == b"\"ih\":\"") {
             let s = i + 6;
-            if l.len() >= s + 40 && l[s..s + 40].iter().all(|c| c.is_ascii_hexdigit()) { out.write_all(&l[s..s + 40])?; out.write_all(b"\n")?; }
+            if let Some(ih) = l.get(s..s + 40).and_then(|h| std::str::from_utf8(h).ok()).and_then(crate::dist::unhex::<20>) { out.write_all(&ih)?; }
         }
     }
     out.flush()
@@ -491,7 +500,7 @@ fn trim_log(c: &Cfg, r2: &R2, st: &mut Value) {
     let punched = st["punched"].as_u64().unwrap_or(0);
     let upto = keep_from / (1 << 20) * (1 << 20);
     if upto > punched {
-        // the crawler's dedup reads infohashes from the log at start: punched lines go to <log>.done first
+        // the crawler's dedup reads infohashes from the log at start: punched lines go to <log>.done.bin first
         if let Err(e) = save_done(&c.log, punched, upto) { log(&format!("log: done list: {e}")); return; }
         let r = std::process::Command::new("fallocate").args(["--punch-hole", "--offset", &punched.to_string(), "--length", &(upto - punched).to_string(), &c.log]).status();
         if matches!(r, Ok(s) if s.success()) {
@@ -509,15 +518,15 @@ mod tests {
         // lines of very different length, so cuts fall inside lines, also a line longer than several cuts
         let log: String = (0..200).map(|i| format!("{{\"files\":\"{}\",\"ih\":\"{i:040x}\",\"name\":\"x\"}}\n", "f".repeat(if i == 90 { 5000 } else { i * 7 % 300 }))).collect();
         std::fs::write(&p, &log).unwrap();
-        let _ = std::fs::remove_file(format!("{p}.done"));
+        let _ = std::fs::remove_file(format!("{p}.done.bin"));
         let line = log.find('\n').unwrap() as u64 + 1; // a cut exactly at a line start
         let mut cuts = vec![0, line];
         while cuts.last().unwrap() + 1000 < log.len() as u64 { cuts.push(cuts.last().unwrap() + 1000); }
         for w in cuts.windows(2) { super::save_done(&p, w[0], w[1]).unwrap(); }
-        let done = std::fs::read_to_string(format!("{p}.done")).unwrap();
-        let got: Vec<&str> = done.lines().collect();
+        let mut got: Vec<String> = vec![];
+        crate::hashlog::each(&format!("{p}.done.bin"), 20, |r| got.push(crate::dist::hex(r))).unwrap();
         assert!(got.len() >= 195);
         for (i, l) in got.iter().enumerate() { assert_eq!(*l, format!("{i:040x}")); }
-        for f in [p.clone(), format!("{p}.done")] { let _ = std::fs::remove_file(f); }
+        for f in [p.clone(), format!("{p}.done.bin")] { let _ = std::fs::remove_file(f); }
     }
 }

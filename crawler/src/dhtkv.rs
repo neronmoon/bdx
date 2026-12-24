@@ -7,6 +7,9 @@ use std::collections::{HashMap, BTreeMap, HashSet};
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant};
 
+/// DHT nodes to start from besides the routers (IPv4), set by the program that knows some.
+pub static SEEDS: std::sync::Mutex<Vec<SocketAddr>> = std::sync::Mutex::new(vec![]);
+
 const ROUTERS: [&str; 4] = ["router.bittorrent.com:6881", "dht.transmissionbt.com:6881", "router.utorrent.com:6881", "dht.libtorrent.org:25401"];
 
 fn bs(o: &mut Vec<u8>, s: &[u8]) { o.extend(format!("{}:", s.len()).bytes()); o.extend_from_slice(s); }
@@ -189,6 +192,8 @@ pub fn alive(ih: &[u8; 20], secs: u64) -> Option<bool> {
     let mut asked: HashSet<SocketAddr> = HashSet::new();
     let mut resp: BTreeMap<[u8; 20], SocketAddr> = BTreeMap::new();
     if cand.len() < 50 {
+        // nodes known from crawling: the public routers often don't answer
+        { use rand::seq::SliceRandom; for a in SEEDS.lock().unwrap().choose_multiple(&mut rand::thread_rng(), 40) { let _ = s.send_to(&q, a); } }
         for r in ROUTERS { if let Ok(a) = r.to_socket_addrs() { for x in a.filter(|x| x.is_ipv4()) { let _ = s.send_to(&q, x); } } }
     }
     s.set_read_timeout(Some(Duration::from_millis(100))).ok();

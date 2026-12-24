@@ -63,7 +63,7 @@ bdx-music "linkin park numb"         # search and play
 bdx-video "some movie 2019"          # films and series, mpv opens a window
 
 # crawl and publish to an S3-compatible bucket (R2_ACCOUNT, R2_KEY, R2_SECRET in the environment)
-bdx-crawler --duration 0 --pps 3000 --out data/ih.tsv --pub-bucket <bucket> --pub-prefix live --pub-dicts <dicts dir>
+bdx-crawler --duration 0 --pps 3000 --out data/ih.bin --pub-bucket <bucket> --pub-prefix live --pub-dicts <dicts dir>
 
 # contribute to someone else's index
 bdx-crawler --push https://<ingest>/push --filter https://<index>/filter.bin

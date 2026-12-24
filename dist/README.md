@@ -3,7 +3,7 @@
 ## Components
 
 1. **Collection.** A crawler started with `--push <url>/push` writes every fetched info dictionary to `<meta>.push`
-   and sends new lines every minute (gzipped, up to 4 MB per request) to the ingest Worker (`dist/ingest`). The Worker
+   and sends new lines every minute (gzipped, up to 12 MB of lines per request) to the ingest Worker (`dist/ingest`). The Worker
    only rate-limits (per IP), size-limits and stores the batch in R2 under `incoming/<prefix>/`; the sender's IP is kept
    as a salted hash in the object name. The collector (`bdx-crawler collect`) reads the batches, **computes each
    infohash as sha1 of the info dictionary**, parses it, drops duplicates and appends new torrents to its metadata log,
@@ -76,7 +76,7 @@ The default index (https://bdx.balc.one/live) runs in this mode: signed manifest
 pointer, and batches from other crawlers taken by the crawler itself. To contribute:
 
 ```sh
-bdx-crawler --duration 86400 --pps 600 --dial-rate 80 --meta-conc 150 --out ih.tsv --meta-out meta.jsonl \
+bdx-crawler --duration 86400 --pps 600 --dial-rate 80 --meta-conc 150 --out ih.bin --meta-out meta.jsonl \
   --push https://bdx-ingest.krasnoperov-vital.workers.dev/push --filter https://bdx.balc.one/live/filter.bin
 ```
 

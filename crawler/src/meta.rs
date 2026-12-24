@@ -43,6 +43,8 @@ pub struct Got {
 }
 
 pub struct Opts {
+    /// a peer silent for this long after the handshake is dropped
+    pub idle: Duration,
     /// after metadata failed, how long to keep waiting for a PEX message
     pub pex_wait: Duration,
     /// after metadata succeeded, ask the peer to relay holepunches to these many PEX peers
@@ -148,7 +150,7 @@ pub async fn session_after<S: Io>(mut s: S, ih: [u8; 20], reserved: [u8; 8], dea
     let mut hp_sent = 0usize;
     loop {
         // with metadata in hand, the holepunch linger may outlive the job deadline (the job waits for it)
-        let dl = match linger_until { Some(l) if g.info.is_some() => l, Some(l) => l.min(deadline), None => deadline };
+        let dl = match linger_until { Some(l) if g.info.is_some() => l, Some(l) => l.min(deadline), None => deadline.min(Instant::now() + o.idle) };
         let Some(m) = read_msg(&mut s, dl).await else {
             if g.info.is_none() && g.fail.is_none() { g.fail = Some(Fail::Timeout); }
             return g;

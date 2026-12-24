@@ -63,6 +63,43 @@ impl Track {
             else { j -= 1; self.ck[w] = h[j].0; self.cv[w] = h[j].1; }
         }
     }
+    pub fn each_mut(&mut self, mut f: impl FnMut(&mut u32)) { self.cv.iter_mut().for_each(&mut f); self.hot.values_mut().for_each(f); }
+
+    /// The whole map in one file, for a quick start: magic, tag, count, keys, values, checksum (all u64/u32 LE).
+    /// The tag tells what the map was built from; load() refuses another one.
+    pub fn save(&mut self, path: &Path, tag: &[u64; 3]) -> std::io::Result<()> {
+        self.merge();
+        let tmp = path.with_extension("tmp");
+        let mut w = BufWriter::with_capacity(1 << 20, File::create(&tmp)?);
+        let mut sum = 0u64;
+        for x in [SNAP_MAGIC].iter().chain(tag).chain(&[self.ck.len() as u64]) { sum = mix(sum, *x); w.write_all(&x.to_le_bytes())?; }
+        for x in &self.ck { sum = mix(sum, *x); w.write_all(&x.to_le_bytes())?; }
+        for x in &self.cv { sum = mix(sum, *x as u64); w.write_all(&x.to_le_bytes())?; }
+        w.write_all(&sum.to_le_bytes())?;
+        w.into_inner().map_err(|e| e.into_error())?;
+        std::fs::rename(&tmp, path)
+    }
+
+    /// Replaces the map by a saved one; None (map untouched) if the file is missing, damaged or `ok` rejects its tag.
+    pub fn load(&mut self, path: &Path, ok: impl Fn(&[u64; 3]) -> bool) -> Option<[u64; 3]> {
+        let f = File::open(path).ok()?;
+        let len = f.metadata().ok()?.len();
+        let mut r = std::io::BufReader::with_capacity(1 << 20, f);
+        let mut sum = 0u64;
+        let u = |r: &mut std::io::BufReader<File>| -> Option<u64> { let mut b = [0; 8]; r.read_exact(&mut b).ok()?; Some(u64::from_le_bytes(b)) };
+        let mut head = [0u64; 5];
+        for h in &mut head { *h = u(&mut r)?; sum = mix(sum, *h); }
+        let (tag, n) = ([head[1], head[2], head[3]], head[4]);
+        if head[0] != SNAP_MAGIC || !ok(&tag) || n.checked_mul(12)?.checked_add(48)? != len { return None; }
+        let (mut ck, mut cv) = (Vec::with_capacity(n as usize), Vec::with_capacity(n as usize));
+        for _ in 0..n { let x = u(&mut r)?; sum = mix(sum, x); ck.push(x); }
+        let mut b = [0; 4];
+        for _ in 0..n { r.read_exact(&mut b).ok()?; let x = u32::from_le_bytes(b); sum = mix(sum, x as u64); cv.push(x); }
+        if u(&mut r)? != sum { return None; }
+        self.hot.clear(); self.ck = ck; self.cv = cv;
+        Some(tag)
+    }
+
     /// Initial load: on a duplicate key the larger value wins.
     pub fn bulk(&mut self, mut kv: Vec<(u64, u32)>) {
         kv.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
@@ -71,6 +108,9 @@ impl Track {
         self.merge();
     }
 }
+
+const SNAP_MAGIC: u64 = u64::from_le_bytes(*b"bdxsnap1");
+fn mix(s: u64, x: u64) -> u64 { (s ^ x).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29) }
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Order { Fifo, Fresh }
@@ -401,6 +441,27 @@ impl DiskPq {
 mod tests {
     use super::*;
     fn dir(n: &str) -> PathBuf { let d = std::env::temp_dir().join(format!("bdx-store-{n}-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap(); d }
+
+    #[test]
+    fn track_snapshot_is_exact_or_refused() {
+        let p = dir("snap").join("state.snap");
+        let mut t = Track::new(100);
+        for i in 0..1050u64 { t.set(i.wrapping_mul(0x1234_5678_9ABC_DEF1), i as u32); }
+        t.save(&p, &[1, 2, 3]).unwrap();
+        let mut l = Track::new(100);
+        assert!(l.load(&p, |t| t[0] == 9).is_none() && l.len() == 0);
+        assert_eq!(l.load(&p, |t| t[0] == 1), Some([1, 2, 3]));
+        assert_eq!(l.len(), 1050);
+        for i in 0..1050u64 { assert_eq!(l.get(i.wrapping_mul(0x1234_5678_9ABC_DEF1)), Some(i as u32)); }
+        // one changed byte, a cut file
+        let b = std::fs::read(&p).unwrap();
+        let mut c = b.clone(); c[5000] ^= 1;
+        std::fs::write(&p, &c).unwrap();
+        assert!(l.load(&p, |_| true).is_none());
+        std::fs::write(&p, &b[..b.len() - 4]).unwrap();
+        assert!(l.load(&p, |_| true).is_none());
+        assert_eq!(l.len(), 1050);
+    }
 
     #[test]
     fn fifo_spills_and_keeps_order() {

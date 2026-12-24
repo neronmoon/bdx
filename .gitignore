@@ -10,3 +10,9 @@ client-rs/search/.parity/
 *.core
 .wrangler/
 node_modules/
+# internal: experiments, research notes, prototypes, agent instructions
+exp/
+client/
+NOTES.md
+CLAUDE.md
+.openviking/

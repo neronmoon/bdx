@@ -1,4 +1,4 @@
-//! Two-round index segment builder (the format of exp/05-two-round, read by its client).
+//! Two-round index segment builder (read by client-rs/search).
 //!
 //! A segment is a set of static files: main buckets (term -> df + inline records + pointer to deep records),
 //! deep records, deletion-index and prefix-index buckets, tors.bin (infohash per torrent id) and root.json.
@@ -45,7 +45,7 @@ impl Default for Cfg {
 /// Shared zstd dictionaries; the names are what root.json points to (relative to the segment, or "/..." from the index root).
 pub struct Dicts { pub rec: Vec<u8>, pub del: Vec<u8>, pub pre: Vec<u8>, pub rec_name: String, pub del_name: String, pub pre_name: String }
 
-// ---- text: must match exp/05-two-round/common.py ----
+// ---- text: must match the client's tokenizer (client-rs/search/src/common.rs) ----
 fn is_cjk(c: char) -> bool {
     matches!(c as u32, 0x3040..=0x30ff | 0x3400..=0x4dbf | 0x4e00..=0x9fff | 0xac00..=0xd7af | 0xf900..=0xfaff)
 }

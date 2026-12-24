@@ -1,47 +1,80 @@
 # bdx — Bit inDeX
 
-Глобальный поиск по файлам в публичных торрентах: индекс раздаётся как торрент,
-клиент читает только нужные страницы и стримит файл сразу из нескольких роёв.
+Search every file shared in public BitTorrent swarms, and stream it right away.
 
-Спека: https://claude.ai/artifact/72ihrFEVYQ7rdpATgKEj4T
+bdx crawls the BitTorrent DHT for torrent metadata, publishes a full-text index of every file name as **static files**
+(any CDN or HTTP server with Range support), and answers a search in **at most two rounds of parallel range reads**,
+with typo tolerance and prefix search. The client then streams the chosen file from several swarms at once.
 
-## Эксперименты
+## How it works
 
-- `exp/01-paged-search` — постраничный поиск: SQLite FTS5 против своего инвертированного индекса.
-  Запуск: `exp/01-paged-search/run.sh`, результаты: `exp/01-paged-search/RESULTS.md`.
+```
+DHT (BEP 5/51) ──► crawler ──► metadata (BEP 9) ──► publisher ──► index segments on R2/CDN ──► search client ──► stream
+                                                                     ▲
+                       other crawlers ──► ingest ──► collector ──────┘   (signed manifest, mirrors, DHT pointer)
+```
 
-- `exp/02-torrent-search` — тот же индекс через настоящий торрент с симуляцией задержки сети
-  (libtorrent против своего клиента протокола). Запуск: `exp/02-torrent-search/run.sh [N] [RTT]`,
-  результаты: `exp/02-torrent-search/RESULTS.md`. Нужен системный `/usr/bin/python3` с libtorrent (скрипт вызывает его сам).
+- **Crawler** (`crawler/`, Rust): samples infohashes from the DHT (BEP 51 and passive listening), finds peers with
+  iterative `get_peers`, fetches metadata over TCP, uTP, MSE and WebTorrent, and keeps swarm liveness fresh.
+  Every infohash is deduplicated; queues live on disk and survive restarts.
+- **Publisher** (`crawler/src/pubr.rs`): streams new metadata into immutable index segments every minute and merges
+  them size-tiered. A search hit is visible 1–2 minutes after its metadata arrives.
+- **Index format** (`crawler/src/segidx.rs`): word buckets with ready result records, a SymSpell-style deletion index
+  for typos and a prefix index, zstd with trained dictionaries. Segments also carry a file-size table (copies of the
+  same file across torrents) and known peers per torrent.
+- **Search client** (`client-rs/search`, Rust library): searches all segments in parallel, exact words first, typo pass
+  only when needed; typical latency 0.1 s for exact queries, ~1 s with typos.
+- **Player** (`client-rs/music`, `bdx-music` / `bdx-video`): terminal UI for music and video built on its own
+  BitTorrent library (`client-rs/bt`): DHT, UDP trackers, PEX, holepunch, uTP, streaming reads, and one file
+  downloaded from several swarms at once with byte-level proof that the copies match.
 
-- `exp/03-dht-crawl` — скорость сбора infohash краулером `crawler/` (Rust).
-  Запуск: `exp/03-dht-crawl/run.sh [SECONDS] [PPS]`, результаты: `exp/03-dht-crawl/RESULTS.md`.
+## Decentralization
 
-- `exp/04-r2-segments` — синтетический дамп с файлами → сегментный индекс → поиск по HTTP Range (R2).
-  Запуск: `exp/04-r2-segments/run.sh`, заливка: `exp/04-r2-segments/upload_r2.sh`.
+The index does not depend on one server (`dist/`, see [dist/README.md](dist/README.md)):
 
-- `exp/05-two-round` — индекс только из статических файлов: максимум 2 раунда, опечатки и префиксы.
-  Запуск: `exp/05-two-round/run.sh`, заливка: `exp/05-two-round/upload.sh`, результаты: `exp/05-two-round/RESULTS.md`.
+1. **Anyone can crawl**: `bdx-crawler --push <ingest URL>` sends raw info dictionaries; a collector recomputes each
+   infohash itself, so nobody can attach a name or files to someone else's torrent. A published Bloom filter keeps
+   crawlers from fetching what the index already has.
+2. **Mirrors**: manifests are signed (ed25519) and segments are content-addressed; `bdx-crawler mirror` copies an
+   index to any directory served over HTTP, and the client fails over between mirrors and verifies what it reads.
+3. **Federation**: the client searches several publishers (feeds) at once, each pinned by its public key.
+4. **Peer-to-peer**: every segment is also a torrent with web seeds, and the newest manifest snapshot is announced as a
+   signed mutable item in the DHT (BEP 44/46), so the index can be found with nothing but the publisher's key.
 
-- `exp/06-peer-reach` — охват пиров краулером: поиск у соседей, uTP, MSE, PEX, holepunch, WebTorrent.
-  Запуск: `exp/06-peer-reach/run.sh`, результаты: `exp/06-peer-reach/RESULTS.md`. Самотест против libtorrent и WebTorrent: `selftest.sh`.
-- `exp/07-dht-refresh` — сколько стоит держать свежей картину «у кого что есть» в DHT: полный поиск против обновления по запомненным узлам.
-  Запуск на сервере: `exp/07-dht-refresh/run.sh start|status|fetch`, результаты: `exp/07-dht-refresh/RESULTS.md`.
-- `exp/08-dial-budget` — метаданные при лимите новых соединений: стратегии подключения на одних заданиях.
-  Запуск: `exp/08-dial-budget/run.sh`, результаты: `exp/08-dial-budget/RESULTS.md`.
-- `exp/10-rebuild` — пересборка опубликованного индекса в сегменты по 250 тыс. раздач и переключение прода на них.
-  Запуск: `exp/10-rebuild/run.sh` (с последнего среза) или `run.sh full`, результаты: `exp/10-rebuild/RESULTS.md`.
-- `exp/11-index-stats` — статистика индекса (раздачи, файлы, склейка по размеру, пиры) и краулера для дашборда.
-  Запуск: `exp/11-index-stats/run.sh`, дашборд и срез: `exp/11-index-stats/RESULTS.md`.
+## Build
 
-## Клиент
+```sh
+# crawler, publisher, collector and tools
+cd crawler && cargo build --release            # target/release/bdx-crawler
 
-- `client-rs/` — музыкальный клиент `bdx-music` на Rust: поиск по индексу, выбор лучшего качества, проигрывание во время
-  скачивания через свою BitTorrent-библиотеку. Установка: `client-rs/install.sh`, запуск: `bdx-music [запрос]` (нужен mpv).
-  Видео: `bdx-video [запрос]` — фильмы и серии, тот же клиент, mpv открывает окно.
+# player (needs mpv at run time); installs bdx-music and bdx-video into ~/.local/bin
+client-rs/install.sh
+```
 
-## Окружение
+## Run
 
-- `.venv` — Python с apsw (`python3 -m venv .venv && .venv/bin/pip install apsw`).
-- `data/raw` — скачанные данные (torrents.csv), `data/idx` — собранные индексы. Обе папки воспроизводимы.
-- `dist/` — распределённый bdx: приёмник метаданных (Worker), сборщик `collect`, подпись манифеста, зеркала (`mirror`), несколько издателей, указатель в DHT (BEP 46) и сегменты-торренты. Итоги — `dist/README.md`.
+```sh
+bdx-music "linkin park numb"         # search and play
+bdx-video "some movie 2019"          # films and series, mpv opens a window
+
+# crawl and publish to an S3-compatible bucket (R2_ACCOUNT, R2_KEY, R2_SECRET in the environment)
+bdx-crawler --duration 0 --pps 3000 --out data/ih.tsv --pub-bucket <bucket> --pub-prefix live --pub-dicts <dicts dir>
+
+# contribute to someone else's index
+bdx-crawler --push https://<ingest>/push --filter https://<index>/filter.bin
+```
+
+The crawler has no `--help`: see the header of `crawler/src/main.rs` for every flag.
+Be careful with crawl rates on hosted servers: providers treat many outgoing connections to different addresses as
+scanning. `--dial-rate` caps new connections per second.
+
+## Layout
+
+| Path | What |
+|---|---|
+| `crawler/` | DHT crawler, metadata fetcher, index builder and publisher, collector, mirror and DHT tools |
+| `client-rs/search` | search client library |
+| `client-rs/bt` | BitTorrent streaming library |
+| `client-rs/music` | `bdx-music` / `bdx-video` terminal player |
+| `dist/ingest` | Cloudflare Worker that accepts metadata from crawlers |
+| `dist/serve.py`, `dist/p2p_check.py` | Range-capable static server for mirrors; end-to-end check of the peer-to-peer path |

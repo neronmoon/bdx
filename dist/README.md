@@ -1,59 +1,61 @@
-# Распределённый bdx: сбор у кого угодно, зеркала, несколько издателей, P2P
+# Decentralized bdx
 
-Проверено 2026-12-24 на тестовых префиксах `dist-test` и `dist-test-b` бакета `bdx`; прод (`live`) не менялся.
+## Components
 
-## Как устроено
-1. **Сбор (уровень 1).** Любой краулер запускается с `--push https://bdx-ingest.krasnoperov-vital.workers.dev/push`:
-   каждый полученный info-словарь пишется в `<meta>.push` и раз в минуту уходит пачкой (gzip, ≤ 4 МБ) в приёмник.
-   Приёмник (`dist/ingest`, Cloudflare Worker) только ограничивает частоту (30 запросов/мин с IP) и размер и кладёт пачку
-   как есть в R2 `incoming/<префикс>/`; IP отправителя — солёный хеш в имени файла.
-   Сборщик (`bdx-crawler collect`) забирает пачки, **сам считает infohash = sha1(info)** и разбирает словарь,
-   дубли отбрасывает, новые строки пишет в свой лог, из которого публикатор (`pubr.rs`) собирает сегменты как раньше.
-   Раз в `--filter-secs` сборщик публикует `<префикс>/filter.bin` (фильтр Блума известных хешей, ~10 бит на хеш);
-   краулер с `--filter URL` такие хеши не ищет и не качает (метрика `filtered`).
-2. **Зеркала и подпись (уровень 2).** `--sign-key`: манифест несёт `signed` (свой JSON строкой) и `sig` (ed25519),
-   старые поля остаются сверху для старых клиентов. `--content-ids 1`: id сегмента = `c` + sha256(files.json)[..24],
-   `files.json` — все файлы сегмента с размером и sha256. Клиент проверяет подпись, files.json по id, root.json и словари по хешам;
-   читает по списку зеркал и переходит к следующему при ошибке. `bdx-crawler mirror --from URL --out DIR --pubkey K`
-   копирует индекс (докачивает только новое, проверяет хеши); DIR раздаёт любой HTTP-сервер с Range (`dist/serve.py` для тестов).
-   Не проверяются байты, читаемые диапазонами внутри файлов данных: зеркало может их испортить (поиск выдаст мусор или ошибку
-   распаковки), но не может подменить состав индекса.
-3. **Несколько издателей (уровень 3).** Клиент читает список фидов: `$BDX_FEEDS` или `~/.config/bdx/feeds.json`,
-   `[{"name", "mirrors": [...], "pubkey"}]`. Поиск идёт по сегментам всех фидов сразу, одинаковые сегменты (тот же content id)
-   читаются один раз, фид со сломанной подписью или без ответа выпадает с предупреждением. Без файла — как раньше, один BASE без проверки.
-4. **P2P (уровень 4).** `--torrents 1`: каждый сегмент ещё и торрент (`<префикс>/t/<btih>.torrent`, web seed = зеркала,
-   btih в манифесте). `--snap-secs N`: раз в N с снимок манифеста `snap/<seq>.json` тоже торрентом, и в DHT кладётся
-   изменяемая запись BEP 44/46 ключа издателя: `{"ih": <снимок>}`. `bdx-crawler dht-get --pubkey K` находит её без всяких серверов.
+1. **Collection.** A crawler started with `--push <url>/push` writes every fetched info dictionary to `<meta>.push`
+   and sends new lines every minute (gzipped, up to 4 MB per request) to the ingest Worker (`dist/ingest`). The Worker
+   only rate-limits (per IP), size-limits and stores the batch in R2 under `incoming/<prefix>/`; the sender's IP is kept
+   as a salted hash in the object name. The collector (`bdx-crawler collect`) reads the batches, **computes each
+   infohash as sha1 of the info dictionary**, parses it, drops duplicates and appends new torrents to its metadata log,
+   which the publisher turns into segments. Every `--filter-secs` it publishes `<prefix>/filter.bin`, a Bloom filter
+   of known infohashes (~10 bits each); a crawler started with `--filter <url>` skips them.
+2. **Signed manifests and mirrors.** With `--sign-key` the manifest carries `signed` (its own JSON as a string) and
+   `sig` (ed25519); the plain fields stay at the top level for older clients. With `--content-ids 1` a segment id is
+   `c` + sha256(files.json)[..24], where `files.json` lists every file of the segment with size and sha256. The client
+   checks the signature, files.json against the id, root.json and dictionaries against their hashes, and moves to the
+   next mirror on errors. `bdx-crawler mirror --from <url> --out <dir> --pubkey <key>` copies an index (only new
+   files, hash-checked); serve the directory with any HTTP server that supports Range requests.
+   Byte ranges read inside data files are not hashed: a bad mirror can break results but cannot change what the index lists.
+3. **Several publishers.** The client reads feeds from `$BDX_FEEDS` (JSON or a path) or `~/.config/bdx/feeds.json`:
+   `[{"name": "...", "mirrors": ["https://host/prefix"], "pubkey": "<64 hex>"}]`. It searches the segments of all feeds
+   at once, reads a segment shared by two feeds once, and leaves out a feed with a bad signature. Without the file it
+   uses the default index, unchecked.
+4. **Peer-to-peer.** With `--torrents 1` every segment is also a torrent (`<prefix>/t/<btih>.torrent`, web seeds = the
+   mirrors, btih listed in the manifest). With `--snap-secs N` a manifest snapshot (`snap/<seq>.json`) is published as a
+   torrent every N seconds and the publisher's key stores `{"ih": <snapshot infohash>}` as a BEP 44/46 mutable item in
+   the DHT. `bdx-crawler dht-get --pubkey <key>` finds it without any server.
 
-## Результаты (2026-12-24)
-| Проверка | Итог |
+## Usage
+
+```sh
+bdx-crawler keygen --out publisher.key                       # prints the public key
+bdx-crawler collect --meta-out data/collect/meta.jsonl --pub-bucket <bucket> --pub-prefix <prefix> \
+  --pub-dicts <dicts dir> --pub-dict-key /<prefix>/dicts/d1 --sign-key publisher.key \
+  --mirrors https://<host>/<prefix> --content-ids 1 --torrents 1 --snap-secs 1800    # R2_* in the environment
+bdx-crawler --push https://<ingest>/push --filter https://<host>/<prefix>/filter.bin ...
+bdx-crawler mirror --from https://<host>/<prefix> --out mirror/ --pubkey <key>
+python3 dist/serve.py mirror/ 8080
+BDX_FEEDS=feeds.json client-rs/target/release/examples/feeds "query"
+python3 dist/p2p_check.py bdx-crawler <pubkey> https://<host>/<prefix> mirror/   # needs libtorrent
+```
+
+Ingest Worker: `cd dist/ingest && npx wrangler deploy`, then `npx wrangler secret put SALT`; set `INCOMING` in
+`wrangler.toml` to the collector's `--incoming` prefix. All publisher options are off by default.
+
+## Verified (2026-12-24)
+
+| Check | Result |
 |---|---|
-| Краулер на ноутбуке → приёмник → сборщик → сегменты | 368 → 1648 → 705 раздач по сегментам, 0 битых записей, ~20 с от пачки до индекса |
-| Объём отправки | ~60 КБ на раздачу (словарь с хешами кусков): ~1 МБ/с при 17 метаданных/с |
-| Подпись: верный ключ / чужой ключ | ищет / «manifest signature does not match the feed's key» |
-| Зеркало: `mirror` 33 файла 15,7 МБ, повтор 0 файлов; клиент с мёртвым первым зеркалом | ищет с локальной копии (+3 с на мёртвое зеркало) |
-| Подмена одного байта root.json на зеркале | «root.json: content does not match its hash» |
-| Два издателя (ключи A и B, B собран из архива прода 15 тыс. раздач) | оба фида проверены, выдача объединена |
-| `dht-put` / `dht-get` на живой DHT | запись на 7–8 узлах, найдена другим процессом за 15 с |
-| `p2p_check.py`: указатель из DHT → снимок только по web seed → сегмент только по magnet от пира | OK / OK (1,4 с) / OK (1,8 с) |
+| Crawler → ingest → collector → segments | 2.7k torrents, 0 bad records, ~20 s from batch to index |
+| Upload size | ~60 KB per torrent (info dictionary with piece hashes) |
+| Signature: right key / wrong key | searches / rejected |
+| Mirror copy, then a dead first mirror | 33 files, 15.7 MB; rerun fetches 0; search served by the copy |
+| One byte changed in a mirror's root.json | rejected by hash |
+| Two publishers with different keys | both verified, results merged |
+| DHT put / get on the live network | stored on 7–8 nodes, found by another process in 15 s |
+| DHT pointer → snapshot by web seed only → segment by magnet from a peer only | OK / OK (1.4 s) / OK (1.8 s) |
 
-Первая версия приёмника проверяла sha1 сама и падала на больших пачках (503, ошибка 1102: лимит CPU бесплатного плана) —
-проверка перенесена в сборщик.
+## Not done yet
 
-## Запуск
-```
-bdx-crawler keygen --out data/dist/a.key            # печатает публичный ключ
-bdx-crawler collect --meta-out data/dist/col-a/meta.jsonl --pub-bucket bdx --pub-prefix dist-test \
-  --pub-dicts data/rebuild/dicts --pub-dict-key /dist-test/dicts/d1 --sign-key data/dist/a.key \
-  --mirrors https://bdx.balc.one/dist-test --content-ids 1 --torrents 1 --snap-secs 300   # R2_ACCOUNT/R2_KEY/R2_SECRET в env
-bdx-crawler --push https://bdx-ingest.krasnoperov-vital.workers.dev/push --filter https://bdx.balc.one/dist-test/filter.bin ...
-BDX_FEEDS=feeds.json client-rs/target/release/examples/feeds "linkin park"
-/usr/bin/python3 dist/p2p_check.py crawler/target/release/bdx-crawler <pubkey> https://bdx.balc.one/dist-test data/dist/mirror-a
-```
-Приёмник: `cd dist/ingest && npx wrangler deploy` (секрет `SALT`: `wrangler secret put SALT`).
-
-## Чего нет
-- Спам: выдуманные раздачи с верными хешами пройдут; нужна выборочная проверка живых пиров и счёт плохих записей по отправителю.
-- Клиент сам не качает индекс через BitTorrent (уровень 4 проверен libtorrent-ом); magnet не несёт web seed (`ws=`).
-- Прод не переведён: для этого краулер прода запускать с `--push`, сборщик — с ключом и флагами выше, а старым сегментам
-  дописать files.json (`bdx-crawler backfill-files --pub-prefix live`, без хешей).
+- Spam: made-up torrents with valid hashes pass; needs sampling of live peers and per-sender bad-record counts.
+- The client does not fetch the index over BitTorrent itself; magnet links do not carry web seeds (`ws=`).

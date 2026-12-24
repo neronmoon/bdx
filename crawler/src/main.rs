@@ -4,9 +4,9 @@
 //!    re-sampling BEP 51 nodes when their interval expires. Passive: answers incoming queries
 //!    and logs infohashes from get_peers / announce_peer.
 //! 2. Peers: a full iterative get_peers per new infohash (the sampling node first, then --alpha queries
-//!    in flight toward the --near closest node IDs, at most --lk-budget packets): exp/07 found peers for 94%
+//!    in flight toward the --near closest node IDs, at most --lk-budget packets): full lookups found peers for 94%
 //!    of hashes this way vs 33% asking the sampling node only. Swarms with peers go on a refresh cycle
-//!    (exp/07): one round to the nodes that held peers + the closest that answered (~10 packets), every
+//!   : one round to the nodes that held peers + the closest that answered (~10 packets), every
 //!    10 min if someone wanted it, 30 min if >= 20 peers, 3 h otherwise; a full lookup instead when the
 //!    nodes are > 6 h old or return nothing; dead swarms re-checked daily. Every lookup and refresh is
 //!    logged to --live-out (ih, time, peers, f/r, holders). Alive swarms without metadata get a new job.
@@ -192,7 +192,7 @@ const REFRESH_WAIT: Duration = Duration::from_millis(2000);
 const LK_DEADLINE: Duration = Duration::from_secs(8);
 /// lookups in flight at most (each waits for answers; new ones start only when budget is spare)
 const LK_MAX: usize = 20_000;
-/// refresh classes (exp/07): wanted now, popular (>= 20 peers), the rest, dead (no peers: full lookup)
+/// refresh classes: wanted now, popular (>= 20 peers), the rest, dead (no peers: full lookup)
 const REFRESH_SECS: [u64; 4] = [600, 1800, 3 * 3600, 24 * 3600];
 /// remembered holders are re-found by a full lookup after this (82% still answer after 3 h)
 const HOLDERS_MAX_AGE: u64 = 6 * 3600;

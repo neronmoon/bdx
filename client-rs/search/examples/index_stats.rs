@@ -1,4 +1,4 @@
-//! index_stats [out.json]: statistics of the live index for the dashboard (exp/11-index-stats).
+//! index_stats [out.json]: statistics of the live index (torrents, files, same-size groups, peers) as JSON.
 //! Reads every segment's tors.bin, peers.bin and size table (whole files, ~30 MB per 250k torrents) and reports:
 //! torrents (unique by infohash), files, files of >= 1 MiB, and copies by size — a file size seen in two or more
 //! different torrents. Same size is a candidate for gluing swarms (the client proves copies by bytes); below

@@ -1,0 +1,20 @@
+[package]
+name = "bdx-search"
+version = "0.1.0"
+edition = "2021"
+description = "bdx live index search client (port of client/common.py, client.py, index.py)"
+
+[lib]
+name = "bdx_search"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+blake2 = "0.10"
+ed25519-dalek = "2"
+sha2 = "0.10"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+serde_json = "1"
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+zstd = { version = "0.13", default-features = false }
+

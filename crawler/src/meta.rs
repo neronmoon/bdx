@@ -1,0 +1,282 @@
+//! Peer wire session over any stream (TCP or uTP): BitTorrent handshake with the extension bit,
+//! BEP 10 extended handshake, BEP 9 ut_metadata (all pieces requested at once, SHA-1 checked),
+//! BEP 11 ut_pex (peers the remote is connected to, IPv4 and IPv6), BEP 55 ut_holepunch (rendezvous
+//! through it, both address families). session_after() serves trapped incoming connections too.
+
+use crate::bencode::{decode, decode_prefix, B};
+use sha1::{Digest, Sha1};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::mpsc;
+use tokio::time::Instant;
+
+pub trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
+
+const OUR_UT: u8 = 1;
+const OUR_PEX: u8 = 2;
+const OUR_HP: u8 = 3;
+const MAX_META: usize = 16 << 20;
+// keys sorted, as bencode requires
+const EXT_HS: &[u8] = b"d1:md12:ut_holepunchi3e11:ut_metadatai1e6:ut_pexi2ee1:v4:bdx0e";
+
+pub struct Meta {
+    pub name: String,
+    pub piece_len: i64,
+    pub files: Vec<(String, i64)>,
+    /// BEP 52 (v2 and hybrid torrents): merkle root of each file's content, hex, in file order ("" when absent).
+    /// The same root means the same bytes in any torrent.
+    pub roots: Vec<String>,
+}
+
+/// Why a session ended without metadata.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Fail { Handshake, NoExt, NoMeta, Reject, Timeout, Bad }
+
+pub struct Got {
+    pub info: Option<Vec<u8>>,
+    pub fail: Option<Fail>,
+    /// (peer, BEP 11 flags) from ut_pex
+    pub pex: Vec<(SocketAddr, u8)>,
+    pub peer_hp: bool,
+}
+
+pub struct Opts {
+    /// after metadata failed, how long to keep waiting for a PEX message
+    pub pex_wait: Duration,
+    /// after metadata succeeded, ask the peer to relay holepunches to these many PEX peers
+    pub hp_targets: usize,
+    pub hp_wait: Duration,
+}
+
+/// Holepunch events sent back to the caller: connect (peer to dial now) or error code.
+#[allow(dead_code)]
+pub enum HpEv { Rendezvous(SocketAddr), Connect(SocketAddr), Error(SocketAddr, u32) }
+
+async fn read_msg<S: Io>(s: &mut S, deadline: Instant) -> Option<Vec<u8>> {
+    loop {
+        let mut l = [0u8; 4];
+        tokio::time::timeout_at(deadline, s.read_exact(&mut l)).await.ok()?.ok()?;
+        let n = u32::from_be_bytes(l) as usize;
+        if n == 0 { continue; }
+        if n > (1 << 20) + 1024 { return None; }
+        let mut m = vec![0u8; n];
+        tokio::time::timeout_at(deadline, s.read_exact(&mut m)).await.ok()?.ok()?;
+        return Some(m);
+    }
+}
+
+async fn send_ext<S: Io>(s: &mut S, ext: u8, payload: &[u8]) -> Option<()> {
+    let mut m = Vec::with_capacity(6 + payload.len());
+    m.extend_from_slice(&((payload.len() + 2) as u32).to_be_bytes());
+    m.push(20);
+    m.push(ext);
+    m.extend_from_slice(payload);
+    s.write_all(&m).await.ok()
+}
+
+/// BitTorrent handshake only; true if the peer answered for the same infohash.
+pub async fn handshake<S: Io>(s: &mut S, ih: &[u8; 20], peer_id: &[u8; 20], deadline: Instant) -> Option<[u8; 8]> {
+    let mut hs = vec![19u8];
+    hs.extend_from_slice(b"BitTorrent protocol");
+    hs.extend_from_slice(&[0, 0, 0, 0, 0, 0x10, 0, 0]);
+    hs.extend_from_slice(ih);
+    hs.extend_from_slice(peer_id);
+    tokio::time::timeout_at(deadline, s.write_all(&hs)).await.ok()?.ok()?;
+    let mut r = [0u8; 68];
+    tokio::time::timeout_at(deadline, s.read_exact(&mut r)).await.ok()?.ok()?;
+    if r[0] != 19 || &r[28..48] != ih { return None; }
+    Some(r[20..28].try_into().unwrap())
+}
+
+fn compact4(b: &[u8]) -> impl Iterator<Item = SocketAddr> + '_ {
+    b.chunks_exact(6).map(|c| SocketAddr::new(IpAddr::V4(Ipv4Addr::new(c[0], c[1], c[2], c[3])), u16::from_be_bytes([c[4], c[5]])))
+}
+
+fn compact6(b: &[u8]) -> impl Iterator<Item = SocketAddr> + '_ {
+    b.chunks_exact(18).map(|c| {
+        let ip: [u8; 16] = c[..16].try_into().unwrap();
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::from(ip)), u16::from_be_bytes([c[16], c[17]]))
+    })
+}
+
+/// BEP 55 message: type, addr type (0 = IPv4, 1 = IPv6), address, port.
+fn hp_msg(typ: u8, a: SocketAddr) -> Vec<u8> {
+    let mut m = vec![typ];
+    match a.ip() {
+        IpAddr::V4(ip) => { m.push(0); m.extend_from_slice(&ip.octets()); }
+        IpAddr::V6(ip) => { m.push(1); m.extend_from_slice(&ip.octets()); }
+    }
+    m.extend_from_slice(&a.port().to_be_bytes());
+    m
+}
+
+/// Parses a BEP 55 payload (after the extended message id): (type, address, error code).
+fn hp_parse(p: &[u8]) -> Option<(u8, SocketAddr, u32)> {
+    let (typ, at) = (*p.first()?, *p.get(1)?);
+    let (ip, rest): (IpAddr, &[u8]) = match at {
+        0 => { let o: [u8; 4] = p.get(2..6)?.try_into().ok()?; (IpAddr::V4(Ipv4Addr::from(o)), &p[6..]) }
+        1 => { let o: [u8; 16] = p.get(2..18)?.try_into().ok()?; (IpAddr::V6(Ipv6Addr::from(o)), &p[18..]) }
+        _ => return None,
+    };
+    let port = u16::from_be_bytes([*rest.first()?, *rest.get(1)?]);
+    let err = rest.get(2..6).map(|e| u32::from_be_bytes(e.try_into().unwrap())).unwrap_or(0);
+    Some((typ, SocketAddr::new(ip, port), err))
+}
+
+pub async fn session<S: Io>(mut s: S, ih: [u8; 20], peer_id: [u8; 20], deadline: Instant, o: &Opts,
+                            hp_tx: Option<mpsc::UnboundedSender<HpEv>>) -> Got {
+    let Some(reserved) = handshake(&mut s, &ih, &peer_id, deadline).await else {
+        return Got { info: None, fail: Some(Fail::Handshake), pex: vec![], peer_hp: false };
+    };
+    session_after(s, ih, reserved, deadline, o, hp_tx).await
+}
+
+/// The rest of a session once both BitTorrent handshakes are done (outgoing or trapped incoming).
+pub async fn session_after<S: Io>(mut s: S, ih: [u8; 20], reserved: [u8; 8], deadline: Instant, o: &Opts,
+                                  hp_tx: Option<mpsc::UnboundedSender<HpEv>>) -> Got {
+    let mut g = Got { info: None, fail: None, pex: vec![], peer_hp: false };
+    if reserved[5] & 0x10 == 0 { g.fail = Some(Fail::NoExt); return g; }
+    if send_ext(&mut s, 0, EXT_HS).await.is_none() { g.fail = Some(Fail::Bad); return g; }
+
+    let mut pieces: Vec<Option<Vec<u8>>> = vec![];
+    let mut size = 0usize;
+    let mut their_hp = 0u8;
+    // once metadata is settled (got it or it can't come), we only linger for PEX / holepunch
+    let mut linger_until: Option<Instant> = None;
+    let mut hp_sent = 0usize;
+    loop {
+        // with metadata in hand, the holepunch linger may outlive the job deadline (the job waits for it)
+        let dl = match linger_until { Some(l) if g.info.is_some() => l, Some(l) => l.min(deadline), None => deadline };
+        let Some(m) = read_msg(&mut s, dl).await else {
+            if g.info.is_none() && g.fail.is_none() { g.fail = Some(Fail::Timeout); }
+            return g;
+        };
+        if std::env::var_os("BDX_DEBUG").is_some() { eprintln!("msg id={} sub={:?} len={}", m[0], m.get(1), m.len()); }
+        if m[0] != 20 || m.len() < 2 { continue; }
+        if m[1] == 0 {
+            let Some(d) = decode(&m[2..]) else { g.fail = Some(Fail::Bad); return g };
+            let mm = d.get(b"m");
+            their_hp = mm.and_then(|x| x.get(b"ut_holepunch")).and_then(|x| x.int()).unwrap_or(0).clamp(0, 255) as u8;
+            g.peer_hp = their_hp > 0;
+            let their = mm.and_then(|x| x.get(b"ut_metadata")).and_then(|x| x.int()).unwrap_or(0);
+            size = d.get(b"metadata_size").and_then(|x| x.int()).unwrap_or(0).max(0) as usize;
+            if their <= 0 || their > 255 || size == 0 || size > MAX_META {
+                g.fail = Some(Fail::NoMeta);
+                linger_until = Some(Instant::now() + o.pex_wait);
+                continue;
+            }
+            let n = size.div_ceil(16384);
+            pieces = vec![None; n];
+            for i in 0..n {
+                if send_ext(&mut s, their as u8, format!("d8:msg_typei0e5:piecei{i}ee").as_bytes()).await.is_none() { g.fail = Some(Fail::Bad); return g; }
+            }
+        } else if m[1] == OUR_UT && g.info.is_none() {
+            let Some((d, used)) = decode_prefix(&m[2..]) else { continue };
+            match d.get(b"msg_type").and_then(|x| x.int()) {
+                Some(1) => {
+                    let i = d.get(b"piece").and_then(|x| x.int()).unwrap_or(-1);
+                    if i >= 0 && (i as usize) < pieces.len() { pieces[i as usize] = Some(m[2 + used..].to_vec()); }
+                }
+                Some(2) => { g.fail = Some(Fail::Reject); linger_until = Some(Instant::now() + o.pex_wait); }
+                _ => {}
+            }
+            if !pieces.is_empty() && pieces.iter().all(|p| p.is_some()) {
+                let data: Vec<u8> = std::mem::take(&mut pieces).into_iter().flatten().flatten().collect();
+                let h: [u8; 20] = Sha1::digest(&data).into();
+                if data.len() != size || h != ih { g.fail = Some(Fail::Bad); return g; }
+                g.info = Some(data);
+                if hp_tx.is_none() || their_hp == 0 || o.hp_targets == 0 { return g; }
+                linger_until = Some(Instant::now() + o.hp_wait);
+            }
+        } else if m[1] == OUR_PEX {
+            let Some(d) = decode(&m[2..]) else { continue };
+            let added = d.get(b"added").and_then(|x| x.bytes()).unwrap_or(&[]);
+            let flags = d.get(b"added.f").and_then(|x| x.bytes()).unwrap_or(&[]);
+            for (i, a) in compact4(added).enumerate() {
+                g.pex.push((a, flags.get(i).copied().unwrap_or(0)));
+            }
+            let added6 = d.get(b"added6").and_then(|x| x.bytes()).unwrap_or(&[]);
+            let flags6 = d.get(b"added6.f").and_then(|x| x.bytes()).unwrap_or(&[]);
+            for (i, a) in compact6(added6).enumerate() {
+                g.pex.push((a, flags6.get(i).copied().unwrap_or(0)));
+            }
+            if g.info.is_none() && g.fail.is_some() { return g; } // the PEX we lingered for
+        } else if m[1] == OUR_HP {
+            if let (Some(tx), Some((typ, a, err))) = (&hp_tx, hp_parse(&m[2..])) {
+                match typ {
+                    1 => { let _ = tx.send(HpEv::Connect(a)); }
+                    2 => { let _ = tx.send(HpEv::Error(a, err)); }
+                    _ => {}
+                }
+            }
+        }
+        // holepunch: after metadata, ask this peer to introduce us to PEX peers it marks as holepunch-capable
+        if g.info.is_some() && their_hp > 0 && hp_sent < o.hp_targets {
+            if let Some(tx) = &hp_tx {
+                let cands: Vec<SocketAddr> = g.pex.iter().filter(|(_, f)| f & 0x08 != 0).map(|(a, _)| *a).skip(hp_sent).take(o.hp_targets - hp_sent).collect();
+                for a in cands {
+                    if send_ext(&mut s, their_hp, &hp_msg(0, a)).await.is_none() { return g; }
+                    let _ = tx.send(HpEv::Rendezvous(a));
+                    hp_sent += 1;
+                }
+            }
+        }
+    }
+}
+
+fn text(d: &B, k: &str) -> Option<String> {
+    let v = d.get(format!("{k}.utf-8").as_bytes()).or_else(|| d.get(k.as_bytes()))?;
+    Some(String::from_utf8_lossy(v.bytes()?).into_owned())
+}
+
+/// Walks a BEP 52 file tree: (path, length) and the pieces root of every file.
+fn walk(n: &B, pre: &str, out: &mut Vec<(String, i64)>, roots: &mut Vec<(String, String)>) {
+    if let B::D(kv) = n {
+        for (k, v) in kv {
+            if k.is_empty() {
+                out.push((pre.to_string(), v.get(b"length").and_then(|x| x.int()).unwrap_or(0)));
+                if let Some(r) = v.get(b"pieces root").and_then(|x| x.bytes()) {
+                    roots.push((pre.to_string(), r.iter().map(|b| format!("{b:02x}")).collect()));
+                }
+            } else {
+                let ks = String::from_utf8_lossy(k);
+                let p = if pre.is_empty() { ks.into_owned() } else { format!("{pre}/{ks}") };
+                walk(v, &p, out, roots);
+            }
+        }
+    }
+}
+
+pub fn parse(info: &[u8]) -> Option<Meta> {
+    let d = decode(info)?;
+    let name = text(&d, "name")?;
+    let piece_len = d.get(b"piece length").and_then(|x| x.int()).unwrap_or(0);
+    let mut files = vec![];
+    if let Some(fl) = d.get(b"files").and_then(|x| x.list()) {
+        for f in fl {
+            let len = f.get(b"length").and_then(|x| x.int()).unwrap_or(0);
+            let p = f.get(b"path.utf-8").or_else(|| f.get(b"path")).and_then(|x| x.list()).unwrap_or(&[]);
+            let path: Vec<String> = p.iter().filter_map(|x| x.bytes()).map(|b| String::from_utf8_lossy(b).into_owned()).collect();
+            files.push((path.join("/"), len));
+        }
+    } else if let Some(fv2) = d.get(b"file tree") {
+        // v2-only torrent: walk the file tree
+        walk(fv2, "", &mut files, &mut vec![]);
+    } else {
+        files.push((name.clone(), d.get(b"length").and_then(|x| x.int()).unwrap_or(0)));
+    }
+    // hybrid torrents carry the v2 file tree too: roots by path, in the order of files
+    let mut roots = vec![];
+    if let Some(ft) = d.get(b"file tree") {
+        let mut rs = vec![];
+        walk(ft, "", &mut vec![], &mut rs);
+        if !rs.is_empty() {
+            let m: std::collections::HashMap<String, String> = rs.into_iter().collect();
+            // single-file v2: the tree's only path is the torrent name
+            roots = files.iter().map(|(p, _)| m.get(p).or_else(|| if files.len() == 1 { m.values().next() } else { None }).cloned().unwrap_or_default()).collect();
+        }
+    }
+    Some(Meta { name, piece_len, files, roots })
+}

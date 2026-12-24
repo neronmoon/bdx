@@ -1,0 +1,11 @@
+[workspace]
+resolver = "2"
+members = ["bt", "search", "music"]
+
+[profile.release]
+opt-level = 3
+debug = false
+
+# TLS handshakes in an unoptimized ring are slow: optimize dependencies in debug builds too.
+[profile.dev.package."*"]
+opt-level = 2

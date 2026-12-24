@@ -1,0 +1,358 @@
+//! One metadata job per infohash: dial candidates (TCP and uTP raced), keep up to "par" sessions
+//! in flight, feed PEX-learned peers back into the candidate list, first verified metadata wins.
+//! A sample of jobs also probes BEP 55 holepunch through the winning peer.
+
+use crate::meta::{self, Fail, HpEv, Io, Opts};
+use crate::utp::Utp;
+use std::collections::{HashSet, VecDeque};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::net::TcpStream;
+use tokio::sync::mpsc;
+use tokio::task::JoinSet;
+use tokio::time::Instant;
+
+#[derive(Default)]
+pub struct PeerStats {
+    pub attempts: AtomicU64,
+    pub conn_tcp: AtomicU64,
+    pub conn_utp: AtomicU64,
+    pub conn_fail: AtomicU64,
+    pub f_handshake: AtomicU64,
+    pub f_noext: AtomicU64,
+    pub f_nometa: AtomicU64,
+    pub f_reject: AtomicU64,
+    pub f_timeout: AtomicU64,
+    pub f_bad: AtomicU64,
+    pub ok_tcp: AtomicU64,
+    pub ok_utp: AtomicU64,
+    pub ok_pex: AtomicU64,
+    pub pex_sessions: AtomicU64,
+    pub pex_new: AtomicU64,
+    pub hp_jobs: AtomicU64,
+    pub hp_rdv: AtomicU64,
+    pub hp_connect: AtomicU64,
+    pub hp_err: AtomicU64,
+    pub hp_ok: AtomicU64,
+    pub mse_try: AtomicU64,
+    pub mse_conn: AtomicU64,
+    pub ok_mse: AtomicU64,
+    pub wt_tries: AtomicU64,
+    pub ok_wt: AtomicU64,
+    pub dial_wait: AtomicU64,
+    pub dial_late: AtomicU64,
+    pub dial_skip_dead: AtomicU64,
+    pub dial_v6: AtomicU64,
+    pub ok_v6: AtomicU64,
+}
+
+impl PeerStats {
+    pub fn json(&self) -> serde_json::Value {
+        let g = |a: &AtomicU64| a.load(Relaxed);
+        serde_json::json!({
+            "attempts": g(&self.attempts), "conn_tcp": g(&self.conn_tcp), "conn_utp": g(&self.conn_utp), "conn_fail": g(&self.conn_fail),
+            "f_handshake": g(&self.f_handshake), "f_noext": g(&self.f_noext), "f_nometa": g(&self.f_nometa), "f_reject": g(&self.f_reject),
+            "f_timeout": g(&self.f_timeout), "f_bad": g(&self.f_bad),
+            "ok_tcp": g(&self.ok_tcp), "ok_utp": g(&self.ok_utp), "ok_pex": g(&self.ok_pex),
+            "pex_sessions": g(&self.pex_sessions), "pex_new": g(&self.pex_new),
+            "hp_jobs": g(&self.hp_jobs), "hp_rdv": g(&self.hp_rdv), "hp_connect": g(&self.hp_connect), "hp_err": g(&self.hp_err), "hp_ok": g(&self.hp_ok),
+            "mse_try": g(&self.mse_try), "mse_conn": g(&self.mse_conn), "ok_mse": g(&self.ok_mse), "wt_tries": g(&self.wt_tries), "ok_wt": g(&self.ok_wt),
+            "dial_wait": g(&self.dial_wait), "dial_late": g(&self.dial_late), "dial_skip_dead": g(&self.dial_skip_dead), "dial_v6": g(&self.dial_v6), "ok_v6": g(&self.ok_v6),
+        })
+    }
+}
+
+pub struct Ctx {
+    pub peer_id: [u8; 20],
+    pub utp: Option<Arc<Utp>>,
+    /// 0: TCP only, 1: race TCP and uTP, 2: uTP only
+    pub utp_mode: u8,
+    pub pex: bool,
+    /// 0: plaintext only, 1: retry with MSE when the plaintext handshake is dropped, 2: MSE only
+    pub mse: u8,
+    pub allow_local: bool,
+    /// WebTorrent fallback for jobs the DHT peers could not serve (a sample of them)
+    pub wt: Option<Arc<crate::wt::Wt>>,
+    pub wt_sample: f64,
+    pub wt_offers: usize,
+    pub par: usize,
+    pub hp_sample: f64,
+    pub opts: Opts,
+    pub stats: PeerStats,
+    /// cap on new outgoing connections (TCP connects + uTP SYNs) per second; 0 = no cap.
+    /// Hosting providers null-route an IP that opens too many connections to distinct hosts.
+    pub dial_rate: f64,
+    /// connect timeout per transport
+    pub dial_to: Duration,
+    /// peers tried per job at most (0 = all)
+    pub job_peers: usize,
+    /// peers that connected before (any transport) are tried first
+    pub good_first: bool,
+    pub dial_bucket: std::sync::Mutex<(f64, std::time::Instant)>,
+    /// addresses that refused or ignored both transports recently: not dialed again for DEAD_TTL
+    pub dead: std::sync::Mutex<std::collections::HashMap<SocketAddr, std::time::Instant>>,
+    /// transport that worked for an address: dial only that one (1 token instead of 2)
+    pub good_tr: std::sync::Mutex<std::collections::HashMap<SocketAddr, Tr>>,
+    /// told about every address that newly accepted a connection (the crawler pulls that peer's other swarms forward)
+    pub good_tx: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<SocketAddr>>>,
+}
+
+const DEAD_TTL: Duration = Duration::from_secs(20 * 60);
+const DEAD_CAP: usize = 300_000;
+const GOOD_CAP: usize = 300_000;
+
+impl Ctx {
+    pub fn is_dead(&self, a: &SocketAddr) -> bool {
+        self.dead.lock().unwrap().get(a).is_some_and(|t| t.elapsed() < DEAD_TTL)
+    }
+
+    fn mark_dead(&self, a: SocketAddr) {
+        let mut d = self.dead.lock().unwrap();
+        if d.len() >= DEAD_CAP {
+            d.retain(|_, t| t.elapsed() < DEAD_TTL);
+            if d.len() >= DEAD_CAP { d.clear(); }
+        }
+        d.insert(a, std::time::Instant::now());
+    }
+
+    fn mark_good(&self, a: SocketAddr, tr: Tr) {
+        let new = {
+            let mut g = self.good_tr.lock().unwrap();
+            if g.len() >= GOOD_CAP { g.clear(); }
+            g.insert(a, tr).is_none()
+        };
+        if new { if let Some(tx) = self.good_tx.lock().unwrap().as_ref() { let _ = tx.send(a); } }
+    }
+
+    pub fn is_good(&self, a: &SocketAddr) -> bool { self.good_tr.lock().unwrap().contains_key(a) }
+
+    /// Connection tokens a first dial costs: 2 when TCP and uTP are raced.
+    pub fn dial_cost(&self) -> f64 { if self.utp_mode == 1 && self.utp.is_some() { 2.0 } else { 1.0 } }
+
+    /// Reserves n connection tokens and sleeps once until they are due (no polling). Returns false
+    /// without reserving when they would only be due after `by`: a dial that late is wasted budget.
+    pub async fn dial_permit(&self, n: f64, by: Option<Instant>) -> bool {
+        if self.dial_rate <= 0.0 { return true; }
+        let at = {
+            let mut b = self.dial_bucket.lock().unwrap();
+            let now = std::time::Instant::now();
+            // b.1 = when the next token is free; up to 0.1 s of unused budget may burst
+            let next = b.1.max(now - Duration::from_millis(100));
+            if by.is_some_and(|d| next > d.into_std()) { self.stats.dial_late.fetch_add(1, Relaxed); return false; }
+            b.1 = next + Duration::from_secs_f64(n / self.dial_rate);
+            next
+        };
+        if at > std::time::Instant::now() {
+            self.stats.dial_wait.fetch_add(1, Relaxed);
+            tokio::time::sleep_until(at.into()).await;
+        }
+        true
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Tr { Tcp, Utp }
+
+
+async fn tcp(a: SocketAddr, to: Duration) -> Option<Box<dyn Io>> {
+    let s = tokio::time::timeout(to, TcpStream::connect(a)).await.ok()?.ok()?;
+    let _ = s.set_nodelay(true);
+    Some(Box::new(s))
+}
+
+async fn utp(u: Option<Arc<Utp>>, a: SocketAddr, to: Duration) -> Option<Box<dyn Io>> {
+    Some(Box::new(u?.connect(a, to).await?))
+}
+
+/// Ok(None): dialed, no connection. Err: not dialed (no connection budget before the job deadline).
+pub async fn dial(ctx: &Ctx, a: SocketAddr, by: Instant, prepaid: bool) -> Result<Option<(Box<dyn Io>, Tr)>, ()> {
+    // leave time for the handshake and the metadata after connecting
+    let by = by.checked_sub(Duration::from_millis(1500)).unwrap_or(by);
+    dial_inner(ctx, a, by, prepaid).await
+}
+
+async fn dial_inner(ctx: &Ctx, a: SocketAddr, by: Instant, prepaid: bool) -> Result<Option<(Box<dyn Io>, Tr)>, ()> {
+    let utp_ok = ctx.utp.is_some();
+    // a transport that worked before for this address: use only it
+    let known = if ctx.utp_mode == 1 { ctx.good_tr.lock().unwrap().get(&a).copied() } else { None };
+    let mode = match known { Some(Tr::Tcp) => 0, Some(Tr::Utp) => 2, None => ctx.utp_mode };
+    // mode 3: TCP first, uTP only if TCP failed (1 connection token per try instead of 2 at once)
+    let cost = if mode == 1 && utp_ok { 2.0 } else { 1.0 };
+    // prepaid (the job's first dial, reserved at the job gate) covers up to dial_cost() tokens
+    let owe = if prepaid { (cost - ctx.dial_cost()).max(0.0) } else { cost };
+    if owe > 0.0 && !ctx.dial_permit(owe, Some(by)).await { return Err(()); }
+    if a.is_ipv6() { ctx.stats.dial_v6.fetch_add(1, Relaxed); }
+    let to = ctx.dial_to;
+    Ok(match mode {
+        0 => tcp(a, to).await.map(|s| (s, Tr::Tcp)),
+        2 => utp(ctx.utp.clone(), a, to).await.map(|s| (s, Tr::Utp)),
+        3 => {
+            if let Some(s) = tcp(a, to).await { return Ok(Some((s, Tr::Tcp))); }
+            if !utp_ok || !ctx.dial_permit(1.0, Some(by)).await { return Ok(None); }
+            utp(ctx.utp.clone(), a, to).await.map(|s| (s, Tr::Utp))
+        }
+        _ => {
+            let t = tcp(a, to);
+            let u = utp(ctx.utp.clone(), a, to);
+            tokio::pin!(t, u);
+            tokio::select! {
+                r = &mut t => match r { Some(s) => Some((s, Tr::Tcp)), None => u.await.map(|s| (s, Tr::Utp)) },
+                r = &mut u => match r { Some(s) => Some((s, Tr::Utp)), None => t.await.map(|s| (s, Tr::Tcp)) },
+            }
+        }
+    })
+}
+
+async fn attempt(ctx: Arc<Ctx>, ih: [u8; 20], a: SocketAddr, deadline: Instant, hp: Option<mpsc::UnboundedSender<HpEv>>, prepaid: bool) -> (SocketAddr, Option<Tr>, meta::Got, bool) {
+    let st = &ctx.stats;
+    st.attempts.fetch_add(1, Relaxed);
+    let none = || meta::Got { info: None, fail: None, pex: vec![], peer_hp: false };
+    let Ok(d) = dial(&ctx, a, deadline, prepaid).await else { return (a, None, none(), false) };
+    let Some((s, tr)) = d else {
+        st.conn_fail.fetch_add(1, Relaxed);
+        ctx.mark_dead(a);
+        return (a, None, none(), false)
+    };
+    ctx.mark_good(a, tr);
+    if tr == Tr::Tcp { st.conn_tcp.fetch_add(1, Relaxed); } else { st.conn_utp.fetch_add(1, Relaxed); }
+    // holepunch needs the relay to see our UDP endpoint, i.e. a uTP session
+    let hp = if tr == Tr::Utp { hp } else { None };
+    let mut used_mse = ctx.mse == 2;
+    let mut g = if used_mse {
+        st.mse_try.fetch_add(1, Relaxed);
+        match crate::mse::wrap(s, &ih, deadline).await {
+            Some(e) => { st.mse_conn.fetch_add(1, Relaxed); meta::session(e, ih, ctx.peer_id, deadline, &ctx.opts, hp.clone()).await }
+            None => { let mut g = none(); g.fail = Some(Fail::Handshake); g }
+        }
+    } else {
+        meta::session(s, ih, ctx.peer_id, deadline, &ctx.opts, hp.clone()).await
+    };
+    // the peer dropped our plaintext handshake: it may require encryption
+    if g.fail == Some(Fail::Handshake) && ctx.mse == 1 {
+        st.mse_try.fetch_add(1, Relaxed);
+        if let Ok(Some((s2, _))) = dial(&ctx, a, deadline, false).await {
+            if let Some(e) = crate::mse::wrap(s2, &ih, deadline).await {
+                st.mse_conn.fetch_add(1, Relaxed);
+                used_mse = true;
+                g = meta::session(e, ih, ctx.peer_id, deadline, &ctx.opts, hp).await;
+            }
+        }
+    }
+    match g.fail {
+        Some(Fail::Handshake) => st.f_handshake.fetch_add(1, Relaxed),
+        Some(Fail::NoExt) => st.f_noext.fetch_add(1, Relaxed),
+        Some(Fail::NoMeta) => st.f_nometa.fetch_add(1, Relaxed),
+        Some(Fail::Reject) => st.f_reject.fetch_add(1, Relaxed),
+        Some(Fail::Timeout) if g.info.is_none() => st.f_timeout.fetch_add(1, Relaxed),
+        Some(Fail::Bad) => st.f_bad.fetch_add(1, Relaxed),
+        _ => 0,
+    };
+    if !g.pex.is_empty() { st.pex_sessions.fetch_add(1, Relaxed); }
+    (a, Some(tr), g, used_mse)
+}
+
+/// Dials the far side of a holepunch both ways at once (our SYN opens our NAT, theirs may land).
+async fn hp_try(ctx: Arc<Ctx>, ih: [u8; 20], a: SocketAddr) {
+    let Some(u) = ctx.utp.clone() else { return };
+    if !ctx.dial_permit(1.0, None).await { return; }
+    let (c, l) = (u.connect(a, Duration::from_secs(4)), u.accept(a, Duration::from_secs(4)));
+    tokio::pin!(c, l);
+    let s = tokio::select! {
+        r = &mut c => match r { Some(s) => Some(s), None => l.await },
+        r = &mut l => match r { Some(s) => Some(s), None => c.await },
+    };
+    let Some(mut s) = s else { return };
+    if meta::handshake(&mut s, &ih, &ctx.peer_id, Instant::now() + Duration::from_secs(4)).await.is_some() {
+        ctx.stats.hp_ok.fetch_add(1, Relaxed);
+    }
+}
+
+pub async fn job(ctx: Arc<Ctx>, ih: [u8; 20], peers: Vec<SocketAddr>, total: Duration) -> Option<Vec<u8>> {
+    job_ex(ctx, ih, peers, total).await.map(|x| x.0)
+}
+
+/// Like job, plus the peer that gave the metadata (0.0.0.0:0 when it came over WebTorrent).
+pub async fn job_ex(ctx: Arc<Ctx>, ih: [u8; 20], peers: Vec<SocketAddr>, total: Duration) -> Option<(Vec<u8>, SocketAddr)> {
+    // with a connection budget, a job waits for its first dial before its clock starts: queued jobs
+    // don't burn their time (or the budget, with dials past their deadline) while others connect
+    let mut prepaid = false;
+    if ctx.dial_rate > 0.0 && peers.iter().any(|p| !ctx.is_dead(p)) {
+        ctx.dial_permit(ctx.dial_cost(), None).await;
+        prepaid = true;
+    }
+    let deadline = Instant::now() + total;
+    let mut cand: VecDeque<SocketAddr> = VecDeque::new();
+    let mut tried: HashSet<SocketAddr> = HashSet::new();
+    let mut from_pex: HashSet<SocketAddr> = HashSet::new();
+    for p in peers {
+        if !tried.insert(p) { continue; }
+        if ctx.is_dead(&p) { ctx.stats.dial_skip_dead.fetch_add(1, Relaxed); continue; }
+        cand.push_back(p);
+    }
+    if ctx.good_first {
+        let g = ctx.good_tr.lock().unwrap();
+        let (mut a, b): (VecDeque<SocketAddr>, VecDeque<SocketAddr>) = cand.into_iter().partition(|p| g.contains_key(p));
+        a.extend(b);
+        cand = a;
+    }
+    if ctx.job_peers > 0 { cand.truncate(ctx.job_peers); }
+    let hp_tx = if ctx.utp.is_some() && ctx.hp_sample > 0.0 && rand::random::<f64>() < ctx.hp_sample {
+        ctx.stats.hp_jobs.fetch_add(1, Relaxed);
+        let (tx, mut rx) = mpsc::unbounded_channel::<HpEv>();
+        let c2 = ctx.clone();
+        tokio::spawn(async move {
+            let mut js = JoinSet::new();
+            while let Some(ev) = rx.recv().await {
+                match ev {
+                    HpEv::Rendezvous(_) => { c2.stats.hp_rdv.fetch_add(1, Relaxed); }
+                    HpEv::Connect(a) => { c2.stats.hp_connect.fetch_add(1, Relaxed); js.spawn(hp_try(c2.clone(), ih, a)); }
+                    HpEv::Error(_, _) => { c2.stats.hp_err.fetch_add(1, Relaxed); }
+                }
+            }
+            while js.join_next().await.is_some() {}
+        });
+        Some(tx)
+    } else { None };
+    // a holepunch probe lingers after metadata arrived: don't let the job deadline drop that result
+    let wait_until = if hp_tx.is_some() { deadline + ctx.opts.hp_wait + Duration::from_millis(500) } else { deadline };
+    let mut js = JoinSet::new();
+    loop {
+        while js.len() < ctx.par && Instant::now() < deadline {
+            let Some(p) = cand.pop_front() else { break };
+            js.spawn(attempt(ctx.clone(), ih, p, deadline, hp_tx.clone(), std::mem::take(&mut prepaid)));
+        }
+        let Ok(Some(Ok((a, tr, g, used_mse)))) = tokio::time::timeout_at(wait_until, js.join_next()).await else { break };
+        if let Some(info) = g.info {
+            match tr { Some(Tr::Utp) => ctx.stats.ok_utp.fetch_add(1, Relaxed), _ => ctx.stats.ok_tcp.fetch_add(1, Relaxed) };
+            if from_pex.contains(&a) { ctx.stats.ok_pex.fetch_add(1, Relaxed); }
+            if used_mse { ctx.stats.ok_mse.fetch_add(1, Relaxed); }
+            if a.is_ipv6() { ctx.stats.ok_v6.fetch_add(1, Relaxed); }
+            js.abort_all();
+            return Some((info, a));
+        }
+        if ctx.pex {
+            for (p, _) in g.pex {
+                if p.port() != 0 && (ctx.allow_local || crate::public(p.ip())) && tried.insert(p) {
+                    ctx.stats.pex_new.fetch_add(1, Relaxed);
+                    from_pex.insert(p);
+                    cand.push_back(p);
+                }
+            }
+        }
+    }
+    js.abort_all();
+    if let Some(w) = ctx.wt.clone() {
+        if Instant::now() < deadline + Duration::from_secs(1) && rand::random::<f64>() < ctx.wt_sample {
+            ctx.stats.wt_tries.fetch_add(1, Relaxed);
+            let wdl = Instant::now() + Duration::from_secs(10);
+            if let Some(s) = w.connect(&ih, ctx.wt_offers, Duration::from_secs(8)).await {
+                let g = meta::session(s, ih, ctx.peer_id, wdl, &ctx.opts, None).await;
+                if g.info.is_some() { ctx.stats.ok_wt.fetch_add(1, Relaxed); }
+                return g.info.map(|i| (i, SocketAddr::from(([0, 0, 0, 0], 0))));
+            }
+        }
+    }
+    None
+}

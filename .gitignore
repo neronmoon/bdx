@@ -1,0 +1,12 @@
+.venv/
+data/
+__pycache__/
+*.pyc
+crawler/target/
+client-rs/target/
+client-rs/search/.parity/
+/ih.tsv
+/ih.meta.jsonl
+*.core
+.wrangler/
+node_modules/

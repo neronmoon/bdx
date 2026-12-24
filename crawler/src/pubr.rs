@@ -1,0 +1,479 @@
+//! Streaming publisher: tails the metadata log and publishes it to R2 as index segments.
+//!
+//! The log (--meta-out) is the write-ahead log: a segment is a byte range of it. Every --seg-secs the new
+//! complete lines become a level-0 segment; when --fanout segments of one level pile up, they are merged into
+//! one segment of the next level (rebuilt from their byte range), up to --seg-max torrents per segment.
+//! A segment is built by a child process (this binary, build-seg, at nice 19) so the crawler's memory and CPU
+//! stay its own. Files are immutable under <prefix>/<segment id>/; the manifest (<prefix>/manifest.json,
+//! max-age 15 s) lists the live segments. State (log offset and segment list) is in <dir>/state.json.
+use serde_json::{json, Value};
+use std::io::{Read, Seek, SeekFrom};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub struct Cfg {
+    pub log: String, pub dir: String, pub bucket: String, pub prefix: String, pub dicts: String, pub dict_key: String,
+    pub seg_secs: u64, pub fanout: usize, pub seg_max: u64, pub legacy: String, pub seg_bytes: u64, pub build_nice: i32,
+    pub dist: Dist,
+}
+
+/// Distribution options (all off by default, so a plain publisher writes what it always wrote).
+#[derive(Default, Clone)]
+pub struct Dist {
+    /// ed25519 seed: the manifest carries "signed" (its JSON as a string) and "sig"; also signs the DHT pointer
+    pub sign: Option<[u8; 32]>,
+    /// public bases of this prefix (https://host/prefix): listed in the manifest, web seeds of the torrents
+    pub mirrors: Vec<String>,
+    /// segment id = "c" + sha256(files.json)[..24]: a mirror cannot swap a segment's contents unnoticed
+    pub content_ids: bool,
+    /// every segment also as a torrent (<prefix>/t/<btih>.torrent, web seeds = mirrors)
+    pub torrents: bool,
+    /// every N s: a manifest snapshot as a torrent and a BEP 46 pointer to it in the DHT (0 = off)
+    pub snap_secs: u64,
+}
+
+impl Dist {
+    fn on(&self) -> bool { self.sign.is_some() || self.content_ids || self.torrents || !self.mirrors.is_empty() }
+    fn webseeds(&self, sub: &str) -> Vec<String> { self.mirrors.iter().map(|m| format!("{}/{sub}", m.trim_end_matches('/'))).collect() }
+}
+
+pub(crate) struct R2 { host: String, key: String, secret: String, http: reqwest::blocking::Client }
+
+/// S3 URI encoding: unreserved characters stay, the rest is %XX (and '/' too unless it separates a key's parts)
+fn uenc(s: &str, slash: bool) -> String {
+    let mut o = String::new();
+    for &b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) || (slash && b == b'/') { o.push(b as char); } else { o += &format!("%{b:02X}"); }
+    }
+    o
+}
+
+fn now() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() }
+
+fn hmac(k: &[u8], m: &[u8]) -> Vec<u8> {
+    use hmac::Mac;
+    let mut h = hmac::Hmac::<sha2::Sha256>::new_from_slice(k).unwrap();
+    h.update(m);
+    h.finalize().into_bytes().to_vec()
+}
+fn hexs(b: &[u8]) -> String { b.iter().map(|x| format!("{x:02x}")).collect() }
+fn sha_hex(b: &[u8]) -> String { use sha2::Digest; hexs(&sha2::Sha256::digest(b)) }
+
+/// (YYYYMMDD, YYYYMMDDTHHMMSSZ) for a unix time
+fn amz_date(t: u64) -> (String, String) {
+    let (days, s) = ((t / 86400) as i64, t % 86400);
+    // civil from days (H. Hinnant)
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + (m <= 2) as i64;
+    let date = format!("{y:04}{m:02}{d:02}");
+    (date.clone(), format!("{date}T{:02}{:02}{:02}Z", s / 3600, s / 60 % 60, s % 60))
+}
+
+impl R2 {
+    pub(crate) fn from_env() -> Option<R2> {
+        let g = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+        Some(R2 { host: format!("{}.r2.cloudflarestorage.com", g("R2_ACCOUNT")?), key: g("R2_KEY")?, secret: g("R2_SECRET")?,
+            http: reqwest::blocking::Client::builder().timeout(Duration::from_secs(120)).build().ok()? })
+    }
+    /// One signed S3 request (retried on transport errors and 5xx); returns the status and body of the answer.
+    pub(crate) fn req(&self, method: &str, bucket: &str, key: &str, query: &[(&str, String)], body: Vec<u8>, ctype: &str, cache: &str) -> Result<(u16, Vec<u8>), String> {
+        let mut err = String::new();
+        let mut q: Vec<(String, String)> = query.iter().map(|(k, v)| (uenc(k, false), uenc(v, false))).collect();
+        q.sort();
+        let qs = q.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("&");
+        let path = if key.is_empty() { format!("/{bucket}") } else { format!("/{bucket}/{}", uenc(key, true)) };
+        for att in 0..6 {
+            let (date, ts) = amz_date(now());
+            let ph = sha_hex(&body);
+            let canon = format!("{method}\n{path}\n{qs}\nhost:{}\nx-amz-content-sha256:{ph}\nx-amz-date:{ts}\n\nhost;x-amz-content-sha256;x-amz-date\n{ph}", self.host);
+            let scope = format!("{date}/auto/s3/aws4_request");
+            let sts = format!("AWS4-HMAC-SHA256\n{ts}\n{scope}\n{}", sha_hex(canon.as_bytes()));
+            let mut k = hmac(format!("AWS4{}", self.secret).as_bytes(), date.as_bytes());
+            for p in ["auto", "s3", "aws4_request"] { k = hmac(&k, p.as_bytes()); }
+            let sig = hexs(&hmac(&k, sts.as_bytes()));
+            let auth = format!("AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature={sig}", self.key);
+            let url = if qs.is_empty() { format!("https://{}{path}", self.host) } else { format!("https://{}{path}?{qs}", self.host) };
+            let mut rq = self.http.request(method.parse().unwrap(), url).header("x-amz-date", &ts).header("x-amz-content-sha256", &ph).header("authorization", auth);
+            if method == "PUT" { rq = rq.header("content-type", ctype).header("cache-control", cache).body(body.clone()); }
+            match rq.send() {
+                Ok(r) if r.status().is_server_error() || r.status().as_u16() == 429 => err = format!("HTTP {}", r.status()),
+                Ok(r) => { let st = r.status().as_u16(); return Ok((st, r.bytes().map(|b| b.to_vec()).unwrap_or_default())); }
+                Err(e) => err = e.to_string(),
+            }
+            std::thread::sleep(Duration::from_secs(1 << att));
+        }
+        Err(format!("{method} {key}: {err}"))
+    }
+    pub(crate) fn put(&self, bucket: &str, key: &str, body: Vec<u8>, ctype: &str, cache: &str) -> Result<(), String> {
+        match self.req("PUT", bucket, key, &[], body, ctype, cache)? {
+            (s, _) if (200..300).contains(&s) => Ok(()),
+            (s, b) => Err(format!("put {key}: HTTP {s}: {}", String::from_utf8_lossy(&b).chars().take(200).collect::<String>())),
+        }
+    }
+    pub(crate) fn get(&self, bucket: &str, key: &str) -> Result<(u16, Vec<u8>), String> { self.req("GET", bucket, key, &[], vec![], "", "") }
+    pub(crate) fn delete(&self, bucket: &str, key: &str) -> Result<u16, String> { Ok(self.req("DELETE", bucket, key, &[], vec![], "", "")?.0) }
+    /// Every (key, size) under prefix.
+    pub(crate) fn list(&self, bucket: &str, prefix: &str) -> Result<Vec<(String, u64)>, String> {
+        let mut out = vec![];
+        let mut tok: Option<String> = None;
+        loop {
+            let mut q = vec![("list-type", "2".to_string()), ("prefix", prefix.to_string())];
+            if let Some(t) = &tok { q.push(("continuation-token", t.clone())); }
+            let (st, b) = self.req("GET", bucket, "", &q, vec![], "", "")?;
+            if st != 200 { return Err(format!("list {prefix}: HTTP {st}")); }
+            let x = String::from_utf8_lossy(&b).into_owned();
+            let tag = |s: &str, t: &str| -> Option<String> { let a = s.find(&format!("<{t}>"))? + t.len() + 2; let e = s[a..].find(&format!("</{t}>"))? + a; Some(s[a..e].to_string()) };
+            for c in x.split("<Contents>").skip(1) {
+                if let Some(k) = tag(c, "Key") { out.push((xml_unescape(&k), tag(c, "Size").and_then(|s| s.parse().ok()).unwrap_or(0))); }
+            }
+            if tag(&x, "IsTruncated").as_deref() == Some("true") { tok = tag(&x, "NextContinuationToken").map(|t| xml_unescape(&t)); if tok.is_none() { break; } } else { break; }
+        }
+        Ok(out)
+    }
+}
+
+fn xml_unescape(s: &str) -> String { s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&") }
+
+pub(crate) fn sha256_hex(b: &[u8]) -> String { sha_hex(b) }
+
+const IMMUTABLE: &str = "public, max-age=31536000, immutable";
+
+fn log(m: &str) { eprintln!("[pub {}] {m}", now()); }
+
+fn load_state(c: &Cfg) -> Value {
+    if let Ok(s) = std::fs::read_to_string(format!("{}/state.json", c.dir)) { if let Ok(v) = serde_json::from_str(&s) { return v; } }
+    // first start: segments published before streaming (legacy manifest) stay as they are
+    let legacy: Vec<Value> = std::fs::read_to_string(&c.legacy).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|m| m["segments"].as_array().cloned()).unwrap_or_default()
+        .into_iter().map(|mut s| { s["level"] = json!(99); s }).collect();
+    json!({"offset": 0, "segments": legacy, "seq": 0})
+}
+
+fn save_state(c: &Cfg, st: &Value) {
+    let p = format!("{}/state.json", c.dir);
+    std::fs::write(format!("{p}.tmp"), serde_json::to_vec_pretty(st).unwrap()).unwrap();
+    std::fs::rename(format!("{p}.tmp"), p).unwrap();
+}
+
+fn manifest(c: &Cfg, st: &Value, dicts: &Value) -> Vec<u8> {
+    let segs: Vec<Value> = st["segments"].as_array().unwrap().iter().map(|s| {
+        let mut e = json!({"id": s["id"], "t0": s["t0"], "t1": s["t1"], "ndocs": s["ndocs"], "ntorrents": s["ntorrents"], "bytes": s["bytes"], "level": s["level"]});
+        if s["btih"].is_string() { e["btih"] = s["btih"].clone(); }
+        e
+    }).collect();
+    let sum = |k: &str| segs.iter().map(|s| s[k].as_u64().unwrap_or(0)).sum::<u64>();
+    let mut m = json!({"segments": segs, "updated": now(), "ntorrents": sum("ntorrents"), "ndocs": sum("ndocs")});
+    if !c.dist.on() { return serde_json::to_vec(&m).unwrap(); }
+    // the prefix path lets a mirror map absolute names (shared dictionaries) to its own root
+    m["path"] = json!(format!("/{}", c.prefix));
+    m["mirrors"] = json!(c.dist.mirrors);
+    m["dicts"] = dicts.clone();
+    m["seq"] = json!(now());
+    if let Some(seed) = &c.dist.sign {
+        use ed25519_dalek::Signer;
+        let sk = ed25519_dalek::SigningKey::from_bytes(seed);
+        m["pubkey"] = json!(hexs(&sk.verifying_key().to_bytes()));
+        // signed: the exact bytes the signature covers; the same fields stay at the top for older clients
+        let signed = serde_json::to_string(&m).unwrap();
+        m["sig"] = json!(hexs(&sk.sign(signed.as_bytes()).to_bytes()));
+        m["signed"] = json!(signed);
+    }
+    serde_json::to_vec(&m).unwrap()
+}
+
+/// Complete lines of the log in [a, b) copied to out (streamed: ranges can be hundreds of MB);
+/// returns the end of the last complete line and the number of lines.
+fn read_range(path: &str, a: u64, b: Option<u64>, out: &str) -> std::io::Result<(u64, usize)> {
+    use std::io::Write;
+    let mut f = std::fs::File::open(path)?;
+    let len = f.metadata()?.len();
+    let b = b.unwrap_or(len).min(len);
+    if b <= a { return Ok((a, 0)); }
+    f.seek(SeekFrom::Start(a))?;
+    let mut w = std::io::BufWriter::new(std::fs::File::create(out)?);
+    let (mut pos, mut end, mut n) = (a, a, 0usize);
+    let mut buf = vec![0u8; 1 << 20];
+    let mut pending: Vec<u8> = vec![];
+    while pos < b {
+        let k = f.read(&mut buf[..((b - pos) as usize).min(1 << 20)])?;
+        if k == 0 { break; }
+        let chunk = &buf[..k];
+        if let Some(i) = chunk.iter().rposition(|&x| x == b'\n') {
+            w.write_all(&pending)?; pending.clear();
+            w.write_all(&chunk[..=i])?;
+            n += chunk[..=i].iter().filter(|&&x| x == b'\n').count();
+            end = pos + i as u64 + 1;
+            pending.extend_from_slice(&chunk[i + 1..]);
+        } else {
+            pending.extend_from_slice(chunk);
+        }
+        pos += k as u64;
+    }
+    w.flush()?;
+    Ok((end, n))
+}
+
+/// Builds the segment of log bytes [a, b) and uploads it; returns its manifest entry.
+fn publish_range(c: &Cfg, r2: &R2, id: &str, level: u64, a: u64, b: u64, t0: u64, t1: u64) -> Result<Value, String> {
+    let t = Instant::now();
+    let work = format!("{}/work/{id}", c.dir);
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+    let dump = format!("{}/work/{id}.jsonl", c.dir);
+    read_range(&c.log, a, Some(b), &dump).map_err(|e| e.to_string())?;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    // nice 19 starves the build next to a busy crawler (CFS weight 15 vs 1024: ~1.5% of the core);
+    // nice 5 (weight 335) gives it ~25% when both want the CPU
+    let st = std::process::Command::new("nice").args(["-n", &c.build_nice.to_string()]).arg(exe)
+        .args(["build-seg", "--dump", &dump, "--out", &work, "--dicts", &c.dicts, "--dict-ref", &c.dict_key])
+        .status().map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_file(&dump);
+    if !st.success() { return Err(format!("build-seg {id}: {st}")); }
+    let built = t.elapsed().as_secs_f64();
+    let root: Value = serde_json::from_slice(&std::fs::read(format!("{work}/root.json")).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    // data files first (in parallel), root.json last: a segment is visible only once complete
+    let mut names: Vec<String> = std::fs::read_dir(&work).map_err(|e| e.to_string())?.filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n != "root.json").collect();
+    names.sort();
+    let mut id = id.to_string();
+    let mut btih = Value::Null;
+    if c.dist.content_ids || c.dist.torrents {
+        // files.json: every file of the segment with its size and sha256 (a mirror copies and checks by it)
+        let mut all = names.clone();
+        all.push("root.json".into());
+        all.sort();
+        let list: Vec<Value> = all.iter().map(|n| { let b = std::fs::read(format!("{work}/{n}")).unwrap_or_default(); json!([n, b.len(), sha_hex(&b)]) }).collect();
+        let fj = serde_json::to_vec(&list).unwrap();
+        if c.dist.content_ids { id = format!("c{}", &sha_hex(&fj)[..24]); }
+        std::fs::write(format!("{work}/files.json"), &fj).map_err(|e| e.to_string())?;
+        names.push("files.json".into());
+        names.sort();
+        if c.dist.torrents {
+            let mut tn = all.clone();
+            tn.push("files.json".into());
+            tn.sort();
+            let (t, ih) = crate::torrent::make(&work, &id, &tn, 1 << 18, &c.dist.webseeds(""), false).map_err(|e| e.to_string())?;
+            r2.put(&c.bucket, &format!("{}/t/{}.torrent", c.prefix, hexs(&ih)), t, "application/x-bittorrent", IMMUTABLE)?;
+            btih = json!(hexs(&ih));
+        }
+    }
+    let id = id.as_str();
+    let mut bytes = 0u64;
+    let errs: Vec<String> = std::thread::scope(|s| {
+        let chunks: Vec<Vec<String>> = (0..6).map(|i| names.iter().skip(i).step_by(6).cloned().collect()).collect();
+        let hs: Vec<_> = chunks.into_iter().map(|ch| { let work = &work; s.spawn(move || {
+            let mut e = vec![];
+            for n in ch {
+                let body = std::fs::read(format!("{work}/{n}")).unwrap_or_default();
+                if let Err(x) = r2.put(&c.bucket, &format!("{}/{id}/{n}", c.prefix), body, "application/octet-stream", IMMUTABLE) { e.push(x); }
+            }
+            e
+        }) }).collect();
+        hs.into_iter().flat_map(|h| h.join().unwrap_or_else(|_| vec!["upload thread panicked".into()])).collect()
+    });
+    if !errs.is_empty() { return Err(errs.join("; ")); }
+    for n in names.iter().chain(std::iter::once(&"root.json".to_string())) { bytes += std::fs::metadata(format!("{work}/{n}")).map(|m| m.len()).unwrap_or(0); }
+    r2.put(&c.bucket, &format!("{}/{id}/root.json", c.prefix), std::fs::read(format!("{work}/root.json")).unwrap(), "application/json", IMMUTABLE)?;
+    let _ = std::fs::remove_dir_all(&work);
+    log(&format!("{id} L{level}: {} torrents, {} docs, {:.1} MB, build {built:.1}s, total {:.1}s",
+        root["ntorrents"], root["ndocs"], bytes as f64 / 1e6, t.elapsed().as_secs_f64()));
+    let mut seg = json!({"id": id, "level": level, "a": a, "b": b, "t0": t0, "t1": t1, "ndocs": root["ndocs"], "ntorrents": root["ntorrents"], "bytes": bytes});
+    if !btih.is_null() { seg["btih"] = btih; }
+    Ok(seg)
+}
+
+fn put_manifest(c: &Cfg, r2: &R2, st: &Value, dicts: &Value) -> Result<Vec<u8>, String> {
+    let b = manifest(c, st, dicts);
+    r2.put(&c.bucket, &format!("{}/manifest.json", c.prefix), b.clone(), "application/json", "public, max-age=15")?;
+    Ok(b)
+}
+
+/// A snapshot of the manifest (immutable, <prefix>/snap/<seq>.json) as a torrent, and a BEP 46 pointer to it:
+/// the DHT item of the signing key holds {"ih": <snapshot infohash>}. Needs --sign-key.
+fn snapshot(c: &Cfg, r2: &R2, mf: &[u8]) -> Result<(), String> {
+    let Some(seed) = c.dist.sign else { return Ok(()) };
+    let seq = now();
+    let name = format!("{seq}.json");
+    let dir = format!("{}/work/snap", c.dir);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    std::fs::write(format!("{dir}/{name}"), mf).map_err(|e| e.to_string())?;
+    let (t, ih) = crate::torrent::make(&dir, &name, &[name.clone()], 1 << 18, &c.dist.webseeds("snap/"), true).map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_file(format!("{dir}/{name}"));
+    r2.put(&c.bucket, &format!("{}/snap/{name}", c.prefix), mf.to_vec(), "application/json", IMMUTABLE)?;
+    r2.put(&c.bucket, &format!("{}/snap/{}.torrent", c.prefix, hexs(&ih)), t, "application/x-bittorrent", IMMUTABLE)?;
+    let mut v = b"d2:ih20:".to_vec();
+    v.extend_from_slice(&ih);
+    v.push(b'e');
+    let ihs = hexs(&ih);
+    std::thread::spawn(move || match crate::dhtkv::put(&seed, b"", seq as i64, &v, 20) {
+        Ok((s, acks)) => log(&format!("dht: pointer seq {s} -> snapshot {ihs}, {acks} nodes stored it")),
+        Err(e) => log(&format!("dht: put failed: {e}")),
+    });
+    Ok(())
+}
+
+pub fn run(c: Cfg) {
+    let Some(r2) = R2::from_env() else { log("R2_ACCOUNT/R2_KEY/R2_SECRET not set: publisher off"); return };
+    // leftovers of builds cut short by a restart
+    let _ = std::fs::remove_dir_all(format!("{}/work", c.dir));
+    std::fs::create_dir_all(format!("{}/work", c.dir)).unwrap();
+    // shared dictionaries (immutable, referenced by every root.json)
+    let mut dicts = vec![];
+    for n in ["zdict.bin", "del-dict.bin", "pre-dict.bin"] {
+        let body = std::fs::read(format!("{}/{n}", c.dicts)).expect("read dict");
+        dicts.push(json!([format!("{}/{n}", c.dict_key), sha_hex(&body)]));
+        if let Err(e) = r2.put(&c.bucket, &format!("{}/{n}", c.dict_key.trim_start_matches('/')), body, "application/octet-stream", IMMUTABLE) { log(&e); }
+    }
+    let dicts = json!(dicts);
+    let mut last_snap: Option<Instant> = None;
+    let mut st = load_state(&c);
+    log(&format!("start: offset {}, {} segments", st["offset"], st["segments"].as_array().unwrap().len()));
+    let mut behind = false;
+    loop {
+        if !behind { std::thread::sleep(Duration::from_secs(c.seg_secs)); }
+        behind = std::fs::metadata(&c.log).map(|m| m.len()).unwrap_or(0) > st["offset"].as_u64().unwrap_or(0) + c.seg_bytes;
+        // level 0: new complete lines of the log
+        let a = st["offset"].as_u64().unwrap();
+        let probe = format!("{}/work/probe", c.dir);
+        // at most --seg-bytes per level-0 segment: a backlog is published in bounded steps (build memory ~ size)
+        let (b, n) = match read_range(&c.log, a, Some(a + c.seg_bytes), &probe) { Ok(x) => x, Err(e) => { log(&format!("read log: {e}")); continue } };
+        let _ = std::fs::remove_file(&probe);
+        if n == 0 { continue; }
+        let seq = st["seq"].as_u64().unwrap_or(0) + 1;
+        let id = format!("g{}-{seq}", now());
+        match publish_range(&c, &r2, &id, 0, a, b, now(), now()) {
+            Ok(seg) => {
+                st["seq"] = json!(seq); st["offset"] = json!(b);
+                st["segments"].as_array_mut().unwrap().push(seg);
+            }
+            Err(e) => { log(&format!("L0 failed (retry next round): {e}")); continue }
+        }
+        // compaction (size-tiered): a segment's level is its size class, 1000 * fanout^level torrents. The oldest
+        // run of --fanout adjacent segments of one level becomes one segment (adjacent: their log ranges join),
+        // while the result stays under --seg-max torrents.
+        loop {
+            let segs = st["segments"].as_array().unwrap().clone();
+            // a segment whose log bytes are archived or already freed is never merged again: the merge reads the
+            // log, and a freed range reads as zeros (that made empty segments replace full ones, 2026-12-23)
+            let punched = st["punched"].as_u64().unwrap_or(0);
+            let lvl = |s: &Value| -> u64 {
+                if s["level"].as_u64() == Some(99) || s["raw"].as_bool() == Some(true) || s["a"].as_u64().map_or(true, |a| a < punched) { return 99; }
+                let (mut n, mut l) = (s["ntorrents"].as_u64().unwrap_or(0) / 1000, 0);
+                while n >= c.fanout as u64 { n /= c.fanout as u64; l += 1; }
+                l
+            };
+            let mut pick: Option<(usize, u64, usize)> = None;
+            let mut i = 0;
+            while i < segs.len() {
+                let l = lvl(&segs[i]);
+                let mut j = i;
+                while j < segs.len() && lvl(&segs[j]) == l { j += 1; }
+                // the longest prefix (2..=fanout) of a full run that fits under --seg-max: a run of big
+                // segments whose full fanout would not fit must not block compaction forever
+                if l != 99 && j - i >= c.fanout {
+                    let mut k = 0; let mut ntor = 0u64;
+                    while k < c.fanout { let n = segs[i + k]["ntorrents"].as_u64().unwrap_or(0); if ntor + n > c.seg_max { break; } ntor += n; k += 1; }
+                    if k >= 2 { pick = Some((i, l, k)); break; }
+                    i += 1; continue;
+                }
+                i = j;
+            }
+            let Some((i, l, k)) = pick else { break };
+            let (first, last) = (&segs[i], &segs[i + k - 1]);
+            let (a, b) = (first["a"].as_u64().unwrap(), last["b"].as_u64().unwrap());
+            let seq = st["seq"].as_u64().unwrap_or(0) + 1;
+            let id = format!("g{}-{seq}", now());
+            match publish_range(&c, &r2, &id, l + 1, a, b, first["t0"].as_u64().unwrap_or(0), last["t1"].as_u64().unwrap_or(0)) {
+                Ok(seg) if seg["ntorrents"].as_u64().unwrap_or(0) < segs[i..i + k].iter().map(|s| s["ntorrents"].as_u64().unwrap_or(0)).sum::<u64>() * 9 / 10 => {
+                    log(&format!("merge {id}: {} torrents from inputs of {} — keeping the inputs", seg["ntorrents"], segs[i..i + k].iter().map(|s| s["ntorrents"].as_u64().unwrap_or(0)).sum::<u64>()));
+                    break;
+                }
+                Ok(seg) => {
+                    let mut ns: Vec<Value> = segs[..i].to_vec();
+                    ns.push(seg);
+                    ns.extend_from_slice(&segs[i + k..]);
+                    st["seq"] = json!(seq); st["segments"] = json!(ns);
+                    save_state(&c, &st);
+                    if let Err(e) = put_manifest(&c, &r2, &st, &dicts) { log(&format!("manifest: {e}")); }
+                }
+                Err(e) => { log(&format!("merge failed: {e}")); break }
+            }
+        }
+        save_state(&c, &st);
+        match put_manifest(&c, &r2, &st, &dicts) {
+            Err(e) => log(&format!("manifest: {e}")),
+            Ok(mf) if c.dist.snap_secs > 0 && last_snap.map_or(true, |t| t.elapsed().as_secs() >= c.dist.snap_secs) => {
+                if let Err(e) = snapshot(&c, &r2, &mf) { log(&format!("snapshot: {e}")); } else { last_snap = Some(Instant::now()); }
+            }
+            Ok(_) => {}
+        }
+        trim_log(&c, &r2, &mut st);
+    }
+}
+
+fn save_done(log_path: &str, a: u64, b: u64) -> std::io::Result<()> {
+    use std::io::{BufRead, Write};
+    let mut f = std::fs::File::open(log_path)?;
+    f.seek(SeekFrom::Start(a))?;
+    let r = std::io::BufReader::new(f.take(b - a));
+    let mut out = std::io::BufWriter::new(std::fs::OpenOptions::new().create(true).append(true).open(format!("{log_path}.done"))?);
+    for l in r.split(b'\n') {
+        let l = l?;
+        // compact serde_json: "ih":"<40 hex>" (a quote inside a string value is always escaped)
+        if let Some(i) = l.windows(6).position(|w| w == b"\"ih\":\"") {
+            let s = i + 6;
+            if l.len() >= s + 40 && l[s..s + 40].iter().all(|c| c.is_ascii_hexdigit()) { out.write_all(&l[s..s + 40])?; out.write_all(b"\n")?; }
+        }
+    }
+    out.flush()
+}
+
+/// Keeps the meta log small: a segment that will not be merged again (over seg_max/2 torrents) has its log range
+/// archived to R2 (raw/<id>.jsonl.gz, input for a bigger merge elsewhere); log bytes before the first range still
+/// needed are then freed with a hole punch (offsets stay valid, the crawler keeps appending to the same file).
+fn trim_log(c: &Cfg, r2: &R2, st: &mut Value) {
+    let segs = st["segments"].as_array().unwrap().clone();
+    let mut keep_from = st["offset"].as_u64().unwrap_or(0);
+    let mut changed = false;
+    // merges join adjacent segments only, so everything up to the last big (final) segment is final too
+    let last_final = segs.iter().rposition(|s| s["a"].is_u64() && s["ntorrents"].as_u64().unwrap_or(0) * 2 > c.seg_max);
+    for (i, s) in segs.iter().enumerate() {
+        let Some(a) = s["a"].as_u64() else { continue };
+        let done = s["raw"].as_bool() == Some(true);
+        let terminal = last_final.is_some_and(|l| i <= l);
+        if !done && terminal {
+            let path = format!("{}/work/raw.jsonl", c.dir);
+            let ok = read_range(&c.log, a, s["b"].as_u64(), &path).ok().and_then(|_| {
+                let mut e = flate2::write::GzEncoder::new(vec![], flate2::Compression::new(6));
+                std::io::copy(&mut std::fs::File::open(&path).ok()?, &mut e).ok()?;
+                let gz = e.finish().ok()?;
+                r2.put(&c.bucket, &format!("raw/{}.jsonl.gz", s["id"].as_str().unwrap_or("x")), gz, "application/gzip", IMMUTABLE)
+                    .map_err(|e| log(&format!("archive {}: {e}", s["id"]))).ok()
+            }).is_some();
+            let _ = std::fs::remove_file(&path);
+            if ok { st["segments"][i]["raw"] = json!(true); changed = true; log(&format!("archived {} to raw/", s["id"])); }
+            else { keep_from = keep_from.min(a); }
+        } else if !done {
+            keep_from = keep_from.min(a);
+        }
+    }
+    if changed { save_state(c, st); }
+    // whole 1 MB blocks only: the punch must not touch bytes at or after keep_from
+    let punched = st["punched"].as_u64().unwrap_or(0);
+    let upto = keep_from / (1 << 20) * (1 << 20);
+    if upto > punched {
+        // the crawler's dedup reads infohashes from the log at start: punched lines go to <log>.done first
+        if let Err(e) = save_done(&c.log, punched, upto + (64 << 10)) { log(&format!("log: done list: {e}")); return; }
+        let r = std::process::Command::new("fallocate").args(["--punch-hole", "--offset", &punched.to_string(), "--length", &(upto - punched).to_string(), &c.log]).status();
+        if matches!(r, Ok(s) if s.success()) {
+            st["punched"] = json!(upto); save_state(c, st);
+            log(&format!("log: freed bytes up to {} MB", upto >> 20));
+        } else { log(&format!("log: punch failed: {r:?}")); }
+    }
+}

@@ -1,0 +1,1651 @@
+//! bdx-crawler: discovers torrents in the Mainline DHT and downloads their metadata, fast.
+//!
+//! 1. Discovery: BEP 51 sample_infohashes over every node we learn about (find_node as fallback),
+//!    re-sampling BEP 51 nodes when their interval expires. Passive: answers incoming queries
+//!    and logs infohashes from get_peers / announce_peer.
+//! 2. Peers: a full iterative get_peers per new infohash (the sampling node first, then --alpha queries
+//!    in flight toward the --near closest node IDs, at most --lk-budget packets): exp/07 found peers for 94%
+//!    of hashes this way vs 33% asking the sampling node only. Swarms with peers go on a refresh cycle
+//!    (exp/07): one round to the nodes that held peers + the closest that answered (~10 packets), every
+//!    10 min if someone wanted it, 30 min if >= 20 peers, 3 h otherwise; a full lookup instead when the
+//!    nodes are > 6 h old or return nothing; dead swarms re-checked daily. Every lookup and refresh is
+//!    logged to --live-out (ih, time, peers, f/r, holders). Alive swarms without metadata get a new job.
+//! 3. Metadata (peer.rs, meta.rs): TCP and uTP raced per peer, MSE (mse.rs) retried when a
+//!    plaintext handshake is dropped, BEP 9 from the first one that answers, PEX-learned peers
+//!    tried next; verified by SHA-1, written as JSON lines.
+//!    A sample of jobs probes BEP 55 holepunch through the winning peer (--hp). A sample of jobs
+//!    that failed is retried over WebTorrent (wt.rs, --wt): WebRTC peers via a WebSocket tracker.
+//!    --dial-rate caps new outgoing connections per second (TCP + uTP SYN): hosting providers
+//!    null-route IPs that open too many connections to distinct hosts.
+//! 4. IPv6 (BEP 32, --ipv6 auto|0|1): a second DHT socket, nodes6 / 18-byte values, v6 peers over
+//!    TCP and uTP, PEX added6, BEP 55 with v6 addresses.
+//! 5. Trap (trap.rs, --trap-port P): after a lookup we announce_peer ourselves on P to the nodes that
+//!    gave us tokens; peers downloading that torrent dial us (TCP or uTP, plain or MSE), which gets
+//!    through their NAT, and we take the metadata from them. --trap-share of the packet budget.
+//!
+//! Usage: bdx-crawler --duration 120 --pps 2000 --out data/crawl/ih.tsv
+//!        [--meta-out data/crawl/meta.jsonl] [--meta-conc 500] [--gp-share 0.5] [--fetch-secs 6] [--port 0]
+//!        [--nodes data/crawl/nodes.txt] [--near 8] [--near-prio 0] [--utp 1] [--pex 0] [--mse 1] [--par 4] [--hp 0.0]
+//!        [--wt wss://tracker --wt-sample 0.05 --wt-offers 3] [--dial-rate 0] [--ipv6 auto]
+//!        [--trap-port 0 --trap-share 0.2 --trap-conc 2000 --trap-cap 300000 --trap-in-max 300 --ann-max 500 --ann-empty 0] [--mem-mb 700]
+//!        bdx-crawler probe --ih HEX --peers ip:port,... [--utp 1] [--pex 1] [--hp 1] [--fetch-secs 10]
+//!                          [--wt ws://127.0.0.1:PORT --wt-local 1]
+//!        bdx-crawler replay --jobs FILE [--conc 300] [feature flags]   (FILE from --jobs-out)
+//!        bdx-crawler trap --ih HEX --trap-port P [--secs 20]   (wait for one peer to dial in; self-test)
+//! 6. Nothing found is dropped, everything is deduplicated (store.rs): every infohash ever seen sits in
+//!    one compact map (12 bytes: which nodes showed it, demand, state, failed attempts) loaded at start from
+//!    --out and --meta-out, so restarts don't redo work. Lookups wait in a 32-level priority queue (distinct
+//!    nodes holding the hash, +demand from incoming get_peers, -failed attempts), metadata jobs in another
+//!    (live peers), both spilling to --queue-dir on disk. A lookup without peers or a failed job is retried
+//!    after 10 min, 1 h, 6 h, then daily (a get_peers from someone pulls it forward).
+//! Known-good nodes are loaded from --nodes at start (before the bootstrap routers) and saved back
+//! every 10 s and at exit, so a restart doesn't depend on the routers answering.
+//! Prints metrics every 10 s and a final "SUMMARY {...}" line.
+
+#![recursion_limit = "256"]
+
+mod bencode;
+mod bloom;
+mod dhtkv;
+mod dist;
+mod torrent;
+mod meta;
+mod mse;
+mod peer;
+mod store;
+mod segidx;
+mod pubr;
+mod trap;
+mod utp;
+mod wt;
+
+use bencode::{decode, B};
+use rand::Rng;
+use serde_json::json;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque};
+use std::fs::OpenOptions;
+use std::io::{BufWriter, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::net::UdpSocket;
+use tokio::sync::{mpsc, Semaphore};
+
+const BOOTSTRAP: &[&str] = &[
+    "router.bittorrent.com:6881",
+    "dht.transmissionbt.com:6881",
+    "router.utorrent.com:6881",
+    "dht.libtorrent.org:25401",
+    "dht.aelitis.com:6881",
+];
+const NODES_SAVE_MAX: usize = 5000;
+const IDS_CAP: usize = 1_000_000;
+const SEEN_CAP: usize = 1_000_000;
+/// retry delays after a lookup without peers or a failed metadata job: 10 min, 1 h, 6 h, then daily, forever
+const RETRY_SECS: [u64; 4] = [600, 3600, 6 * 3600, 24 * 3600];
+/// items kept in memory per queue bucket; the rest waits on disk (nothing is dropped)
+const MEM_LK: usize = 20_000;
+const MEM_META: usize = 2_000;
+const MEM_RETRY: usize = 20_000;
+// infohash states (one dedup map for discovery, lookups, metadata jobs and retries)
+const S_NONE: u8 = 0;
+const S_QUEUED: u8 = 1;
+const S_LOOKUP: u8 = 2;
+const S_META: u8 = 3;
+const S_DONE: u8 = 4;
+const S_RETRY: u8 = 5;
+
+/// What we know about one infohash, packed in 32 bits: which nodes showed it (a bit per IP hash,
+/// popcount ~ distinct nodes), state, failed attempts, demand (incoming get_peers seen).
+#[derive(Default, Clone, Copy)]
+struct Ent { mask: u32, st: u8, tries: u8, dem: u8, rf: bool }
+
+impl Ent {
+    fn pack(&self) -> u32 { (self.mask & 0xffff) | (self.st as u32 & 7) << 16 | (self.tries.min(15) as u32) << 19 | (self.dem.min(3) as u32) << 23 | (self.rf as u32) << 25 }
+    fn unpack(v: u32) -> Ent { Ent { mask: v & 0xffff, st: ((v >> 16) & 7) as u8, tries: ((v >> 19) & 15) as u8, dem: ((v >> 23) & 3) as u8, rf: (v >> 25) & 1 == 1 } }
+}
+
+fn ent(st: &State, ih: &[u8; 20]) -> Option<Ent> { st.tr.get(store::key(ih)).map(Ent::unpack) }
+fn put(st: &mut State, ih: &[u8; 20], e: Ent) { st.tr.set(store::key(ih), e.pack()); }
+fn is_done(st: &Mutex<State>, ih: &[u8; 20]) -> bool { ent(&st.lock().unwrap(), ih).is_some_and(|e| e.st == S_DONE) }
+
+/// Lookup priority 0..31: distinct nodes that hold the hash (more nodes ~ more announcing peers),
+/// +8/+12 when someone is looking for it right now, -2 per failed attempt.
+fn prio(e: &Ent) -> usize {
+    let mut p = e.mask.count_ones() as i32;
+    if e.dem > 0 { p += 8; }
+    if e.dem > 2 { p += 4; }
+    p -= 2 * e.tries as i32;
+    p.clamp(0, 31) as usize
+}
+
+fn ip_bit(a: &SocketAddr) -> u32 {
+    let x = match a.ip() { IpAddr::V4(v) => u32::from_be_bytes(v.octets()) as u64, IpAddr::V6(v) => u64::from_be_bytes(v.octets()[..8].try_into().unwrap()) };
+    1 << (x.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 60)
+}
+
+fn unhex20(s: &str) -> Option<[u8; 20]> {
+    let b = s.as_bytes();
+    if b.len() < 40 { return None; }
+    let mut out = [0u8; 20];
+    for i in 0..20 { out[i] = u8::from_str_radix(std::str::from_utf8(&b[2 * i..2 * i + 2]).ok()?, 16).ok()?; }
+    Some(out)
+}
+
+fn put_addr(v: &mut Vec<u8>, a: &SocketAddr) {
+    match a {
+        SocketAddr::V4(x) => { v.push(4); v.extend_from_slice(&x.ip().octets()); v.extend_from_slice(&x.port().to_be_bytes()); }
+        SocketAddr::V6(x) => { v.push(6); v.extend_from_slice(&x.ip().octets()); v.extend_from_slice(&x.port().to_be_bytes()); }
+    }
+}
+
+fn get_addr(b: &[u8], i: &mut usize) -> Option<SocketAddr> {
+    let t = *b.get(*i)?; *i += 1;
+    match t {
+        4 => { let s = b.get(*i..*i + 6)?; *i += 6; Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(s[0], s[1], s[2], s[3])), u16::from_be_bytes([s[4], s[5]]))) }
+        6 => { let s = b.get(*i..*i + 18)?; *i += 18; let ip: [u8; 16] = s[..16].try_into().unwrap(); Some(SocketAddr::new(IpAddr::V6(Ipv6Addr::from(ip)), u16::from_be_bytes([s[16], s[17]]))) }
+        _ => None,
+    }
+}
+
+/// Lookup queue item: infohash, origin node (the one that sampled it; none for demand and retries),
+/// deferred flag and closer nodes for a near wave.
+fn enc_lk(ih: &[u8; 20], origin: Option<SocketAddr>, deferred: bool, extra: &[([u8; 20], SocketAddr)]) -> Vec<u8> {
+    let mut v = ih.to_vec();
+    v.push(origin.is_some() as u8 | (deferred as u8) << 1);
+    if let Some(o) = origin { put_addr(&mut v, &o); }
+    v.push(extra.len().min(8) as u8);
+    for (n, a) in extra.iter().take(8) { v.extend_from_slice(n); put_addr(&mut v, a); }
+    v
+}
+
+type LkItem = ([u8; 20], Option<SocketAddr>, bool, Vec<([u8; 20], SocketAddr)>);
+fn dec_lk(b: &[u8]) -> Option<LkItem> {
+    let ih: [u8; 20] = b.get(..20)?.try_into().ok()?;
+    let f = *b.get(20)?; let mut i = 21;
+    let origin = if f & 1 == 1 { Some(get_addr(b, &mut i)?) } else { None };
+    let n = *b.get(i)? as usize; i += 1;
+    let mut ex = vec![];
+    for _ in 0..n { let nid: [u8; 20] = b.get(i..i + 20)?.try_into().ok()?; i += 20; ex.push((nid, get_addr(b, &mut i)?)); }
+    Some((ih, origin, f & 2 == 2, ex))
+}
+
+fn enc_job(ih: &[u8; 20], peers: &[SocketAddr]) -> Vec<u8> {
+    let mut v = ih.to_vec();
+    for p in peers.iter().take(64) { put_addr(&mut v, p); }
+    v
+}
+
+fn dec_job(b: &[u8]) -> Option<([u8; 20], Vec<SocketAddr>)> {
+    let ih: [u8; 20] = b.get(..20)?.try_into().ok()?;
+    let (mut i, mut ps) = (20, vec![]);
+    while i < b.len() { ps.push(get_addr(b, &mut i)?); }
+    Some((ih, ps))
+}
+/// a get_peers query not answered within this counts as lost (the lookup moves on without it)
+const Q_TIMEOUT: Duration = Duration::from_millis(1500);
+/// a refresh waits this long for the remembered nodes
+const REFRESH_WAIT: Duration = Duration::from_millis(2000);
+/// hard cap on one full lookup
+const LK_DEADLINE: Duration = Duration::from_secs(8);
+/// lookups in flight at most (each waits for answers; new ones start only when budget is spare)
+const LK_MAX: usize = 20_000;
+/// refresh classes (exp/07): wanted now, popular (>= 20 peers), the rest, dead (no peers: full lookup)
+const REFRESH_SECS: [u64; 4] = [600, 1800, 3 * 3600, 24 * 3600];
+/// remembered holders are re-found by a full lookup after this (82% still answer after 3 h)
+const HOLDERS_MAX_AGE: u64 = 6 * 3600;
+const MEM_REFRESH: usize = 20_000;
+
+#[derive(Clone, Copy)]
+enum Q { Sample, FindNode, GetPeers([u8; 20]) }
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind { Full, Refresh }
+
+/// One get_peers lookup. Full: iterative, alpha queries in flight toward the k closest node IDs
+/// (the sampling node first). Refresh: one round to the nodes remembered from the last full lookup.
+struct Lookup {
+    kind: Kind,
+    /// a full lookup started by the refresh cycle (holders too old or the swarm looked dead)
+    relk: bool,
+    /// candidates by XOR distance, closest first; lost ones are removed
+    cand: Vec<([u8; 20], SocketAddr)>,
+    asked: HashSet<SocketAddr>,
+    infl: Vec<(SocketAddr, Instant)>,
+    /// nodes that answered, with their IDs (the closest ones store the announces)
+    resp: Vec<([u8; 20], SocketAddr)>,
+    /// nodes that returned peers
+    holders: Vec<SocketAddr>,
+    peers: Vec<SocketAddr>,
+    /// how many nodes listed each peer (same index as peers)
+    pcount: Vec<u8>,
+    origin: Option<SocketAddr>,
+    origin_vals: bool,
+    pk: u32,
+    start: Instant,
+    /// refresh: when its nodes were found by a full lookup (unix s)
+    t_full: u64,
+    /// (node, token) from get_peers answers: lets us announce ourselves there (trap)
+    tokens: Vec<(SocketAddr, Vec<u8>)>,
+}
+
+fn new_lookup(kind: Kind, origin: Option<SocketAddr>) -> Lookup {
+    Lookup { kind, relk: false, cand: vec![], asked: HashSet::new(), infl: vec![], resp: vec![], holders: vec![], peers: vec![], pcount: vec![],
+        origin, origin_vals: false, pk: 0, start: Instant::now(), t_full: 0, tokens: vec![] }
+}
+
+struct State {
+    queue: VecDeque<(SocketAddr, Q)>,
+    /// lookups waiting for get_peers budget, by priority; overflow on disk
+    lkq: store::DiskPq,
+    gp_out: VecDeque<([u8; 20], SocketAddr)>,
+    requery: VecDeque<(Instant, SocketAddr)>,
+    pending: HashMap<u32, ([u8; 20], Instant)>,
+    lookups: HashMap<[u8; 20], Lookup>,
+    timers: BinaryHeap<Reverse<(Instant, [u8; 20], u8)>>,
+    ids: BTreeMap<[u8; 20], SocketAddr>,
+    next_tid: u32,
+    seen: HashSet<SocketAddr>,
+    fn_tried: HashSet<SocketAddr>,
+    responded: HashSet<SocketAddr>,
+    good: Vec<SocketAddr>,
+    bep51: HashSet<SocketAddr>,
+    /// every infohash ever seen, with its state: the single dedup point (never cleared)
+    tr: store::Track,
+    /// failed lookups and jobs, one FIFO per retry delay (so each is ordered by due time)
+    retry: Vec<store::DiskFifo>,
+    out: BufWriter<std::fs::File>,
+    near: usize,
+    launch: mpsc::UnboundedSender<([u8; 20], Vec<SocketAddr>)>,
+    /// trap: announce_peer packets waiting for send budget (ann_hi: swarms that have peers, sent first)
+    ann_hi: VecDeque<([u8; 20], SocketAddr, Vec<u8>)>,
+    ann_out: VecDeque<([u8; 20], SocketAddr, Vec<u8>)>,
+    trap: Option<Arc<trap::Trap>>,
+    /// also announce swarms where the lookup found no peers (--ann-empty 1)
+    ann_empty: bool,
+    /// full lookup: queries in flight per lookup and packets at most
+    alpha: usize,
+    lk_budget: u32,
+    /// swarms with peers, one FIFO per refresh class (so each is ordered by due time)
+    refresh: Vec<store::DiskFifo>,
+    /// full lookups asked by the refresh cycle
+    relk: store::DiskFifo,
+    /// liveness log: ih, time, peers, f(ull)/r(efresh), holders
+    live: BufWriter<std::fs::File>,
+    rf_turn: bool,
+    rf_n: u64,
+    rf_every: u64,
+    /// divides refresh delays (tests only)
+    rf_div: u64,
+    /// finish a lookup when the sampling node itself returns peers (1 packet instead of ~17)
+    lk_early: bool,
+    /// infohashes the collector already has (--filter): no lookup, no metadata
+    known: Option<Arc<bloom::Bloom>>,
+}
+
+#[derive(Default)]
+struct Stats {
+    filtered: AtomicU64,
+    sent: AtomicU64,
+    resp: AtomicU64,
+    samples: AtomicU64,
+    new_ih: AtomicU64,
+    new_sample: AtomicU64,
+    new_gp: AtomicU64,
+    new_ann: AtomicU64,
+    inq: AtomicU64,
+    gp_sent: AtomicU64,
+    gp_resp: AtomicU64,
+    lk: AtomicU64,
+    lk_peers: AtomicU64,
+    lk_origin_vals: AtomicU64,
+    lk_peer_sum: AtomicU64,
+    meta_started: AtomicU64,
+    meta_done: AtomicU64,
+    meta_ok: AtomicU64,
+    meta_dropped: AtomicU64,
+    meta_all_dead: AtomicU64,
+    mem_shed: AtomicU64,
+    lk_bumped: AtomicU64,
+    retry_sched: AtomicU64,
+    retry_run: AtomicU64,
+    retry_now: AtomicU64,
+    files: AtomicU64,
+    nodes6: AtomicU64,
+    peers6: AtomicU64,
+    resp6: AtomicU64,
+    ann_sent: AtomicU64,
+    ann_ok: AtomicU64,
+    ann_err: AtomicU64,
+    /// announces per second allowed now (set by the inbound controller)
+    ann_rate: AtomicU64,
+    in_rate_max: AtomicU64,
+    lk_pk: AtomicU64,
+    rf_sched: AtomicU64,
+    rf_run: AtomicU64,
+    rf_alive: AtomicU64,
+    rf_empty: AtomicU64,
+    rf_relk: AtomicU64,
+    rf_relk_dead: AtomicU64,
+    /// metadata jobs pulled forward because one of their peers just accepted a connection elsewhere
+    express: AtomicU64,
+}
+
+/// IPv6 in use (a global IPv6 route exists and --ipv6 isn't 0): v6 addresses are dropped otherwise.
+pub static V6: AtomicBool = AtomicBool::new(false);
+
+pub fn public(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => !(ip.is_private() || ip.is_loopback() || ip.is_unspecified() || ip.is_link_local()
+            || ip.is_broadcast() || ip.is_multicast() || ip.octets()[0] == 0 || ip.octets()[0] >= 240
+            || (ip.octets()[0] == 100 && (64..128).contains(&ip.octets()[1]))),
+        IpAddr::V6(ip) => {
+            let s = ip.segments();
+            // global unicast 2000::/3, minus documentation 2001:db8::/32 and Teredo 2001::/32
+            V6.load(Relaxed) && s[0] & 0xe000 == 0x2000 && !(s[0] == 0x2001 && (s[1] == 0x0db8 || s[1] == 0))
+        }
+    }
+}
+
+/// IPv4-mapped IPv6 (::ffff:a.b.c.d) back to IPv4.
+pub fn unmap(a: SocketAddr) -> SocketAddr {
+    match a {
+        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() { Some(ip) => SocketAddr::new(IpAddr::V4(ip), v6.port()), None => a },
+        _ => a,
+    }
+}
+
+/// True if the host has a global IPv6 route (connect() on UDP only consults the routing table).
+fn have_v6() -> bool {
+    let Ok(s) = std::net::UdpSocket::bind("[::]:0") else { return false };
+    if s.connect("[2001:4860:4860::8888]:53").is_err() { return false; }
+    matches!(s.local_addr(), Ok(SocketAddr::V6(a)) if { let x = a.ip().segments()[0]; x & 0xe000 == 0x2000 })
+}
+
+/// Loads "ip:port" lines; missing or unreadable file gives an empty list.
+fn load_nodes(path: &str) -> Vec<SocketAddr> {
+    std::fs::read_to_string(path).unwrap_or_default().lines()
+        .filter_map(|l| l.trim().parse::<SocketAddr>().ok())
+        .filter(|a| a.port() != 0 && public(a.ip())).collect()
+}
+
+/// Saves BEP 51 nodes first, then the most recently answering ones; write + rename, so a crash
+/// mid-write never leaves a truncated file.
+fn save_nodes(st: &State, path: &str) {
+    let mut out: Vec<SocketAddr> = st.bep51.iter().copied().take(NODES_SAVE_MAX).collect();
+    let picked: HashSet<SocketAddr> = out.iter().copied().collect();
+    for a in st.good.iter().rev() {
+        if out.len() >= NODES_SAVE_MAX { break; }
+        if !picked.contains(a) { out.push(*a); }
+    }
+    if out.is_empty() { return; }
+    let text: String = out.iter().map(|a| format!("{a}\n")).collect();
+    let tmp = format!("{path}.tmp");
+    if std::fs::write(&tmp, text).is_ok() { let _ = std::fs::rename(&tmp, path); }
+}
+
+/// CPU seconds (user + system) used by this process so far.
+fn cpu_s() -> f64 {
+    let s = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+    let f: Vec<&str> = s.rsplit(')').next().unwrap_or("").split_whitespace().collect();
+    let t = |i: usize| f.get(i).and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0);
+    (t(11) + t(12)) / 100.0
+}
+
+/// UDP socket with large kernel buffers: at 10k packets/s the 208 KB default holds ~70 ms.
+pub fn udp_socket(port: u16, v6: bool) -> std::net::UdpSocket {
+    use socket2::{Domain, Socket, Type};
+    let s = Socket::new(if v6 { Domain::IPV6 } else { Domain::IPV4 }, Type::DGRAM, None).expect("udp socket");
+    let _ = s.set_recv_buffer_size(8 << 20);
+    let _ = s.set_send_buffer_size(8 << 20);
+    let bind = if v6 { let _ = s.set_only_v6(true); SocketAddr::from(([0u16; 8], port)) } else { SocketAddr::from(([0, 0, 0, 0], port)) };
+    s.bind(&bind.into()).expect("bind udp");
+    s.set_nonblocking(true).expect("nonblocking");
+    s.into()
+}
+
+/// Resident memory of this process, MB (Linux; 0 elsewhere).
+fn rss_mb() -> u64 {
+    std::fs::read_to_string("/proc/self/status").ok()
+        .and_then(|t| t.lines().find(|l| l.starts_with("VmRSS:"))
+            .and_then(|l| l.split_whitespace().nth(1).and_then(|x| x.parse::<u64>().ok())))
+        .map(|kb| kb / 1024).unwrap_or(0)
+}
+
+fn now_s() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() }
+
+fn xor(a: &[u8; 20], b: &[u8; 20]) -> [u8; 20] {
+    let mut x = [0u8; 20];
+    for i in 0..20 { x[i] = a[i] ^ b[i]; }
+    x
+}
+
+/// Approximate k closest IDs by XOR: neighbours in key order share the longest prefixes.
+fn nearest(ids: &BTreeMap<[u8; 20], SocketAddr>, t: &[u8; 20], k: usize) -> Vec<([u8; 20], SocketAddr)> {
+    let mut c: Vec<([u8; 20], SocketAddr)> = ids.range(..*t).rev().take(2 * k)
+        .chain(ids.range(*t..).take(2 * k)).map(|(i, a)| (*i, *a)).collect();
+    c.sort_by_key(|(i, _)| xor(i, t));
+    c.truncate(k);
+    c
+}
+
+fn bstr(out: &mut Vec<u8>, s: &[u8]) {
+    out.extend_from_slice(s.len().to_string().as_bytes());
+    out.push(b':');
+    out.extend_from_slice(s);
+}
+
+fn query(kind: Q, id: &[u8; 20], target: &[u8; 20], tid: &[u8]) -> Vec<u8> {
+    let mut m = b"d1:ad2:id".to_vec();
+    bstr(&mut m, id);
+    let q: &[u8] = match kind {
+        Q::GetPeers(ih) => { m.extend_from_slice(b"9:info_hash"); bstr(&mut m, &ih); b"get_peers" }
+        Q::Sample => { m.extend_from_slice(b"6:target"); bstr(&mut m, target); b"sample_infohashes" }
+        Q::FindNode => { m.extend_from_slice(b"6:target"); bstr(&mut m, target); b"find_node" }
+    };
+    // BEP 32: ask for both node families, so each socket learns about the other network too
+    if V6.load(Relaxed) { m.extend_from_slice(b"4:wantl2:n42:n6e"); }
+    m.extend_from_slice(b"e1:q");
+    bstr(&mut m, q);
+    m.extend_from_slice(b"1:t");
+    bstr(&mut m, tid);
+    m.extend_from_slice(b"1:y1:qe");
+    m
+}
+
+/// announce_peer: we claim to have ih on the trap port, so peers looking for it dial us.
+fn announce(id: &[u8; 20], ih: &[u8; 20], port: u16, token: &[u8], tid: &[u8]) -> Vec<u8> {
+    let mut m = b"d1:ad2:id".to_vec();
+    bstr(&mut m, id);
+    m.extend_from_slice(b"12:implied_porti0e9:info_hash");
+    bstr(&mut m, ih);
+    m.extend_from_slice(format!("4:porti{port}e5:token").as_bytes());
+    bstr(&mut m, token);
+    m.extend_from_slice(b"e1:q13:announce_peer1:t");
+    bstr(&mut m, tid);
+    m.extend_from_slice(b"1:y1:qe");
+    m
+}
+
+fn reply(id: &[u8; 20], tid: &[u8], body: &[u8]) -> Vec<u8> {
+    let mut m = b"d1:rd2:id".to_vec();
+    bstr(&mut m, id);
+    m.extend_from_slice(body);
+    m.extend_from_slice(b"e1:t");
+    bstr(&mut m, tid);
+    m.extend_from_slice(b"1:y1:re");
+    m
+}
+
+fn hex(b: &[u8]) -> String { b.iter().map(|x| format!("{x:02x}")).collect() }
+
+fn unhex(s: &str) -> Option<[u8; 20]> {
+    if s.len() != 40 { return None; }
+    let mut o = [0u8; 20];
+    for i in 0..20 { o[i] = u8::from_str_radix(s.get(2 * i..2 * i + 2)?, 16).ok()?; }
+    Some(o)
+}
+
+/// Returns true if the infohash is new.
+/// Every sighting of an infohash: logged to --out once, its priority raised by distinct nodes
+/// that hold it and by demand (incoming get_peers), a lookup queued unless one is pending or done.
+fn sight(st: &mut State, stats: &Stats, ih: &[u8], src: &str, from: SocketAddr, peer: Option<SocketAddr>) -> Option<[u8; 20]> {
+    let Ok(k) = <[u8; 20]>::try_from(ih) else { return None };
+    let cur = ent(st, &k);
+    if cur.is_none() {
+        stats.new_ih.fetch_add(1, Relaxed);
+        match src {
+            "s" => stats.new_sample.fetch_add(1, Relaxed),
+            "g" => stats.new_gp.fetch_add(1, Relaxed),
+            _ => stats.new_ann.fetch_add(1, Relaxed),
+        };
+        let p = peer.map(|p| p.to_string()).unwrap_or_default();
+        let _ = writeln!(st.out, "{}\t{}\t{}\t{}", hex(&k), src, now_s(), p);
+    }
+    let mut e = cur.unwrap_or_default();
+    if cur.is_none() && st.known.as_ref().is_some_and(|b| b.has(&k)) {
+        e.st = S_DONE;
+        stats.filtered.fetch_add(1, Relaxed);
+    }
+    let before = prio(&e);
+    e.mask |= ip_bit(&from);
+    if src == "g" { e.dem = e.dem.saturating_add(1); }
+    let p = prio(&e);
+    let origin = if src == "s" { Some(from) } else { None };
+    match e.st {
+        S_NONE => { e.st = S_QUEUED; st.lkq.push(p, enc_lk(&k, origin, false, &[])); }
+        // already queued: queue again higher (the lower copy is skipped when it comes up)
+        S_QUEUED if p > before => { st.lkq.push(p, enc_lk(&k, origin, false, &[])); stats.lk_bumped.fetch_add(1, Relaxed); }
+        // waiting for a retry but someone wants it now: don't wait
+        S_RETRY if src == "g" => { e.st = S_QUEUED; st.lkq.push(p, enc_lk(&k, None, false, &[])); stats.retry_now.fetch_add(1, Relaxed); }
+        _ => {}
+    }
+    put(st, &k, e);
+    Some(k)
+}
+
+/// A lookup found no peers or a metadata job failed: try again later (10 min, 1 h, 6 h, then daily).
+fn fail(st: &mut State, stats: &Stats, ih: [u8; 20]) {
+    let mut e = ent(st, &ih).unwrap_or_default();
+    if e.st == S_DONE || e.st == S_RETRY { return; }
+    let lvl = (e.tries as usize).min(RETRY_SECS.len() - 1);
+    e.tries = e.tries.saturating_add(1);
+    e.st = S_RETRY;
+    let mut v = (now_s() + RETRY_SECS[lvl]).to_le_bytes().to_vec();
+    v.extend_from_slice(&ih);
+    v.push(e.tries);
+    st.retry[lvl].push(v);
+    put(st, &ih, e);
+    stats.retry_sched.fetch_add(1, Relaxed);
+}
+
+/// Due retries go back to the lookup queue (no origin: a fresh near lookup finds the current peers).
+fn due_retries(st: &mut State, stats: &Stats) {
+    let now = now_s();
+    for lvl in 0..st.retry.len() {
+        for _ in 0..2000 {
+            let due = match st.retry[lvl].peek() { Some(it) if it.len() >= 29 => u64::from_le_bytes(it[..8].try_into().unwrap()), Some(_) => 0, None => break };
+            if due > now { break; }
+            let it = st.retry[lvl].pop().unwrap();
+            if it.len() < 29 { continue; }
+            let ih: [u8; 20] = it[8..28].try_into().unwrap();
+            let mut e = ent(st, &ih).unwrap_or_default();
+            // S_NONE: state from an earlier run (the map is rebuilt from the logs on start)
+            if e.st == S_RETRY || e.st == S_NONE {
+                if e.st == S_NONE { e.tries = it[28]; }
+                e.st = S_QUEUED;
+                st.lkq.push(prio(&e), enc_lk(&ih, None, false, &[]));
+                put(st, &ih, e);
+                stats.retry_run.fetch_add(1, Relaxed);
+            }
+        }
+    }
+}
+
+const T_STEP: u8 = 0;
+const T_FINAL: u8 = 1;
+
+const ANN_QUEUE_CAP: usize = 200_000;
+
+/// Trap: queue announce_peer to the nodes that gave us a token for ih. A swarm with peers has
+/// seeders that will see us: 3 closest nodes, high priority. A swarm without peers: 1 node, low.
+fn trap_announce(st: &mut State, ih: [u8; 20], tokens: &[(SocketAddr, Vec<u8>)], peered: bool) {
+    let Some(t) = st.trap.clone() else { return };
+    // a swarm with no peers rarely has anyone with metadata to dial us; its announces mostly
+    // bring other crawlers, i.e. inbound SYNs that count against the hoster's flood limit
+    if !peered && !st.ann_empty { return; }
+    let q = if peered { &mut st.ann_hi } else { &mut st.ann_out };
+    if tokens.is_empty() || q.len() >= ANN_QUEUE_CAP { return; }
+    t.add(ih);
+    for (a, tok) in tokens.iter().take(if peered { 3 } else { 1 }) { q.push_back((ih, *a, tok.clone())); }
+}
+
+/// Starts a full lookup: the sampling node (if any) right away, then the closest IDs we know.
+fn start_full(st: &mut State, stats: &Stats, ih: [u8; 20], origin: Option<SocketAddr>, extra: &[([u8; 20], SocketAddr)], relk: bool) {
+    let now = Instant::now();
+    let mut l = new_lookup(Kind::Full, origin);
+    l.relk = relk;
+    let mut c = nearest(&st.ids, &ih, 2 * st.near.max(1));
+    c.extend_from_slice(extra);
+    c.sort_by_key(|(i, _)| xor(i, &ih));
+    c.dedup_by_key(|(_, a)| *a);
+    l.cand = c;
+    if let Some(o) = origin { l.asked.insert(o); l.infl.push((o, now)); l.pk += 1; st.gp_out.push_back((ih, o)); }
+    st.lookups.insert(ih, l);
+    st.timers.push(Reverse((now + LK_DEADLINE + Q_TIMEOUT, ih, T_FINAL)));
+    if relk { stats.rf_relk.fetch_add(1, Relaxed); } else { stats.lk.fetch_add(1, Relaxed); }
+    step(st, stats, ih);
+}
+
+/// Starts a refresh from a due queue item: one round to the remembered nodes, or a full lookup when
+/// there are none or they are old.
+fn start_refresh(st: &mut State, stats: &Stats, it: &[u8]) {
+    if it.len() < 37 { return; }
+    let ih: [u8; 20] = it[8..28].try_into().unwrap();
+    let t_full = u64::from_le_bytes(it[28..36].try_into().unwrap());
+    let mut i = 37;
+    let mut addrs = vec![];
+    for _ in 0..it[36] { match get_addr(it, &mut i) { Some(a) => addrs.push(a), None => break } }
+    if st.lookups.contains_key(&ih) { return; }
+    if addrs.is_empty() || now_s().saturating_sub(t_full) > HOLDERS_MAX_AGE / st.rf_div { start_full(st, stats, ih, None, &[], true); return; }
+    let now = Instant::now();
+    let mut l = new_lookup(Kind::Refresh, None);
+    l.t_full = t_full;
+    for a in addrs { l.asked.insert(a); l.infl.push((a, now)); l.pk += 1; st.gp_out.push_back((ih, a)); }
+    st.lookups.insert(ih, l);
+    st.timers.push(Reverse((now + REFRESH_WAIT, ih, T_FINAL)));
+    stats.rf_run.fetch_add(1, Relaxed);
+}
+
+/// Next wave of a full lookup: up to alpha queries in flight to the closest unasked candidates.
+/// Done when the k closest live candidates have all been asked and nothing is in flight.
+fn step(st: &mut State, stats: &Stats, ih: [u8; 20]) {
+    let (k, alpha, budget) = (st.near.max(1), st.alpha, st.lk_budget);
+    let now = Instant::now();
+    let send: Vec<SocketAddr> = {
+        let Some(l) = st.lookups.get_mut(&ih) else { return };
+        if l.kind != Kind::Full { return; }
+        let lost: Vec<SocketAddr> = l.infl.iter().filter(|(_, t)| now.duration_since(*t) >= Q_TIMEOUT).map(|x| x.0).collect();
+        if !lost.is_empty() {
+            l.infl.retain(|(_, t)| now.duration_since(*t) < Q_TIMEOUT);
+            l.cand.retain(|(_, a)| !lost.contains(a));
+        }
+        let mut send = vec![];
+        if l.pk < budget && now.duration_since(l.start) < LK_DEADLINE {
+            for (_, a) in l.cand.iter().take(k) {
+                if l.infl.len() + send.len() >= alpha || l.pk as usize + send.len() >= budget as usize { break; }
+                if !l.asked.contains(a) { send.push(*a); }
+            }
+        }
+        for a in &send { l.asked.insert(*a); l.infl.push((*a, now)); }
+        l.pk += send.len() as u32;
+        if l.infl.is_empty() && send.is_empty() { None } else { Some(send) }
+    }.unwrap_or_else(|| { finish(st, stats, ih); vec![] });
+    if !send.is_empty() || st.lookups.contains_key(&ih) {
+        if !send.is_empty() { st.timers.push(Reverse((now + Q_TIMEOUT, ih, T_STEP))); }
+        for a in send { st.gp_out.push_back((ih, a)); }
+    }
+}
+
+/// Puts a swarm on the refresh cycle: class by demand and size, nodes to ask next time.
+fn schedule_refresh(st: &mut State, stats: &Stats, ih: &[u8; 20], e: &mut Ent, np: usize, t_full: u64, addrs: &[SocketAddr]) {
+    let c = if addrs.is_empty() || np == 0 { 3 } else if e.dem > 0 { 0 } else if np >= 20 { 1 } else { 2 };
+    let mut v = (now_s() + REFRESH_SECS[c] / st.rf_div).to_le_bytes().to_vec();
+    v.extend_from_slice(ih);
+    v.extend_from_slice(&t_full.to_le_bytes());
+    let n = if c == 3 { 0 } else { addrs.len().min(12) };
+    v.push(n as u8);
+    for a in addrs.iter().take(n) { put_addr(&mut v, a); }
+    st.refresh[c].push(v);
+    // demand counts per interval: the next class depends on demand seen since now
+    e.rf = true;
+    e.dem = 0;
+    stats.rf_sched.fetch_add(1, Relaxed);
+}
+
+/// Due refresh item, most urgent class first.
+fn pop_refresh(st: &mut State) -> Option<Vec<u8>> {
+    let now = now_s();
+    for c in 0..st.refresh.len() {
+        let due = match st.refresh[c].peek() { Some(it) if it.len() >= 37 => u64::from_le_bytes(it[..8].try_into().unwrap()), Some(_) => 0, None => continue };
+        if due <= now { return st.refresh[c].pop(); }
+    }
+    None
+}
+
+fn finish(st: &mut State, stats: &Stats, ih: [u8; 20]) {
+    let Some(mut l) = st.lookups.remove(&ih) else { return };
+    // peers listed by more nodes first: more likely still there
+    let mut ord: Vec<(u8, SocketAddr)> = l.pcount.iter().copied().zip(l.peers.iter().copied()).collect();
+    ord.sort_by_key(|x| Reverse(x.0));
+    l.peers = ord.into_iter().map(|x| x.1).collect();
+    let np = l.peers.len();
+    let _ = writeln!(st.live, "{}\t{}\t{}\t{}\t{}", hex(&ih), now_s(), np, if l.kind == Kind::Full { "f" } else { "r" }, l.holders.len());
+    stats.lk_pk.fetch_add(l.pk as u64, Relaxed);
+    let mut e = ent(st, &ih).unwrap_or_default();
+    if l.kind == Kind::Refresh {
+        if np == 0 {
+            // the remembered nodes have nothing now: find the current ones
+            stats.rf_empty.fetch_add(1, Relaxed);
+            st.relk.push(ih.to_vec());
+            return;
+        }
+        stats.rf_alive.fetch_add(1, Relaxed);
+        let mut keep = l.holders.clone();
+        for (_, a) in &l.resp { if !keep.contains(a) { keep.push(*a); } }
+        schedule_refresh(st, stats, &ih, &mut e, np, l.t_full, &keep);
+    } else {
+        trap_announce(st, ih, &l.tokens, np > 0);
+        if np == 0 {
+            if e.st == S_LOOKUP { fail(st, stats, ih); return; }
+            if l.relk {
+                // was alive, now no peers anywhere: check again daily
+                stats.rf_relk_dead.fetch_add(1, Relaxed);
+                schedule_refresh(st, stats, &ih, &mut e, 0, now_s(), &[]);
+                put(st, &ih, e);
+            }
+            return;
+        }
+        stats.lk_peers.fetch_add(1, Relaxed);
+        stats.lk_peer_sum.fetch_add(np as u64, Relaxed);
+        if l.origin_vals { stats.lk_origin_vals.fetch_add(1, Relaxed); }
+        // remember where the peers are: nodes that returned them, then the closest that answered
+        let mut resp = l.resp.clone();
+        resp.sort_by_key(|(i, _)| xor(i, &ih));
+        let mut keep = l.holders.clone();
+        for (_, a) in resp.iter().take(8) { if !keep.contains(a) { keep.push(*a); } }
+        // stopped early at the sampling node: its first refresh is a full lookup (t_full 0 = too old)
+        let t_full = if l.cand.iter().any(|(_, a)| l.asked.contains(a)) || l.origin.is_none() { now_s() } else { 0 };
+        if l.relk || !e.rf { schedule_refresh(st, stats, &ih, &mut e, np, t_full, &keep); }
+    }
+    // alive and no metadata yet (new, or an earlier job failed): fetch with these peers
+    if matches!(e.st, S_LOOKUP | S_RETRY | S_NONE | S_QUEUED) {
+        e.st = S_META;
+        put(st, &ih, e);
+        let _ = st.launch.send((ih, l.peers));
+    } else {
+        put(st, &ih, e);
+    }
+}
+
+fn timers(st: &mut State, stats: &Stats) {
+    due_retries(st, stats);
+    let now = Instant::now();
+    while let Some(Reverse((t, ih, kind))) = st.timers.peek().copied() {
+        if t > now { break; }
+        st.timers.pop();
+        if !st.lookups.contains_key(&ih) { continue; }
+        if kind == T_STEP { step(st, stats, ih); } else { finish(st, stats, ih); }
+    }
+}
+
+fn handle(st: &mut State, stats: &Stats, id: &[u8; 20], from: SocketAddr, msg: &B) -> Option<Vec<u8>> {
+    let y = msg.get(b"y").and_then(|x| x.bytes())?;
+    match y {
+        b"r" | b"e" if msg.get(b"t").and_then(|x| x.bytes()).is_some_and(|t| t.len() == 3 && t[0] == b'a') => {
+            // answer to our announce_peer (tid "a" + 2 bytes): counts whether nodes took the token
+            if y == b"r" { stats.ann_ok.fetch_add(1, Relaxed); } else { stats.ann_err.fetch_add(1, Relaxed); }
+            None
+        }
+        b"r" => {
+            stats.resp.fetch_add(1, Relaxed);
+            let r = msg.get(b"r")?;
+            if st.responded.insert(from) && st.good.len() < 200_000 { st.good.push(from); }
+            let rid = r.get(b"id").and_then(|x| x.bytes()).and_then(|b| <[u8; 20]>::try_from(b).ok());
+            if let Some(nid) = rid {
+                if st.ids.len() < IDS_CAP { st.ids.insert(nid, from); }
+            }
+            let mut got_nodes: Vec<([u8; 20], SocketAddr)> = vec![];
+            if from.is_ipv6() { stats.resp6.fetch_add(1, Relaxed); }
+            let n4 = r.get(b"nodes").and_then(|n| n.bytes()).unwrap_or(&[]).chunks_exact(26).map(|c| {
+                (c[..20].try_into().unwrap(), SocketAddr::new(IpAddr::V4(Ipv4Addr::new(c[20], c[21], c[22], c[23])), u16::from_be_bytes([c[24], c[25]])))
+            });
+            let n6 = r.get(b"nodes6").and_then(|n| n.bytes()).unwrap_or(&[]).chunks_exact(38).map(|c| {
+                let ip: [u8; 16] = c[20..36].try_into().unwrap();
+                (c[..20].try_into().unwrap(), SocketAddr::new(IpAddr::V6(Ipv6Addr::from(ip)), u16::from_be_bytes([c[36], c[37]])))
+            });
+            for (nid, a) in n4.chain(n6) {
+                let nid: [u8; 20] = nid;
+                if a.port() == 0 || !public(a.ip()) { continue; }
+                got_nodes.push((nid, a));
+                if st.seen.insert(a) {
+                    if a.is_ipv6() { stats.nodes6.fetch_add(1, Relaxed); }
+                    st.queue.push_back((a, Q::Sample));
+                    if st.ids.len() < IDS_CAP { st.ids.insert(nid, a); }
+                }
+            }
+            // get_peers answer: 4-byte transaction id maps back to the infohash
+            if let Some(t) = msg.get(b"t").and_then(|x| x.bytes()) {
+                if t.len() == 4 {
+                    if let Some((ih, _)) = st.pending.remove(&u32::from_be_bytes([t[0], t[1], t[2], t[3]])) {
+                        stats.gp_resp.fetch_add(1, Relaxed);
+                        let peers: Vec<SocketAddr> = r.get(b"values").and_then(|v| v.list()).unwrap_or(&[]).iter()
+                            .filter_map(|v| v.bytes()).filter_map(|b| match b.len() {
+                                6 => Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(b[0], b[1], b[2], b[3])), u16::from_be_bytes([b[4], b[5]]))),
+                                18 => { let ip: [u8; 16] = b[..16].try_into().unwrap(); Some(SocketAddr::new(IpAddr::V6(Ipv6Addr::from(ip)), u16::from_be_bytes([b[16], b[17]]))) }
+                                _ => None,
+                            })
+                            .filter(|a| a.port() != 0 && public(a.ip())).collect();
+                        stats.peers6.fetch_add(peers.iter().filter(|a| a.is_ipv6()).count() as u64, Relaxed);
+                        let token = r.get(b"token").and_then(|x| x.bytes()).filter(|t| !t.is_empty() && t.len() <= 64).map(|t| t.to_vec());
+                        if let Some(l) = st.lookups.get_mut(&ih) {
+                            if let Some(tok) = token { if l.tokens.len() < 8 { l.tokens.push((from, tok)); } }
+                            l.infl.retain(|(a, _)| *a != from);
+                            if let Some(nid) = rid { if l.resp.len() < 64 { l.resp.push((nid, from)); } }
+                            if !peers.is_empty() {
+                                if !l.holders.contains(&from) { l.holders.push(from); }
+                                if l.origin == Some(from) { l.origin_vals = true; }
+                            }
+                            for p in &peers {
+                                match l.peers.iter().position(|x| x == p) {
+                                    Some(i) => l.pcount[i] = l.pcount[i].saturating_add(1),
+                                    None if l.peers.len() < 200 => { l.peers.push(*p); l.pcount.push(1); }
+                                    None => {}
+                                }
+                            }
+                            if l.kind == Kind::Full && st.lk_early && l.origin == Some(from) && !peers.is_empty() {
+                                // the sampling node already has peers: enough for metadata now; the refresh
+                                // cycle does the full lookup later (holders older than the max age)
+                                finish(st, stats, ih);
+                            } else if l.kind == Kind::Full {
+                                for (nid, a) in &got_nodes { if !l.cand.iter().any(|(_, x)| x == a) { l.cand.push((*nid, *a)); } }
+                                l.cand.sort_by_key(|(i, _)| xor(i, &ih));
+                                l.cand.truncate(64);
+                                step(st, stats, ih);
+                            } else if l.infl.is_empty() {
+                                finish(st, stats, ih);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(s) = r.get(b"samples").and_then(|n| n.bytes()) {
+                stats.samples.fetch_add((s.len() / 20) as u64, Relaxed);
+                for c in s.chunks_exact(20) {
+                    sight(st, stats, c, "s", from, None);
+                }
+                let iv = r.get(b"interval").and_then(|x| x.int()).unwrap_or(300).clamp(60, 21600) as u64;
+                let num = r.get(b"num").and_then(|x| x.int()).unwrap_or(0);
+                st.bep51.insert(from);
+                if num > (s.len() / 20) as i64 {
+                    st.requery.push_back((Instant::now() + Duration::from_secs(iv), from));
+                }
+            }
+            None
+        }
+        b"e" => {
+            if st.fn_tried.insert(from) { st.queue.push_back((from, Q::FindNode)); }
+            None
+        }
+        b"q" => {
+            stats.inq.fetch_add(1, Relaxed);
+            let (tid, q, a) = (msg.get(b"t").and_then(|x| x.bytes())?, msg.get(b"q").and_then(|x| x.bytes())?, msg.get(b"a")?);
+            match q {
+                b"ping" => Some(reply(id, tid, b"")),
+                b"announce_peer" => {
+                    if let Some(ih) = a.get(b"info_hash").and_then(|x| x.bytes()) {
+                        let implied = a.get(b"implied_port").and_then(|x| x.int()).unwrap_or(0) == 1;
+                        let port = if implied { from.port() } else { a.get(b"port").and_then(|x| x.int()).unwrap_or(0) as u16 };
+                        let peer = SocketAddr::new(from.ip(), port);
+                        if let Some(k) = sight(st, stats, ih, "a", from, Some(peer)) {
+                            // the announcing peer has it: fetch right away unless a job is running or done
+                            if let Some(mut e) = ent(st, &k) {
+                                if port != 0 && matches!(e.st, S_NONE | S_QUEUED | S_LOOKUP | S_RETRY) {
+                                    e.st = S_META;
+                                    put(st, &k, e);
+                                    let _ = st.launch.send((k, vec![peer]));
+                                }
+                            }
+                        }
+                    }
+                    Some(reply(id, tid, b""))
+                }
+                b"find_node" => Some(reply(id, tid, b"5:nodes0:")),
+                b"get_peers" => {
+                    // someone wants this swarm right now: demand raises its lookup priority
+                    if let Some(ih) = a.get(b"info_hash").and_then(|x| x.bytes()) { sight(st, stats, ih, "g", from, None); }
+                    Some(reply(id, tid, b"5:nodes0:5:token4:bdx1"))
+                }
+                b"sample_infohashes" => Some(reply(id, tid, b"8:intervali300e5:nodes0:3:numi0e7:samples0:")),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+struct Args(Vec<String>);
+impl Args {
+    fn get(&self, k: &str, d: &str) -> String {
+        self.0.iter().position(|a| a == k).and_then(|i| self.0.get(i + 1).cloned()).unwrap_or(d.to_string())
+    }
+    fn num<T: std::str::FromStr>(&self, k: &str, d: &str) -> T where T::Err: std::fmt::Debug { self.get(k, d).parse().unwrap() }
+}
+
+async fn make_ctx(a: &Args, allow_local: bool) -> Arc<peer::Ctx> {
+    let utp_mode: u8 = a.num("--utp", "1");
+    // with the trap on, uTP listens on the trap port (peers dial the announced port over uTP too)
+    let trap_port: u16 = a.num("--trap-port", "0");
+    let utp_port: u16 = a.num("--utp-port", &trap_port.to_string());
+    let utp = if utp_mode > 0 || trap_port > 0 { Some(utp::Utp::bind(utp_port, V6.load(Relaxed)).await.expect("bind utp")) } else { None };
+    let mut peer_id = *b"-BX0001-000000000000";
+    rand::thread_rng().fill(&mut peer_id[8..]);
+    let wt_url = a.get("--wt", "");
+    let wt = if wt_url.is_empty() { None } else { Some(wt::Wt::start(wt_url, peer_id, a.get("--wt-local", "0") == "1")) };
+    Arc::new(peer::Ctx {
+        peer_id, utp, utp_mode, allow_local, wt,
+        wt_sample: a.num("--wt-sample", if allow_local { "1" } else { "0.05" }),
+        wt_offers: a.num("--wt-offers", "3"),
+        pex: a.get("--pex", "0") == "1",
+        mse: a.num("--mse", "1"),
+        par: a.num("--par", "4"),
+        dial_to: Duration::from_millis(a.num("--dial-ms", "2000")),
+        job_peers: a.num("--job-peers", "0"),
+        good_first: a.get("--good-first", "0") == "1",
+        hp_sample: a.num("--hp", "0"),
+        opts: meta::Opts {
+            pex_wait: Duration::from_millis(a.num("--pex-wait-ms", "1500")),
+            hp_targets: a.num("--hp-targets", "4"),
+            hp_wait: Duration::from_millis(a.num("--hp-wait-ms", "4000")),
+        },
+        stats: peer::PeerStats::default(),
+        dead: Mutex::new(HashMap::new()),
+        good_tr: Mutex::new(HashMap::new()),
+        good_tx: Mutex::new(None),
+        dial_rate: a.num("--dial-rate", "0"),
+        dial_bucket: Mutex::new((0.0, std::time::Instant::now())),
+    })
+}
+
+fn init_v6(a: &Args) {
+    let v6 = match a.get("--ipv6", "auto").as_str() { "0" => false, "1" => true, _ => have_v6() };
+    V6.store(v6, Relaxed);
+}
+
+fn trap_opts(_a: &Args) -> meta::Opts {
+    // nothing uses PEX from incoming peers: release the slot as soon as a peer has no metadata
+    meta::Opts { pex_wait: Duration::from_millis(0), hp_targets: 0, hp_wait: Duration::from_millis(0) }
+}
+
+/// Trap test: listen on --trap-port for --ih and wait for one peer to dial in and hand over metadata.
+async fn trap_probe(a: Args) {
+    init_v6(&a);
+    let ih = unhex(&a.get("--ih", "")).expect("--ih HEX");
+    let ctx = make_ctx(&a, true).await;
+    let t = trap::Trap::new(a.num("--trap-port", "0"), 1000);
+    t.add(ih);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    tokio::spawn(trap::run(t.clone(), ctx.utp.clone(), V6.load(Relaxed), 16, ctx.peer_id, Arc::new(trap_opts(&a)), Arc::new(|_: &[u8; 20]| false), tx));
+    println!("{}", json!({"LISTENING": t.port}));
+    let got = tokio::time::timeout(Duration::from_secs(a.num("--secs", "20")), rx.recv()).await.ok().flatten();
+    let m = got.as_ref().and_then(|(_, info)| meta::parse(info));
+    println!("{}", json!({"TRAP": {"ok": m.is_some(), "name": m.as_ref().map(|m| m.name.clone()), "trap": t.stats.json(),
+        "utp_inbound": ctx.utp.as_ref().map(|u| u.stats.inbound.load(Relaxed))}}));
+    std::process::exit(if m.is_some() { 0 } else { 1 });
+}
+
+/// One metadata job against given peers, for local tests against real clients.
+async fn probe(a: Args) {
+    init_v6(&a);
+    let ih = unhex(&a.get("--ih", "")).expect("--ih HEX");
+    let peers: Vec<SocketAddr> = a.get("--peers", "").split(',').filter_map(|s| s.parse().ok()).collect();
+    let ctx = make_ctx(&a, true).await;
+    let t0 = Instant::now();
+    let info = peer::job(ctx.clone(), ih, peers, Duration::from_secs(a.num("--fetch-secs", "10"))).await;
+    // give holepunch side tasks a moment to report
+    tokio::time::sleep(Duration::from_millis(a.num("--settle-ms", "0"))).await;
+    let m = info.as_deref().and_then(meta::parse);
+    let u = ctx.utp.as_ref().map(|u| json!({"syn": u.stats.syn.load(Relaxed), "connected": u.stats.connected.load(Relaxed), "accepted": u.stats.accepted.load(Relaxed)}));
+    println!("{}", json!({"PROBE": {"ok": m.is_some(), "ms": t0.elapsed().as_millis() as u64,
+        "name": m.as_ref().map(|m| m.name.clone()), "files": m.as_ref().map(|m| m.files.len()),
+        "peer": ctx.stats.json(), "utp": u, "wt": ctx.wt.as_ref().map(|w| w.stats.json())}}));
+    std::process::exit(if m.is_some() { 0 } else { 1 });
+}
+
+/// Replays recorded jobs (--jobs-out lines "ih\tpeer,peer") with the given feature flags, so
+/// configurations can be compared on the same infohashes and peers, below router saturation.
+async fn replay(a: Args) {
+    init_v6(&a);
+    let jobs: Vec<([u8; 20], Vec<SocketAddr>)> = std::fs::read_to_string(a.get("--jobs", "")).expect("--jobs FILE")
+        .lines().filter_map(|l| {
+            let (h, p) = l.split_once('\t')?;
+            Some((unhex(h)?, p.split(',').filter_map(|s| s.parse().ok()).collect()))
+        }).collect();
+    let ctx = make_ctx(&a, false).await;
+    let sem = Arc::new(Semaphore::new(a.num("--conc", "300")));
+    let fetch = Duration::from_secs(a.num("--fetch-secs", "6"));
+    let ok = Arc::new(AtomicU64::new(0));
+    let t0 = Instant::now();
+    let mut js = tokio::task::JoinSet::new();
+    for (ih, peers) in jobs.iter().cloned() {
+        let (sem, ctx, ok) = (sem.clone(), ctx.clone(), ok.clone());
+        js.spawn(async move {
+            let _p = sem.acquire_owned().await;
+            if peer::job(ctx, ih, peers, fetch).await.as_deref().and_then(meta::parse).is_some() { ok.fetch_add(1, Relaxed); }
+        });
+    }
+    while js.join_next().await.is_some() {}
+    println!("{}", json!({"REPLAY": {"jobs": jobs.len(), "ok": ok.load(Relaxed), "secs": t0.elapsed().as_secs_f64().round(),
+        "cpu_s": cpu_s(), "peer": ctx.stats.json(), "wt": ctx.wt.as_ref().map(|w| w.stats.json())}}));
+}
+
+/// Reads a dump (jsonl or jsonl.gz) into torrents.
+fn read_dump(path: &str, c: &segidx::Cfg) -> Vec<segidx::Tor> {
+    use std::io::BufRead;
+    let f = std::fs::File::open(path).expect("open dump");
+    let r: Box<dyn std::io::Read> = if path.ends_with(".gz") { Box::new(flate2::read::GzDecoder::new(f)) } else { Box::new(f) };
+    std::io::BufReader::new(r).lines().map_while(Result::ok).filter_map(|l| segidx::parse_tor(&l, c)).collect()
+}
+
+fn seg_cfg(a: &Args) -> segidx::Cfg {
+    segidx::Cfg { level: a.num("--zlevel", "6"), max_files: a.num("--max-files", "50"), ..Default::default() }
+}
+
+/// train-dicts --dump X --out DIR: shared compression dictionaries (zdict.bin, del-dict.bin, pre-dict.bin).
+/// build-seg --dump X --out DIR --dicts DIR: one index segment, dictionaries copied in (for testing with the client).
+fn seg_tools(a: Args, sub: &str) {
+    let t = Instant::now();
+    let c = seg_cfg(&a);
+    let tors = read_dump(&a.get("--dump", ""), &c);
+    let out = a.get("--out", "seg");
+    std::fs::create_dir_all(&out).unwrap();
+    if sub == "train-dicts" {
+        let (r, d, p) = segidx::train(&tors, &c);
+        for (n, b) in [("zdict.bin", &r), ("del-dict.bin", &d), ("pre-dict.bin", &p)] { std::fs::write(format!("{out}/{n}"), b).unwrap(); }
+        eprintln!("dicts from {} torrents: {} / {} / {} bytes, {:.1}s", tors.len(), r.len(), d.len(), p.len(), t.elapsed().as_secs_f64());
+        return;
+    }
+    let dd = a.get("--dicts", "dicts");
+    // --dict-ref /live/dicts/d1: root.json points to shared dictionaries by absolute path; else they are copied in
+    let dref = a.get("--dict-ref", "");
+    let rd = |n: &str| std::fs::read(format!("{dd}/{n}")).expect("read dict");
+    let nm = |n: &str| if dref.is_empty() { n.to_string() } else { format!("{}/{n}", dref.trim_end_matches('/')) };
+    let d = segidx::Dicts { rec: rd("zdict.bin"), del: rd("del-dict.bin"), pre: rd("pre-dict.bin"),
+        rec_name: nm("zdict.bin"), del_name: nm("del-dict.bin"), pre_name: nm("pre-dict.bin") };
+    let mut o = segidx::Out { dir: Some(out.clone()), files: vec![], mem: vec![] };
+    segidx::build(&tors, &d, &c, &mut o);
+    drop(tors);
+    let total: usize = o.files.iter().map(|f| f.1).sum();
+    if dref.is_empty() { for n in ["zdict.bin", "del-dict.bin", "pre-dict.bin"] { std::fs::write(format!("{out}/{n}"), rd(n)).unwrap(); } }
+    eprintln!("segment: {} files, {} MB, {:.2}s", o.files.len(), total >> 20, t.elapsed().as_secs_f64());
+}
+
+fn pub_cfg(a: &Args, log: String, dir: String) -> pubr::Cfg {
+    let sign = Some(a.get("--sign-key", "")).filter(|s| !s.is_empty()).map(|p| dist::read_key(&p).expect("read --sign-key (hex seed)"));
+    pubr::Cfg { log, dir, bucket: a.get("--pub-bucket", ""), prefix: a.get("--pub-prefix", "live"),
+        dicts: a.get("--pub-dicts", "dicts"), dict_key: a.get("--pub-dict-key", "/live/dicts/d1"),
+        seg_secs: a.num("--seg-secs", "60"), fanout: a.num("--fanout", "8"), seg_max: a.num("--seg-max", "40000"), seg_bytes: a.num("--seg-bytes", "20000000"),
+        build_nice: a.num("--build-nice", "5"), legacy: a.get("--pub-legacy", ""),
+        dist: pubr::Dist { sign, mirrors: a.get("--mirrors", "").split(',').filter(|s| !s.is_empty()).map(String::from).collect(),
+            content_ids: a.get("--content-ids", "0") == "1", torrents: a.get("--torrents", "0") == "1", snap_secs: a.num("--snap-secs", "0") } }
+}
+
+/// collect | mirror | keygen | dht-get | dht-put | backfill-files (see dist.rs)
+fn dist_tools(a: Args, sc: &str) {
+    match sc {
+        "collect" => {
+            let log = a.get("--meta-out", "data/collect/meta.jsonl");
+            let dir = a.get("--pub-dir", &format!("{}/pub", std::path::Path::new(&log).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or(".".into())));
+            let pc = pub_cfg(&a, log, dir);
+            let incoming = a.get("--incoming", &format!("incoming/{}/", pc.prefix));
+            dist::collect(dist::CollectCfg { pc, incoming, every: a.num("--ingest-secs", "20"), filter_secs: a.num("--filter-secs", "600"),
+                known: a.get("--known", "").split(',').filter(|s| !s.is_empty()).map(String::from).collect(), ingest: a.get("--ingest", "1") == "1" });
+        }
+        "mirror" => {
+            let pk = Some(a.get("--pubkey", "")).filter(|s| !s.is_empty()).map(|s| dist::unhex::<32>(&s).expect("--pubkey: 64 hex"));
+            if let Err(e) = dist::mirror(&a.get("--from", ""), &a.get("--out", "mirror"), pk) { eprintln!("mirror: {e}"); std::process::exit(1); }
+        }
+        "keygen" => match dist::keygen(&a.get("--out", "bdx.key")) {
+            Ok(pk) => println!("{pk}"),
+            Err(e) => { eprintln!("keygen: {e}"); std::process::exit(1); }
+        },
+        "dht-get" => {
+            let pk = dist::unhex::<32>(&a.get("--pubkey", "")).expect("--pubkey: 64 hex");
+            match dhtkv::get(&pk, a.get("--salt", "").as_bytes(), a.num("--secs", "15")) {
+                Some(it) => {
+                    let ih = decode(&it.v).and_then(|v| v.get(b"ih").and_then(|x| x.bytes()).map(|b| dist::hex(b)));
+                    println!("{}", json!({"seq": it.seq, "ih": ih}));
+                }
+                None => { eprintln!("dht-get: no item found"); std::process::exit(1); }
+            }
+        }
+        "dht-put" => {
+            let seed = dist::read_key(&a.get("--key", "")).expect("--key: file with hex seed");
+            let ih = dist::unhex::<20>(&a.get("--ih", "")).expect("--ih: 40 hex");
+            let mut v = b"d2:ih20:".to_vec();
+            v.extend_from_slice(&ih);
+            v.push(b'e');
+            match dhtkv::put(&seed, a.get("--salt", "").as_bytes(), now_s() as i64, &v, a.num("--secs", "15")) {
+                Ok((seq, acks)) => println!("{}", json!({"seq": seq, "acks": acks})),
+                Err(e) => { eprintln!("dht-put: {e}"); std::process::exit(1); }
+            }
+        }
+        "backfill-files" => if let Err(e) = dist::backfill(&a.get("--pub-bucket", "bdx"), &a.get("--pub-prefix", "live")) { eprintln!("backfill: {e}"); std::process::exit(1); },
+        _ => unreachable!(),
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    let raw: Vec<String> = std::env::args().collect();
+    if let Some(sc) = raw.get(1).filter(|s| *s == "train-dicts" || *s == "build-seg").cloned() { return seg_tools(Args(raw), &sc); }
+    if raw.get(1).map(|s| s.as_str()) == Some("publish") {
+        // publisher alone (no crawling): tails --meta-out the same way the crawler's publisher thread does
+        let a = Args(raw);
+        let pc = pub_cfg(&a, a.get("--meta-out", "meta.jsonl"), a.get("--pub-dir", "pub"));
+        return tokio::task::spawn_blocking(move || pubr::run(pc)).await.unwrap();
+    }
+    if let Some(sc) = raw.get(1).filter(|s| ["collect", "mirror", "keygen", "dht-get", "dht-put", "backfill-files"].contains(&s.as_str())).cloned() {
+        return tokio::task::spawn_blocking(move || dist_tools(Args(raw), &sc)).await.unwrap();
+    }
+    if raw.get(1).map(|s| s.as_str()) == Some("probe") { return probe(Args(raw)).await; }
+    if raw.get(1).map(|s| s.as_str()) == Some("replay") { return replay(Args(raw)).await; }
+    if raw.get(1).map(|s| s.as_str()) == Some("trap") { return trap_probe(Args(raw)).await; }
+    if raw.iter().any(|a| a == "--help" || a == "-h") {
+        eprintln!("see the header of crawler/src/main.rs for usage (running without a subcommand starts a crawl)");
+        return;
+    }
+    let args = Args(raw);
+    init_v6(&args);
+    let trap_port: u16 = args.num("--trap-port", "0");
+    let trap_share: f64 = args.num("--trap-share", "0.2");
+    let mem_mb: u64 = args.num("--mem-mb", "700");
+    // trap inbound budget: incoming connections per second we accept to receive. The hosting
+    // provider's DDoS filter null-routes an IP that gets an inbound SYN flood (2026-12-22: flagged
+    // "inbound TCP-SYN DDoS over port 51413" at ~3000/s). Inbound lags announces by minutes, so
+    // the announce rate starts low, grows slowly and drops fast.
+    let in_max: f64 = args.num("--trap-in-max", "300");
+    let ann_max: u64 = args.num("--ann-max", "500");
+    let duration: u64 = args.num("--duration", "120");
+    let pps: u64 = args.num("--pps", "2000");
+    let port: u16 = args.num("--port", "0");
+    let out_path = args.get("--out", "ih.tsv");
+    let meta_path = args.get("--meta-out", &format!("{}.meta.jsonl", out_path.trim_end_matches(".tsv")));
+    let meta_conc: usize = args.num("--meta-conc", "500");
+    let gp_share: f64 = args.num("--gp-share", "0.5");
+    // share of get_peers while the lookup queue is over --lk-backlog: below 1.0 so sampling never stops
+    // (retries due in bulk can fill the queue with hashes that rarely give metadata)
+    let gp_max: f64 = args.num("--gp-max", "0.85");
+    // backpressure: while more than this many lookups wait, all packets go to get_peers (0 = off).
+    // Discovery outruns lookups ~50x; extra samples only grow the hash map without ever being processed.
+    let lk_backlog: usize = args.num("--lk-backlog", "0");
+    // --rotate-secs: every N seconds the meta and live logs are renamed to <path>.<unix time> and reopened,
+    // so a publisher can take finished chunks; published infohashes go to <meta>.done (one hex per line).
+    let pub_bucket = args.get("--pub-bucket", "");
+    // the streaming publisher tails the meta log by byte offset, so the log is never rotated under it
+    let pdir = args.get("--pub-dir", &format!("{}/pub", std::path::Path::new(&meta_path).parent().map(|p| p.to_string_lossy().into_owned()).filter(|p| !p.is_empty()).unwrap_or(".".into())));
+    let rotate_secs: u64 = if pub_bucket.is_empty() { args.num("--rotate-secs", "0") } else { 0 };
+    if !pub_bucket.is_empty() {
+        let pc = pub_cfg(&args, meta_path.clone(), pdir.clone());
+        std::thread::spawn(move || pubr::run(pc));
+    }
+    let fetch_secs: u64 = args.num("--fetch-secs", "6");
+    let near: usize = args.num("--near", "8");
+    let jobs_out = args.get("--jobs-out", "");
+    let live_path = args.get("--live-out", &format!("{}.live.tsv", out_path.trim_end_matches(".tsv")));
+    let nodes_path = args.get("--nodes", "data/crawl/nodes.txt");
+    let qdir = std::path::PathBuf::from(args.get("--queue-dir", &format!("{}/queue",
+        std::path::Path::new(&out_path).parent().map(|p| p.to_string_lossy().to_string()).filter(|p| !p.is_empty()).unwrap_or(".".into()))));
+    let _ = std::fs::create_dir_all(&qdir);
+    for p in [&out_path, &meta_path, &nodes_path, &live_path] {
+        if let Some(d) = std::path::Path::new(p).parent() { let _ = std::fs::create_dir_all(d); }
+    }
+
+    let sock_std = udp_socket(port, false);
+    let sock6_std = if V6.load(Relaxed) { Some(udp_socket(sock_std.local_addr().map(|a| a.port()).unwrap_or(port), true)) } else { None };
+    eprintln!("ipv6: {}", V6.load(Relaxed));
+    let id: [u8; 20] = rand::thread_rng().gen();
+    let ctx = make_ctx(&args, false).await;
+    let (launch_tx, mut launch_rx) = mpsc::unbounded_channel::<([u8; 20], Vec<SocketAddr>)>();
+    let st = Arc::new(Mutex::new(State {
+        queue: VecDeque::new(), lkq: store::DiskPq::open(&qdir, "lookup", MEM_LK), gp_out: VecDeque::new(), requery: VecDeque::new(), pending: HashMap::new(),
+        lookups: HashMap::new(), timers: BinaryHeap::new(), ids: BTreeMap::new(),
+        next_tid: 0, seen: HashSet::new(), fn_tried: HashSet::new(), responded: HashSet::new(), good: vec![],
+        bep51: HashSet::new(), tr: store::Track::new(1 << 20),
+        retry: (0..RETRY_SECS.len()).map(|i| store::DiskFifo::open(&qdir.join(format!("retry{i}")), MEM_RETRY, store::Order::Fifo)).collect(),
+        out: BufWriter::new(OpenOptions::new().create(true).append(true).open(&out_path).expect("open out")),
+        near, launch: launch_tx,
+        ann_hi: VecDeque::new(), ann_out: VecDeque::new(), trap: None, ann_empty: args.get("--ann-empty", "0") == "1",
+        alpha: args.num("--alpha", "6"), lk_budget: args.num("--lk-budget", "60"),
+        refresh: (0..REFRESH_SECS.len()).map(|i| store::DiskFifo::open(&qdir.join(format!("refresh{i}")), MEM_REFRESH, store::Order::Fifo)).collect(),
+        relk: store::DiskFifo::open(&qdir.join("relookup"), MEM_REFRESH, store::Order::Fifo),
+        live: BufWriter::new(OpenOptions::new().create(true).append(true).open(&live_path).expect("open live")),
+        rf_turn: false, rf_n: 0, rf_every: args.num::<u64>("--rf-every", "2").max(1), rf_div: args.num::<u64>("--refresh-div", "1").max(1), lk_early: args.get("--lk-early", "1") == "1",
+        known: None,
+    }));
+    // --filter URL: the collector's Bloom filter of infohashes it has (refetched every --filter-secs)
+    let filter_url = args.get("--filter", "");
+    if !filter_url.is_empty() {
+        let (s2, secs) = (st.clone(), args.num("--filter-secs", "600"));
+        std::thread::spawn(move || dist::filter_fetcher(filter_url, secs, move |b| s2.lock().unwrap().known = Some(Arc::new(b))));
+    }
+    let meta_out = Arc::new(Mutex::new(BufWriter::new(OpenOptions::new().create(true).append(true).open(&meta_path).expect("open meta"))));
+    let stats = Arc::new(Stats::default());
+    stats.ann_rate.store(20, Relaxed);
+    let sem = Arc::new(Semaphore::new(meta_conc));
+    // dedup across runs: infohashes already logged to --out and already fetched (--meta-out)
+    {
+        let t = Instant::now();
+        let mut kv: Vec<(u64, u32)> = vec![];
+        let lines = |p: &str| std::fs::File::open(p).ok().map(|f| std::io::BufRead::lines(std::io::BufReader::new(f)).map_while(Result::ok));
+        if let Some(ls) = lines(&out_path) { for l in ls { if let Some(k) = unhex20(&l) { kv.push((store::key(&k), 0)); } } }
+        let n_out = kv.len();
+        let done = Ent { st: S_DONE, ..Default::default() }.pack();
+        // the live meta log, chunks rotated but not yet published (<meta>.<unix>), and published ones (<meta>.done)
+        let mut metas = vec![meta_path.clone()];
+        let mp = std::path::Path::new(&meta_path);
+        let (mdir, mname) = (mp.parent().map(|p| p.to_path_buf()).filter(|p| !p.as_os_str().is_empty()).unwrap_or(".".into()), mp.file_name().unwrap().to_string_lossy().to_string());
+        if let Ok(rd) = std::fs::read_dir(&mdir) {
+            for e in rd.flatten() {
+                let n = e.file_name().to_string_lossy().to_string();
+                if n.strip_prefix(&format!("{mname}.")).is_some_and(|x| !x.is_empty() && x.bytes().all(|c| c.is_ascii_digit())) { metas.push(e.path().to_string_lossy().to_string()); }
+            }
+        }
+        // the publisher frees (hole-punches) the head of the live log; its infohashes are in <meta>.done
+        let punched: u64 = std::fs::read_to_string(format!("{pdir}/state.json")).ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()).and_then(|v| v["punched"].as_u64()).unwrap_or(0);
+        for p in &metas {
+            let from = if *p == meta_path { punched } else { 0 };
+            let ls = std::fs::File::open(p).ok().map(|mut f| {
+                use std::io::Seek;
+                let _ = f.seek(std::io::SeekFrom::Start(from));
+                std::io::BufRead::lines(std::io::BufReader::new(f)).map_while(Result::ok)
+            });
+            if let Some(ls) = ls {
+                for l in ls { if let Some(k) = l.find("\"ih\":\"").and_then(|i| l.get(i + 6..)).and_then(unhex20) { kv.push((store::key(&k), done)); } }
+            }
+        }
+        if let Some(ls) = lines(&format!("{meta_path}.done")) { for l in ls { if let Some(k) = unhex20(&l) { kv.push((store::key(&k), done)); } } }
+        let n_meta = kv.len() - n_out;
+        let mut s = st.lock().unwrap();
+        s.tr.bulk(kv);
+        eprintln!("dedup: {} known infohashes ({} log lines, {} with metadata), {} MB, {:.1}s; queues: lookup {} retry {}",
+            s.tr.len(), n_out, n_meta, s.tr.bytes() >> 20, t.elapsed().as_secs_f64(), s.lkq.len(), s.retry.iter().map(|q| q.len()).sum::<usize>());
+    }
+    let metaq = Arc::new(Mutex::new(store::DiskPq::open(&qdir, "meta", MEM_META)));
+    // --push URL: every fetched info dict also goes to <meta>.push and from there to the ingest endpoint
+    let push_url = args.get("--push", "");
+    let push_w: Option<Arc<Mutex<BufWriter<std::fs::File>>>> = if push_url.is_empty() { None } else {
+        let p = format!("{meta_path}.push");
+        let w = Arc::new(Mutex::new(BufWriter::new(OpenOptions::new().create(true).append(true).open(&p).expect("open push"))));
+        let (w2, secs) = (w.clone(), args.num("--push-secs", "60"));
+        std::thread::spawn(move || dist::pusher(p, push_url, secs, w2));
+        Some(w)
+    };
+    let save = {
+        let (stats, meta_out, st, push_w) = (stats.clone(), meta_out.clone(), st.clone(), push_w.clone());
+        Arc::new(move |ih: [u8; 20], info: &[u8], via: &str, np: usize, pa: &[SocketAddr]| -> bool {
+            let Some(m) = meta::parse(info) else { return false };
+            {
+                // dedup: metadata of one infohash is written once, across runs too
+                let mut s = st.lock().unwrap();
+                let mut e = ent(&s, &ih).unwrap_or_default();
+                if e.st == S_DONE { return false; }
+                e.st = S_DONE;
+                put(&mut s, &ih, e);
+            }
+            stats.meta_ok.fetch_add(1, Relaxed);
+            stats.files.fetch_add(m.files.len() as u64, Relaxed);
+            let line = json!({"ih": hex(&ih), "name": m.name, "plen": m.piece_len, "t": now_s(), "via": via, "np": np, "pa": pa.iter().filter(|a| a.port() != 0).take(8).map(|a| a.to_string()).collect::<Vec<_>>(),
+                "files": m.files.iter().enumerate().map(|(i, (p, l))| match m.roots.get(i).filter(|r| !r.is_empty()) {
+                    Some(r) => json!([p, l, r]), None => json!([p, l]) }).collect::<Vec<_>>()});
+            let _ = writeln!(meta_out.lock().unwrap(), "{line}");
+            if let Some(pw) = &push_w {
+                let pa: Vec<String> = pa.iter().filter(|a| a.port() != 0).take(8).map(|a| a.to_string()).collect();
+                let _ = writeln!(pw.lock().unwrap(), "{}", dist::push_line(info, via, np, &pa));
+            }
+            true
+        })
+    };
+    let trap = if trap_port > 0 {
+        let t = trap::Trap::new(trap_port, args.num("--trap-cap", "300000"));
+        st.lock().unwrap().trap = Some(t.clone());
+        let (tx, mut rx) = mpsc::unbounded_channel::<([u8; 20], Vec<u8>)>();
+        let d = st.clone();
+        tokio::spawn(trap::run(t.clone(), ctx.utp.clone(), V6.load(Relaxed), args.num("--trap-conc", "2000"), ctx.peer_id,
+            Arc::new(trap_opts(&args)), Arc::new(move |ih: &[u8; 20]| is_done(&d, ih)), tx));
+        let save = save.clone();
+        tokio::spawn(async move { while let Some((ih, info)) = rx.recv().await { save(ih, &info, "trap", 0, &[]); } });
+        eprintln!("trap: listening on tcp/utp port {trap_port}");
+        Some(t)
+    } else { None };
+
+    // saved nodes first (they answered last time, most do BEP 51), then the bootstrap routers
+    let saved = load_nodes(&nodes_path);
+    eprintln!("loaded {} saved nodes from {nodes_path}", saved.len());
+    {
+        let mut s = st.lock().unwrap();
+        for a in saved { if s.seen.insert(a) { s.queue.push_back((a, Q::Sample)); } }
+    }
+    for h in BOOTSTRAP {
+        if let Ok(addrs) = tokio::net::lookup_host(h).await {
+            let mut s = st.lock().unwrap();
+            for a in addrs {
+                if (a.is_ipv4() || V6.load(Relaxed)) && s.seen.insert(a) { s.queue.push_back((a, Q::FindNode)); }
+            }
+        }
+    }
+
+    // metadata launcher: one job per infohash with peers; the queue spills to disk, nothing is dropped
+    {
+        let (stats, ctx, save, st) = (stats.clone(), ctx.clone(), save.clone(), st.clone());
+        let mut jobs_w = if jobs_out.is_empty() { None } else {
+            Some(BufWriter::new(OpenOptions::new().create(true).append(true).open(&jobs_out).expect("open jobs-out")))
+        };
+        // jobs wait in a priority queue: more live (not known-dead) peers first, newer first on ties.
+        // Workers take the best one as a slot frees.
+        let pq = metaq.clone();
+        let wake = Arc::new(tokio::sync::Notify::new());
+        // --express 1: peer -> waiting swarms. A peer that accepts a connection is online now; its other
+        // swarms in the queue get a job with that peer at the top priority.
+        let express = args.get("--express", "0") == "1";
+        let waiting: Arc<Mutex<(HashMap<SocketAddr, Vec<[u8; 20]>>, usize)>> = Arc::new(Mutex::new((HashMap::new(), 0)));
+        if express {
+            let (tx, mut rx) = mpsc::unbounded_channel::<SocketAddr>();
+            *ctx.good_tx.lock().unwrap() = Some(tx);
+            let (waiting, pq, wake, stats, st) = (waiting.clone(), pq.clone(), wake.clone(), stats.clone(), st.clone());
+            tokio::spawn(async move {
+                while let Some(a) = rx.recv().await {
+                    let ihs = { let mut w = waiting.lock().unwrap(); let v = w.0.remove(&a).unwrap_or_default(); w.1 -= v.len().min(w.1); v };
+                    for ih in ihs {
+                        if is_done(&st, &ih) { continue; }
+                        pq.lock().unwrap().push(31, enc_job(&ih, &[a]));
+                        stats.express.fetch_add(1, Relaxed);
+                        wake.notify_one();
+                    }
+                }
+            });
+        }
+        {
+            let waiting = waiting.clone();
+            let (pq, wake, stats, ctx, st) = (pq.clone(), wake.clone(), stats.clone(), ctx.clone(), st.clone());
+            tokio::spawn(async move {
+                while let Some((ih, peers)) = launch_rx.recv().await {
+                    if let Some(w) = jobs_w.as_mut() {
+                        let ps: Vec<String> = peers.iter().map(|p| p.to_string()).collect();
+                        let _ = writeln!(w, "{}\t{}", hex(&ih), ps.join(","));
+                        let _ = w.flush();
+                    }
+                    if is_done(&st, &ih) { continue; }
+                    let live = peers.iter().filter(|p| !ctx.is_dead(p)).count();
+                    if live == 0 { stats.meta_all_dead.fetch_add(1, Relaxed); fail(&mut st.lock().unwrap(), &stats, ih); continue; }
+                    // a peer that connected before is likely online: such jobs go first (express mode)
+                    let good = express && peers.iter().any(|p| ctx.is_good(p));
+                    pq.lock().unwrap().push(if good { 31 } else { live.min(30) }, enc_job(&ih, &peers));
+                    if express && !good {
+                        let mut w = waiting.lock().unwrap();
+                        if w.1 > 500_000 { w.0 = Default::default(); w.1 = 0; }
+                        for p in peers.iter().filter(|p| !ctx.is_dead(p)).take(16) { w.0.entry(*p).or_default().push(ih); w.1 += 1; }
+                    }
+                    wake.notify_one();
+                }
+            });
+        }
+        for _ in 0..meta_conc {
+            let (pq, wake, stats, ctx, save, st) = (pq.clone(), wake.clone(), stats.clone(), ctx.clone(), save.clone(), st.clone());
+            tokio::spawn(async move {
+                loop {
+                    let next = pq.lock().unwrap().pop();
+                    let Some((_, item)) = next else { wake.notified().await; continue };
+                    let Some((ih, peers)) = dec_job(&item) else { continue };
+                    if is_done(&st, &ih) { continue; }
+                    stats.meta_started.fetch_add(1, Relaxed);
+                    let np = peers.len();
+                    // peers stored with the metadata (the index hands them to clients): the one that answered first,
+                    // then the others, peers that accepted a connection before first
+                    let cand: Vec<SocketAddr> = peers.iter().filter(|p| p.is_ipv4() && !ctx.is_dead(p)).copied().collect();
+                    let ok = match peer::job_ex(ctx.clone(), ih, peers, Duration::from_secs(fetch_secs)).await {
+                        Some((info, from)) => {
+                            let mut pa = vec![from];
+                            { let g = ctx.good_tr.lock().unwrap(); let (a, b): (Vec<SocketAddr>, Vec<SocketAddr>) = cand.into_iter().filter(|p| *p != from).partition(|p| g.contains_key(p)); pa.extend(a); pa.extend(b); }
+                            pa.retain(|p| p.is_ipv4());
+                            save(ih, &info, "dht", np, &pa)
+                        }
+                        None => false };
+                    if !ok && !is_done(&st, &ih) { fail(&mut st.lock().unwrap(), &stats, ih); }
+                    stats.meta_done.fetch_add(1, Relaxed);
+                }
+            });
+        }
+        let _ = &sem;
+    }
+
+    // metrics + pending cleanup
+    {
+        let (st, stats, meta_out, nodes_path, ctx, trap, metaq) = (st.clone(), stats.clone(), meta_out.clone(), nodes_path.clone(), ctx.clone(), trap.clone(), metaq.clone());
+        tokio::spawn(async move {
+            let t0 = Instant::now();
+            let (mut ls, mut lr, mut li, mut lg, mut lm) = (0u64, 0u64, 0u64, 0u64, 0u64);
+            let mut last_in = 0u64;
+            let mut last_rot = Instant::now();
+            let (meta_path, live_path) = (meta_path.clone(), live_path.clone());
+            loop {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                if let Some(t) = trap.as_ref() {
+                    let inb = t.stats.in_tcp.load(Relaxed) + t.stats.in_utp.load(Relaxed);
+                    let rate = (inb - last_in) as f64 / 10.0;
+                    last_in = inb;
+                    let cur = stats.ann_rate.load(Relaxed) as f64;
+                    let next = if rate > in_max { cur * 0.5 } else if rate < in_max * 0.7 { cur * 1.1 + 2.0 } else { cur };
+                    stats.ann_rate.store((next as u64).clamp(2, ann_max), Relaxed);
+                    stats.in_rate_max.fetch_max(rate as u64, Relaxed);
+                }
+                let (s, r, i, g, m) = (stats.sent.load(Relaxed), stats.resp.load(Relaxed), stats.new_ih.load(Relaxed),
+                    stats.gp_sent.load(Relaxed), stats.meta_ok.load(Relaxed));
+                let rfq: usize;
+                let (seen, gq, b51, nids, nlk, nq) = {
+                    let mut x = st.lock().unwrap();
+                    let cut = Instant::now() - Duration::from_secs(20);
+                    x.pending.retain(|_, (_, t)| *t > cut);
+                    let _ = x.out.flush();
+                    save_nodes(&x, &nodes_path);
+                    // node sets only grow: drop them past a cap (nodes get re-queried). Infohash state
+                    // and queues are never shed: queues live on disk, the dedup map is 12 bytes a hash.
+                    // soft memory limit: past it, shed every rebuildable set at once
+                    if rss_mb() > mem_mb {
+                        stats.mem_shed.fetch_add(1, Relaxed);
+                        x.seen.clear(); x.fn_tried.clear(); x.responded.clear(); x.bep51.clear();
+                        x.ann_out.clear(); x.ann_hi.clear();
+                        let keep = x.ids.len() / 2;
+                        while x.ids.len() > keep { x.ids.pop_first(); }
+                        ctx.dead.lock().unwrap().clear();
+                        ctx.good_tr.lock().unwrap().clear();
+                        x.seen.shrink_to_fit(); x.fn_tried.shrink_to_fit(); x.responded.shrink_to_fit();
+                    }
+                    if x.seen.len() > SEEN_CAP { x.seen.clear(); x.fn_tried.clear(); x.responded.clear(); }
+                    if x.bep51.len() > SEEN_CAP / 4 { x.bep51.clear(); }
+                    x.lkq.sync();
+                    for q in x.retry.iter_mut() { q.sync(); }
+                    for q in x.refresh.iter_mut() { q.sync(); }
+                    x.relk.sync();
+                    let _ = x.live.flush();
+                    rfq = x.refresh.iter().map(|q| q.len()).sum::<usize>() + x.relk.len();
+                    (x.seen.len(), x.lkq.len(), x.bep51.len(), x.ids.len(), x.lookups.len(), x.retry.iter().map(|q| q.len()).sum::<usize>())
+                };
+                let _ = meta_out.lock().unwrap().flush();
+                if rotate_secs > 0 && last_rot.elapsed().as_secs() >= rotate_secs {
+                    last_rot = Instant::now();
+                    let ts = now_s();
+                    {
+                        let mut w = meta_out.lock().unwrap();
+                        let _ = w.flush();
+                        if std::fs::rename(&meta_path, format!("{meta_path}.{ts}")).is_ok() {
+                            if let Ok(f) = OpenOptions::new().create(true).append(true).open(&meta_path) { *w = BufWriter::new(f); }
+                        }
+                    }
+                    let mut x = st.lock().unwrap();
+                    let _ = x.live.flush();
+                    if std::fs::rename(&live_path, format!("{live_path}.{ts}")).is_ok() {
+                        if let Ok(f) = OpenOptions::new().create(true).append(true).open(&live_path) { x.live = BufWriter::new(f); }
+                    }
+                }
+                let mq = { let mut q = metaq.lock().unwrap(); q.sync(); q.len() };
+                let ps = &ctx.stats;
+                let inflight = stats.meta_started.load(Relaxed) - stats.meta_done.load(Relaxed);
+                eprintln!("{:4}s out={}/s resp={:.0}% nodes={} ids={} bep51={} ih={} (+{}/s) | gp={}/s lkq={} retry={} lk={}/{} peers={} pk/lk={:.1} | rf q={} run={} alive={} empty={} relk={} | meta ok={} (+{:.1}/s) inflight={} metaq={} conn t/u={}/{} fail={} ok t/u/pex={}/{}/{}",
+                    t0.elapsed().as_secs(), (s - ls) / 10, 100.0 * (r - lr) as f64 / (s - ls).max(1) as f64, seen, nids, b51, i, (i - li) / 10,
+                    (g - lg) / 10, gq, nq, nlk, stats.lk.load(Relaxed), stats.lk_peers.load(Relaxed),
+                    stats.lk_pk.load(Relaxed) as f64 / (stats.lk.load(Relaxed) + stats.rf_run.load(Relaxed) + stats.rf_relk.load(Relaxed)).max(1) as f64,
+                    rfq, stats.rf_run.load(Relaxed), stats.rf_alive.load(Relaxed), stats.rf_empty.load(Relaxed), stats.rf_relk.load(Relaxed),
+                    m, (m - lm) as f64 / 10.0, inflight, mq,
+                    ps.conn_tcp.load(Relaxed), ps.conn_utp.load(Relaxed), ps.conn_fail.load(Relaxed),
+                    ps.ok_tcp.load(Relaxed), ps.ok_utp.load(Relaxed), ps.ok_pex.load(Relaxed));
+                if V6.load(Relaxed) || trap.is_some() {
+                    eprintln!("      v6: nodes={} resp={} peers={} dial={} ok={} | trap: ann={} ({}/s) ok={} err={} {}", stats.nodes6.load(Relaxed), stats.resp6.load(Relaxed),
+                        stats.peers6.load(Relaxed), ps.dial_v6.load(Relaxed), ps.ok_v6.load(Relaxed), stats.ann_sent.load(Relaxed), stats.ann_rate.load(Relaxed),
+                        stats.ann_ok.load(Relaxed), stats.ann_err.load(Relaxed),
+                        trap.as_ref().map(|t| t.stats.json().to_string()).unwrap_or_default());
+                }
+                ls = s; lr = r; li = i; lg = g; lm = m;
+            }
+        });
+    }
+
+    // DHT on its own thread and single-threaded runtime: metadata jobs (thousands of sockets on the
+    // main runtime) must not delay the UDP loop, or replies overflow the socket buffer.
+    let t0 = Instant::now();
+    let dht = {
+        let (st, stats) = (st.clone(), stats.clone());
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("dht runtime");
+            rt.block_on(async move {
+                let sock = Arc::new(UdpSocket::from_std(sock_std).expect("dht socket"));
+                let sock6 = sock6_std.map(|s6| Arc::new(UdpSocket::from_std(s6).expect("dht socket v6")));
+                // sender: token bucket, 10 ms ticks; part of the budget goes to get_peers lookups
+                {
+                    let (sock, sock6, st, stats) = (sock.clone(), sock6.clone(), st.clone(), stats.clone());
+                    tokio::spawn(async move {
+                        let mut tick = tokio::time::interval(Duration::from_millis(10));
+                        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                        let mut credit = 0f64;
+                        let mut ann_credit = 0f64;
+                        let mut last = Instant::now();
+                        loop {
+                            tick.tick().await;
+                            // credit by elapsed time, so late ticks under load don't lower the rate
+                            let now_t = Instant::now();
+                            credit = (credit + pps as f64 * (now_t - last).as_secs_f64()).min(pps as f64 / 10.0);
+                            let ar = stats.ann_rate.load(Relaxed) as f64;
+                            ann_credit = (ann_credit + ar * (now_t - last).as_secs_f64()).min(ar / 10.0 + 1.0);
+                            last = now_t;
+                            let n = credit as usize;
+                            credit -= n as f64;
+                            let batch: Vec<(SocketAddr, Vec<u8>, bool)> = {
+                                let mut guard = st.lock().unwrap();
+                                let s = &mut *guard;
+                                timers(s, &stats);
+                                let mut rng = rand::thread_rng();
+                                let mut b = Vec::with_capacity(n);
+                                let share = if lk_backlog > 0 && s.lkq.len() > lk_backlog { gp_max } else { gp_share };
+                                let gp_n = (n as f64 * share).round() as usize;
+                                let now = Instant::now();
+                                // trap announces first, within their share of the budget
+                                // announces: at most trap_share of the packets and at most ann_rate/s, which the
+                                // inbound controller sets (every announce brings peers that dial us later)
+                                let ann_n = ((n as f64 * trap_share).round() as usize).min(ann_credit as usize);
+                                ann_credit -= ann_n as f64;
+                                while b.len() < ann_n {
+                                    let Some((ih, a, tok)) = s.ann_hi.pop_front().or_else(|| s.ann_out.pop_front()) else { break };
+                                    let r: [u8; 2] = rng.gen();
+                                    b.push((a, announce(&id, &ih, trap_port, &tok, &[b'a', r[0], r[1]]), false));
+                                    stats.ann_sent.fetch_add(1, Relaxed);
+                                }
+                                let gp_n = gp_n + b.len();
+                                // one get_peers packet: pending follow-ups first, else start a new lookup
+                                let gp = |s: &mut State, b: &mut Vec<(SocketAddr, Vec<u8>, bool)>| -> bool {
+                                    if s.gp_out.is_empty() {
+                                        if s.lookups.len() >= LK_MAX { return false; }
+                                        // one start in --rf-every goes to the refresh cycle (due refreshes, then full re-lookups):
+                                        // new hashes bring metadata, refreshes only keep peer counts fresh
+                                        s.rf_n = s.rf_n.wrapping_add(1);
+                                        s.rf_turn = s.rf_n % s.rf_every == 0;
+                                        let maint = |s: &mut State| -> bool {
+                                            if let Some(it) = pop_refresh(s) { start_refresh(s, &stats, &it); return true; }
+                                            if let Some(it) = s.relk.pop() {
+                                                if let Ok(ih) = <[u8; 20]>::try_from(&it[..]) { if !s.lookups.contains_key(&ih) { start_full(s, &stats, ih, None, &[], true); } }
+                                                return true;
+                                            }
+                                            false
+                                        };
+                                        if !(s.rf_turn && maint(s)) {
+                                            match s.lkq.pop() {
+                                                Some((_, item)) => {
+                                                    let Some((ih, origin, _deferred, extra)) = dec_lk(&item) else { return true };
+                                                    // dedup: a hash queued more than once (priority raised, demand, retry) is looked up once
+                                                    if s.lookups.contains_key(&ih) { return true; }
+                                                    let Some(mut e) = ent(s, &ih) else { return true };
+                                                    // S_NONE: queued by an earlier run (states are not kept across runs, only done/known)
+                                                    if e.st != S_QUEUED && e.st != S_NONE { return true; }
+                                                    e.st = S_LOOKUP;
+                                                    put(s, &ih, e);
+                                                    start_full(s, &stats, ih, origin, &extra, false);
+                                                }
+                                                None => { if !maint(s) { return false; } }
+                                            }
+                                        }
+                                        if s.gp_out.is_empty() { return true; }
+                                    }
+                                    let Some((ih, node)) = s.gp_out.pop_front() else { return false };
+                                    s.next_tid = s.next_tid.wrapping_add(1);
+                                    let t = s.next_tid;
+                                    s.pending.insert(t, (ih, now));
+                                    b.push((node, query(Q::GetPeers(ih), &id, &ih, &t.to_be_bytes()), true));
+                                    true
+                                };
+                                while b.len() < gp_n && gp(s, &mut b) {}
+                                while b.len() < n {
+                                    let tid: [u8; 2] = rng.gen();
+                                    let target: [u8; 20] = rng.gen();
+                                    if let Some(&(due, a)) = s.requery.front() {
+                                        if due <= now { s.requery.pop_front(); b.push((a, query(Q::Sample, &id, &target, &tid), false)); continue; }
+                                    }
+                                    if let Some((a, k)) = s.queue.pop_front() { b.push((a, query(k, &id, &target, &tid), false)); continue; }
+                                    if gp(s, &mut b) { continue; }
+                                    if s.good.is_empty() { break; }
+                                    let a = s.good[rng.gen_range(0..s.good.len())];
+                                    b.push((a, query(Q::FindNode, &id, &target, &tid), false));
+                                }
+                                b
+                            };
+                            for (a, m, is_gp) in batch {
+                                let sk = match (a, &sock6) { (SocketAddr::V6(_), Some(s6)) => s6, (SocketAddr::V6(_), None) => continue, _ => &sock };
+                                if sk.try_send_to(&m, a).is_ok() {
+                                    stats.sent.fetch_add(1, Relaxed);
+                                    if is_gp { stats.gp_sent.fetch_add(1, Relaxed); }
+                                }
+                            }
+                        }
+                    });
+                }
+
+                // receiver
+                // IPv6 receiver: its own task on this runtime, same state
+                if let Some(s6) = sock6.clone() {
+                    let (st, stats) = (st.clone(), stats.clone());
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 65536];
+                        loop {
+                            let Ok((n, from)) = s6.recv_from(&mut buf).await else { continue };
+                            let Some(msg) = decode(&buf[..n]) else { continue };
+                            let rep = { let mut s = st.lock().unwrap(); handle(&mut s, &stats, &id, from, &msg) };
+                            if let Some(m) = rep { let _ = s6.try_send_to(&m, from); }
+                        }
+                    });
+                }
+                let mut buf = vec![0u8; 65536];
+                let deadline = tokio::time::sleep(Duration::from_secs(duration));
+                tokio::pin!(deadline);
+                loop {
+                    tokio::select! {
+                        _ = &mut deadline => break,
+                        r = sock.recv_from(&mut buf) => {
+                            let Ok((n, from)) = r else { continue };
+                            let Some(msg) = decode(&buf[..n]) else { continue };
+                            let rep = { let mut s = st.lock().unwrap(); handle(&mut s, &stats, &id, from, &msg) };
+                            if let Some(m) = rep { let _ = sock.try_send_to(&m, from); }
+                        }
+                    }
+                }
+            });
+        })
+    };
+    let _ = tokio::task::spawn_blocking(move || dht.join()).await;
+    let _ = st.lock().unwrap().out.flush();
+    let _ = meta_out.lock().unwrap().flush();
+    {
+        // persist the queues (memory part included) for the next run
+        let mut s = st.lock().unwrap();
+        s.lkq.save();
+        for q in s.retry.iter_mut() { q.save(); }
+        for q in s.refresh.iter_mut() { q.save(); }
+        s.relk.save();
+        let _ = s.live.flush();
+    }
+    let mq = { let mut q = metaq.lock().unwrap(); q.save(); q.len() };
+    let s = st.lock().unwrap();
+    save_nodes(&s, &nodes_path);
+    let el = t0.elapsed().as_secs_f64();
+    let ih = stats.new_ih.load(Relaxed);
+    let ok = stats.meta_ok.load(Relaxed);
+    let g = |a: &AtomicU64| a.load(Relaxed);
+    println!("{}", json!({"SUMMARY": {
+        "secs": el.round(), "cpu_s": cpu_s(), "pps": pps, "near": near, "utp": ctx.utp_mode, "pex": ctx.pex, "hp": ctx.hp_sample, "mse": ctx.mse, "lk_queue": s.lkq.len(), "lk_queue_disk": s.lkq.disk_len(), "meta_queue": mq,
+        "retry_queue": s.retry.iter().map(|q| q.len()).sum::<usize>(), "known_ih": s.tr.len(), "track_mb": s.tr.bytes() >> 20,
+        "lk_bumped": g(&stats.lk_bumped), "filtered": g(&stats.filtered), "retry_sched": g(&stats.retry_sched), "retry_run": g(&stats.retry_run), "retry_now": g(&stats.retry_now),
+        "sent": g(&stats.sent), "resp_ratio": (g(&stats.resp) as f64 / g(&stats.sent).max(1) as f64 * 1000.0).round() / 1000.0,
+        "nodes": s.seen.len(), "ids": s.ids.len(), "bep51_nodes": s.bep51.len(), "unique_ih": ih, "ih_per_s": (ih as f64 / el).round(),
+        "gp_sent": g(&stats.gp_sent), "gp_resp": g(&stats.gp_resp),
+        "lk": g(&stats.lk), "lk_peers": g(&stats.lk_peers), "lk_origin_vals": g(&stats.lk_origin_vals),
+        "lk_peer_sum": g(&stats.lk_peer_sum), "lk_pk": g(&stats.lk_pk),
+        "refresh_queue": s.refresh.iter().map(|q| q.len()).collect::<Vec<_>>(), "relookup_queue": s.relk.len(),
+        "rf_sched": g(&stats.rf_sched), "rf_run": g(&stats.rf_run), "rf_alive": g(&stats.rf_alive), "rf_empty": g(&stats.rf_empty),
+        "rf_relk": g(&stats.rf_relk), "rf_relk_dead": g(&stats.rf_relk_dead), "express": g(&stats.express),
+        "meta_started": g(&stats.meta_started), "meta_ok": ok, "meta_per_s": (ok as f64 / el * 10.0).round() / 10.0,
+        "meta_dropped": g(&stats.meta_dropped), "meta_all_dead": g(&stats.meta_all_dead), "mem_shed": g(&stats.mem_shed), "rss_mb": rss_mb(), "files": g(&stats.files), "peer": ctx.stats.json(),
+        "ipv6": V6.load(Relaxed), "nodes6": g(&stats.nodes6), "resp6": g(&stats.resp6), "peers6": g(&stats.peers6),
+        "ann_sent": g(&stats.ann_sent), "ann_ok": g(&stats.ann_ok), "ann_err": g(&stats.ann_err), "ann_rate": g(&stats.ann_rate), "in_rate_max": g(&stats.in_rate_max), "trap": trap.as_ref().map(|t| t.stats.json()),
+        "utp_inbound": ctx.utp.as_ref().map(|u| u.stats.inbound.load(Relaxed)),
+        "wt": ctx.wt.as_ref().map(|w| w.stats.json())}}));
+}

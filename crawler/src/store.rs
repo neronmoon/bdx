@@ -1,0 +1,328 @@
+//! Disk-backed queues and compact dedup keys for the crawler: nothing discovered is ever dropped.
+//!
+//! DiskFifo: a queue whose head lives in memory and whose overflow is appended to a file
+//! (u32 length + bytes per item). Two orders:
+//!   - Fifo: strict first-in-first-out (retry queues, where items are ordered by due time);
+//!   - Fresh: newest first while it fits in memory, the oldest spill to disk and come back when
+//!     memory is empty (fresh swarms are the likeliest to still have peers).
+//! DiskPq: 32 Fresh buckets, the highest non-empty bucket is served first.
+//! On exit save() writes the memory part to <file>.mem and the read cursor to <file>.cur;
+//! open() picks both up, so a restart continues where the last run stopped. A crash loses only
+//! the memory part (bounded by mem_cap) — those hashes come back when the DHT shows them again.
+
+use std::collections::VecDeque;
+use std::fs::{File, OpenOptions};
+use std::hash::{BuildHasherDefault, Hasher};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+/// Infohashes are SHA-1 output: the first 8 bytes are already a uniform hash.
+#[derive(Default)]
+pub struct IdHasher(u64);
+impl Hasher for IdHasher {
+    fn finish(&self) -> u64 { self.0 }
+    fn write(&mut self, b: &[u8]) { for &x in b { self.0 = self.0.rotate_left(8) ^ x as u64; } }
+    fn write_u64(&mut self, x: u64) { self.0 = x; }
+}
+pub type IdMap<V> = std::collections::HashMap<u64, V, BuildHasherDefault<IdHasher>>;
+
+/// 64-bit dedup key of an infohash (collision odds for 100M hashes ~ 3e-4 in total).
+pub fn key(ih: &[u8; 20]) -> u64 { u64::from_le_bytes(ih[..8].try_into().unwrap()) }
+
+/// Compact map u64 -> u32 for every infohash ever seen: sorted arrays (12 bytes per key) plus a
+/// small hash map of new keys, merged in when it reaches merge_at. Merged keys are updated in place.
+pub struct Track { hot: IdMap<u32>, ck: Vec<u64>, cv: Vec<u32>, merge_at: usize }
+
+impl Track {
+    pub fn new(merge_at: usize) -> Track { Track { hot: IdMap::default(), ck: vec![], cv: vec![], merge_at } }
+    pub fn get(&self, k: u64) -> Option<u32> {
+        if let Some(v) = self.hot.get(&k) { return Some(*v); }
+        self.ck.binary_search(&k).ok().map(|i| self.cv[i])
+    }
+    pub fn set(&mut self, k: u64, v: u32) {
+        if let Ok(i) = self.ck.binary_search(&k) { self.cv[i] = v; return; }
+        self.hot.insert(k, v);
+        if self.hot.len() >= self.merge_at { self.merge(); }
+    }
+    pub fn len(&self) -> usize { self.hot.len() + self.ck.len() }
+    pub fn bytes(&self) -> usize { self.ck.capacity() * 8 + self.cv.capacity() * 4 + self.hot.capacity() * 17 }
+    fn merge(&mut self) {
+        let mut h: Vec<(u64, u32)> = self.hot.drain().collect();
+        h.sort_unstable_by_key(|x| x.0);
+        let (n, m) = (self.ck.len(), h.len());
+        self.ck.reserve_exact(m); self.cv.reserve_exact(m);
+        self.ck.resize(n + m, 0); self.cv.resize(n + m, 0);
+        // merge from the back, in place
+        let (mut i, mut j, mut w) = (n, m, n + m);
+        while j > 0 {
+            w -= 1;
+            if i > 0 && self.ck[i - 1] > h[j - 1].0 { i -= 1; self.ck[w] = self.ck[i]; self.cv[w] = self.cv[i]; }
+            else { j -= 1; self.ck[w] = h[j].0; self.cv[w] = h[j].1; }
+        }
+    }
+    /// Initial load: on a duplicate key the larger value wins.
+    pub fn bulk(&mut self, mut kv: Vec<(u64, u32)>) {
+        kv.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+        kv.dedup_by_key(|x| x.0);
+        for (k, v) in kv { self.set(k, v); }
+        self.merge();
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Order { Fifo, Fresh }
+
+pub struct DiskFifo {
+    mem: VecDeque<Vec<u8>>,
+    mem_cap: usize,
+    order: Order,
+    path: PathBuf,
+    w: Option<BufWriter<File>>,
+    rpos: u64,
+    wlen: u64,
+    on_disk: usize,
+    /// Fresh order: file offsets where spilled chunks start (oldest first). Refill takes the newest chunk and
+    /// truncates the file there, so the newest spilled items come back first. Bytes before the first chunk
+    /// (files written before chunks existed) are read oldest first, only when no chunk is left.
+    chunks: Vec<u64>,
+    chunk_n: usize,
+}
+
+impl DiskFifo {
+    pub fn open(path: &Path, mem_cap: usize, order: Order) -> DiskFifo {
+        let mut q = DiskFifo { mem: VecDeque::new(), mem_cap, order, path: path.to_path_buf(), w: None, rpos: 0, wlen: 0, on_disk: 0, chunks: vec![], chunk_n: usize::MAX };
+        q.wlen = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        if let Ok(c) = std::fs::read_to_string(q.side("cur")) {
+            let v: Vec<u64> = c.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+            if v.len() == 2 && v[0] <= q.wlen { q.rpos = v[0]; q.on_disk = v[1] as usize; }
+        } else if q.wlen > 0 {
+            q.on_disk = count_items(path);
+        }
+        if let Ok(c) = std::fs::read_to_string(q.side("chunks")) {
+            q.chunks = c.split_whitespace().filter_map(|x| x.parse().ok()).filter(|&o| o >= q.rpos && o < q.wlen).collect();
+            q.chunks.dedup();
+        }
+        if let Ok(b) = std::fs::read(q.side("mem")) {
+            let mut i = 0;
+            while i + 4 <= b.len() {
+                let n = u32::from_le_bytes(b[i..i + 4].try_into().unwrap()) as usize;
+                if i + 4 + n > b.len() { break; }
+                q.mem.push_back(b[i + 4..i + 4 + n].to_vec()); i += 4 + n;
+            }
+            let _ = std::fs::remove_file(q.side("mem"));
+        }
+        q
+    }
+
+    fn side(&self, ext: &str) -> PathBuf { let mut p = self.path.clone().into_os_string(); p.push("."); p.push(ext); p.into() }
+
+    pub fn len(&self) -> usize { self.mem.len() + self.on_disk }
+    pub fn disk_len(&self) -> usize { self.on_disk }
+
+    fn spill(&mut self, item: &[u8]) {
+        if self.w.is_none() {
+            let f = OpenOptions::new().create(true).append(true).open(&self.path).expect("open queue file");
+            self.w = Some(BufWriter::with_capacity(1 << 16, f));
+        }
+        if self.order == Order::Fresh {
+            if self.chunk_n >= self.mem_cap.max(1) { self.chunks.push(self.wlen); self.chunk_n = 0; }
+            self.chunk_n += 1;
+        }
+        let w = self.w.as_mut().unwrap();
+        let _ = w.write_all(&(item.len() as u32).to_le_bytes());
+        let _ = w.write_all(item);
+        self.wlen += 4 + item.len() as u64;
+        self.on_disk += 1;
+    }
+
+    pub fn push(&mut self, item: Vec<u8>) {
+        match self.order {
+            Order::Fifo => {
+                if self.on_disk > 0 || self.mem.len() >= self.mem_cap { self.spill(&item); } else { self.mem.push_back(item); }
+            }
+            Order::Fresh => {
+                self.mem.push_front(item);
+                if self.mem.len() > self.mem_cap { let old = self.mem.pop_back().unwrap(); self.spill(&old); }
+            }
+        }
+    }
+
+    /// Moves items from the file back into memory: Fresh — the newest spilled chunk; Fifo (and Fresh files
+    /// from before chunks) — up to mem_cap items, oldest spilled first.
+    fn refill(&mut self) {
+        if self.on_disk == 0 { return; }
+        if let Some(w) = self.w.as_mut() { let _ = w.flush(); }
+        if let Some(s) = self.chunks.pop() {
+            let Ok(mut f) = File::open(&self.path) else { self.on_disk = 0; self.chunks.clear(); return };
+            let _ = f.seek(SeekFrom::Start(s));
+            let mut buf = Vec::with_capacity((self.wlen - s) as usize);
+            let _ = f.take(self.wlen - s).read_to_end(&mut buf);
+            let mut i = 0;
+            while i + 4 <= buf.len() {
+                let n = u32::from_le_bytes(buf[i..i + 4].try_into().unwrap()) as usize;
+                if i + 4 + n > buf.len() { break; }
+                self.mem.push_front(buf[i + 4..i + 4 + n].to_vec()); // newest ends up in front
+                i += 4 + n; self.on_disk = self.on_disk.saturating_sub(1);
+            }
+            self.w = None;
+            if let Ok(f) = OpenOptions::new().write(true).open(&self.path) { let _ = f.set_len(s); }
+            self.wlen = s; self.chunk_n = usize::MAX;
+            if self.wlen <= self.rpos {
+                let _ = OpenOptions::new().write(true).truncate(true).create(true).open(&self.path);
+                self.rpos = 0; self.wlen = 0; self.on_disk = 0; self.chunks.clear();
+            }
+            return;
+        }
+        let Ok(mut f) = File::open(&self.path) else { self.on_disk = 0; return };
+        let _ = f.seek(SeekFrom::Start(self.rpos));
+        let want = (self.wlen - self.rpos).min(16 << 20) as usize;
+        let mut buf = vec![0u8; want];
+        let got = f.read(&mut buf).unwrap_or(0);
+        buf.truncate(got);
+        let mut i = 0;
+        while i + 4 <= buf.len() && self.mem.len() < self.mem_cap.max(1) {
+            let n = u32::from_le_bytes(buf[i..i + 4].try_into().unwrap()) as usize;
+            if i + 4 + n > buf.len() { break; }
+            self.mem.push_back(buf[i + 4..i + 4 + n].to_vec());
+            i += 4 + n; self.on_disk = self.on_disk.saturating_sub(1);
+        }
+        self.rpos += i as u64;
+        if self.rpos >= self.wlen || self.on_disk == 0 {
+            // everything on disk was read: start the file over
+            self.w = None;
+            let _ = OpenOptions::new().write(true).truncate(true).create(true).open(&self.path);
+            self.rpos = 0; self.wlen = 0; self.on_disk = 0; self.chunks.clear(); self.chunk_n = usize::MAX;
+        }
+    }
+
+    pub fn peek(&mut self) -> Option<&Vec<u8>> {
+        if self.mem.is_empty() { self.refill(); }
+        self.mem.front()
+    }
+
+    pub fn pop(&mut self) -> Option<Vec<u8>> {
+        if self.mem.is_empty() { self.refill(); }
+        self.mem.pop_front()
+    }
+
+    /// Flush the file and write the read cursor (cheap; call periodically).
+    pub fn sync(&mut self) {
+        if let Some(w) = self.w.as_mut() { let _ = w.flush(); }
+        let _ = std::fs::write(self.side("cur"), format!("{} {}", self.rpos, self.on_disk));
+        if self.order == Order::Fresh {
+            let c: Vec<String> = self.chunks.iter().map(|o| o.to_string()).collect();
+            let _ = std::fs::write(self.side("chunks"), c.join(" "));
+        }
+    }
+
+    /// Persist everything, memory part included (on exit).
+    pub fn save(&mut self) {
+        self.sync();
+        if self.mem.is_empty() { let _ = std::fs::remove_file(self.side("mem")); return; }
+        let mut b = Vec::new();
+        for it in &self.mem { b.extend_from_slice(&(it.len() as u32).to_le_bytes()); b.extend_from_slice(it); }
+        let tmp = self.side("mem.tmp");
+        if std::fs::write(&tmp, &b).is_ok() { let _ = std::fs::rename(&tmp, self.side("mem")); }
+    }
+}
+
+fn count_items(path: &Path) -> usize {
+    let Ok(b) = std::fs::read(path) else { return 0 };
+    let (mut i, mut n) = (0, 0);
+    while i + 4 <= b.len() { i += 4 + u32::from_le_bytes(b[i..i + 4].try_into().unwrap()) as usize; n += 1; }
+    n
+}
+
+pub const NPRIO: usize = 32;
+
+pub struct DiskPq { b: Vec<DiskFifo> }
+
+impl DiskPq {
+    pub fn open(dir: &Path, name: &str, mem_cap: usize) -> DiskPq {
+        let _ = std::fs::create_dir_all(dir);
+        DiskPq { b: (0..NPRIO).map(|i| DiskFifo::open(&dir.join(format!("{name}.p{i:02}")), mem_cap, Order::Fresh)).collect() }
+    }
+    pub fn push(&mut self, prio: usize, item: Vec<u8>) { self.b[prio.min(NPRIO - 1)].push(item); }
+    pub fn pop(&mut self) -> Option<(usize, Vec<u8>)> {
+        for p in (0..NPRIO).rev() {
+            if self.b[p].len() > 0 { if let Some(x) = self.b[p].pop() { return Some((p, x)); } }
+        }
+        None
+    }
+    pub fn len(&self) -> usize { self.b.iter().map(|q| q.len()).sum() }
+    pub fn disk_len(&self) -> usize { self.b.iter().map(|q| q.disk_len()).sum() }
+    pub fn sync(&mut self) { for q in &mut self.b { q.sync(); } }
+    pub fn save(&mut self) { for q in &mut self.b { q.save(); } }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn dir(n: &str) -> PathBuf { let d = std::env::temp_dir().join(format!("bdx-store-{n}-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap(); d }
+
+    #[test]
+    fn fifo_spills_and_keeps_order() {
+        let d = dir("fifo");
+        let mut q = DiskFifo::open(&d.join("q"), 3, Order::Fifo);
+        for i in 0..10u32 { q.push(i.to_le_bytes().to_vec()); }
+        assert_eq!(q.len(), 10);
+        let got: Vec<u32> = std::iter::from_fn(|| q.pop()).map(|b| u32::from_le_bytes(b[..4].try_into().unwrap())).collect();
+        assert_eq!(got, (0..10).collect::<Vec<_>>());
+        assert_eq!(q.len(), 0);
+    }
+
+    #[test]
+    fn fresh_never_drops_and_survives_restart() {
+        let d = dir("fresh");
+        let mut q = DiskFifo::open(&d.join("q"), 4, Order::Fresh);
+        for i in 0..100u32 { q.push(i.to_le_bytes().to_vec()); }
+        let first: Vec<u32> = (0..2).map(|_| u32::from_le_bytes(q.pop().unwrap()[..4].try_into().unwrap())).collect();
+        assert_eq!(first, vec![99, 98]); // newest first
+        q.save(); drop(q);
+        let mut q = DiskFifo::open(&d.join("q"), 4, Order::Fresh);
+        assert_eq!(q.len(), 98);
+        let mut all: Vec<u32> = std::iter::from_fn(|| q.pop()).map(|b| u32::from_le_bytes(b[..4].try_into().unwrap())).collect();
+        all.sort();
+        assert_eq!(all, (0..98).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn track_merges_and_updates() {
+        let mut t = Track::new(100);
+        for k in (0..1000u64).rev() { t.set(k * 7919 % 100_003, k as u32); }
+        for k in 0..1000u64 { assert_eq!(t.get(k * 7919 % 100_003), Some(k as u32)); }
+        t.set(7919, 42); assert_eq!(t.get(7919), Some(42));
+        assert_eq!(t.len(), 1000); assert_eq!(t.get(5), None);
+        let mut u = Track::new(1 << 20); u.bulk(vec![(3, 1), (3, 9), (1, 0)]);
+        assert_eq!(u.get(3), Some(9)); assert_eq!(u.len(), 2);
+    }
+
+    #[test]
+    fn pq_serves_highest_first() {
+        let d = dir("pq");
+        let mut q = DiskPq::open(&d, "x", 2);
+        for i in 0..50u32 { q.push((i % 5) as usize, i.to_le_bytes().to_vec()); }
+        let ps: Vec<usize> = std::iter::from_fn(|| q.pop()).map(|(p, _)| p).collect();
+        assert_eq!(ps.len(), 50);
+        assert!(ps.windows(2).all(|w| w[0] >= w[1]));
+    }
+
+    #[test]
+    fn fresh_disk_newest_first() {
+        let d = std::env::temp_dir().join(format!("bdxq-fresh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap();
+        // a file from before chunks: 0..5 spilled by Fifo
+        { let mut q = DiskFifo::open(&d.join("q"), 0, Order::Fifo); for i in 0..5u8 { q.push(vec![i]); } q.save(); }
+        let mut q = DiskFifo::open(&d.join("q"), 2, Order::Fresh);
+        for i in 10..20u8 { q.push(vec![i]); }
+        let mut got = vec![];
+        for _ in 0..5 { got.push(q.pop().unwrap()[0]); }
+        q.sync(); q.save();
+        let mut q = DiskFifo::open(&d.join("q"), 2, Order::Fresh);
+        while let Some(x) = q.pop() { got.push(x[0]); }
+        // memory 19,18; newest chunk 17,16; then 15,14 ... 10; legacy oldest first
+        assert_eq!(got, vec![19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 0, 1, 2, 3, 4]);
+        assert_eq!(q.len(), 0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}

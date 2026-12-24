@@ -47,6 +47,7 @@
 #![recursion_limit = "256"]
 
 mod junk;
+mod mmsg;
 mod bencode;
 mod bloom;
 mod dhtkv;
@@ -889,6 +890,23 @@ fn timers(st: &mut State, stats: &Stats) {
         if !st.lookups.contains_key(&ih) { continue; }
         if kind == T_STEP { step(st, stats, ih); } else { finish(st, stats, ih); }
     }
+}
+
+/// Handles every packet waiting on the socket, then lets new ones gather for a moment: one wake-up and one lock per
+/// batch instead of per packet.
+async fn take_packets(sock: &UdpSocket, rx: &mut mmsg::Rx, st: &Mutex<State>, stats: &Stats, id: &[u8; 20]) {
+    loop {
+        let mut out: Vec<(SocketAddr, Vec<u8>)> = vec![];
+        let n = {
+            let mut s = st.lock().unwrap();
+            rx.recv(sock, |from, b| if let Some(msg) = decode(b) { if let Some(m) = handle(&mut s, stats, id, from, &msg) { out.push((from, m)); } })
+        };
+        if !out.is_empty() { mmsg::send(sock, &out.iter().map(|x| (x.0, &x.1[..])).collect::<Vec<_>>()); }
+        if n < mmsg::BATCH { break; }
+        // a long queue must not hold up the sender, which runs on this thread too
+        tokio::task::yield_now().await;
+    }
+    tokio::time::sleep(Duration::from_millis(3)).await;
 }
 
 fn handle(st: &mut State, stats: &Stats, id: &[u8; 20], from: SocketAddr, msg: &B) -> Option<Vec<u8>> {
@@ -1884,12 +1902,13 @@ async fn main() {
                                 }
                                 b
                             };
-                            for (a, m, is_gp) in batch {
-                                let sk = match (a, &sock6) { (SocketAddr::V6(_), Some(s6)) => s6, (SocketAddr::V6(_), None) => continue, _ => &sock };
-                                if sk.try_send_to(&m, a).is_ok() {
-                                    stats.sent.fetch_add(1, Relaxed);
-                                    if is_gp { stats.gp_sent.fetch_add(1, Relaxed); }
-                                }
+                            let (v4, v6): (Vec<_>, Vec<_>) = batch.into_iter().partition(|x| x.0.is_ipv4());
+                            for (sk, b) in [(Some(&sock), v4), (sock6.as_ref(), v6)] {
+                                let Some(sk) = sk else { continue };
+                                let ok = mmsg::send(sk, &b.iter().map(|x| (x.0, &x.1[..])).collect::<Vec<_>>());
+                                let n = |f: &dyn Fn(bool) -> bool| ok.iter().zip(&b).filter(|(k, x)| **k && f(x.2)).count() as u64;
+                                stats.sent.fetch_add(n(&|_| true), Relaxed);
+                                stats.gp_sent.fetch_add(n(&|gp| gp), Relaxed);
                             }
                         }
                     });
@@ -1900,16 +1919,11 @@ async fn main() {
                 if let Some(s6) = sock6.clone() {
                     let (st, stats) = (st.clone(), stats.clone());
                     tokio::spawn(async move {
-                        let mut buf = vec![0u8; 65536];
-                        loop {
-                            let Ok((n, from)) = s6.recv_from(&mut buf).await else { continue };
-                            let Some(msg) = decode(&buf[..n]) else { continue };
-                            let rep = { let mut s = st.lock().unwrap(); handle(&mut s, &stats, &id, from, &msg) };
-                            if let Some(m) = rep { let _ = s6.try_send_to(&m, from); }
-                        }
+                        let mut rx = mmsg::Rx::new();
+                        loop { if s6.readable().await.is_ok() { take_packets(&s6, &mut rx, &st, &stats, &id).await; } }
                     });
                 }
-                let mut buf = vec![0u8; 65536];
+                let mut rx = mmsg::Rx::new();
                 let deadline = tokio::time::sleep(Duration::from_secs(duration));
                 tokio::pin!(deadline);
                 // systemctl stop/restart: leave the loop, so the queues are saved below
@@ -1920,12 +1934,7 @@ async fn main() {
                         _ = &mut deadline => break,
                         _ = term.recv() => { eprintln!("SIGTERM: saving the queues"); break }
                         _ = int.recv() => { eprintln!("SIGINT: saving the queues"); break }
-                        r = sock.recv_from(&mut buf) => {
-                            let Ok((n, from)) = r else { continue };
-                            let Some(msg) = decode(&buf[..n]) else { continue };
-                            let rep = { let mut s = st.lock().unwrap(); handle(&mut s, &stats, &id, from, &msg) };
-                            if let Some(m) = rep { let _ = sock.try_send_to(&m, from); }
-                        }
+                        r = sock.readable() => if r.is_ok() { take_packets(&sock, &mut rx, &st, &stats, &id).await; }
                     }
                 }
             });

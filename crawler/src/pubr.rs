@@ -230,6 +230,24 @@ fn read_range(path: &str, a: u64, b: Option<u64>, out: &str) -> std::io::Result<
 }
 
 /// Builds the segment of log bytes [a, b) and uploads it; returns its manifest entry.
+/// What to merge next, from (level, torrents) of every segment, oldest first; level 99: never merged again.
+/// The oldest run of fanout adjacent segments (their log ranges join) of level l or lower, for the lowest l that has one;
+/// of it, as many as fit under max. Returns (first, l, how many). Lower levels count too: at a high crawl rate sizes
+/// alternate around a level's border, and four equal ones in a row never came (2026-12-24: 75 -> 148 segments).
+fn pick_merge(s: &[(u64, u64)], fanout: usize, max: u64) -> Option<(usize, u64, usize)> {
+    let top = s.iter().map(|x| x.0).filter(|l| *l != 99).max()?;
+    for l in 0..=top {
+        for i in 0..s.len() {
+            let run = s[i..].iter().take(fanout).take_while(|x| x.0 <= l).count();
+            if run < fanout { continue; }
+            let (mut k, mut n) = (0, 0);
+            while k < fanout && n + s[i + k].1 <= max { n += s[i + k].1; k += 1; }
+            if k >= 2 { return Some((i, l, k)); }
+        }
+    }
+    None
+}
+
 fn publish_range(c: &Cfg, r2: &R2, id: &str, level: u64, a: u64, b: u64, t0: u64, t1: u64) -> Result<Value, String> {
     let t = Instant::now();
     let work = format!("{}/work/{id}", c.dir);
@@ -379,9 +397,7 @@ pub fn run(c: Cfg) {
             }
             Err(e) => { log(&format!("L0 failed (retry next round): {e}")); continue }
         }
-        // compaction (size-tiered): a segment's level is its size class, 1000 * fanout^level torrents. The oldest
-        // run of --fanout adjacent segments of one level becomes one segment (adjacent: their log ranges join),
-        // while the result stays under --seg-max torrents.
+        // compaction (size-tiered): a segment's level is its size class, 1000 * fanout^level torrents (see pick_merge)
         loop {
             let segs = st["segments"].as_array().unwrap().clone();
             // a segment whose log bytes are archived or already freed is never merged again: the merge reads the
@@ -393,23 +409,8 @@ pub fn run(c: Cfg) {
                 while n >= c.fanout as u64 { n /= c.fanout as u64; l += 1; }
                 l
             };
-            let mut pick: Option<(usize, u64, usize)> = None;
-            let mut i = 0;
-            while i < segs.len() {
-                let l = lvl(&segs[i]);
-                let mut j = i;
-                while j < segs.len() && lvl(&segs[j]) == l { j += 1; }
-                // the longest prefix (2..=fanout) of a full run that fits under --seg-max: a run of big
-                // segments whose full fanout would not fit must not block compaction forever
-                if l != 99 && j - i >= c.fanout {
-                    let mut k = 0; let mut ntor = 0u64;
-                    while k < c.fanout { let n = segs[i + k]["ntorrents"].as_u64().unwrap_or(0); if ntor + n > c.seg_max { break; } ntor += n; k += 1; }
-                    if k >= 2 { pick = Some((i, l, k)); break; }
-                    i += 1; continue;
-                }
-                i = j;
-            }
-            let Some((i, l, k)) = pick else { break };
+            let sizes: Vec<(u64, u64)> = segs.iter().map(|s| (lvl(s), s["ntorrents"].as_u64().unwrap_or(0))).collect();
+            let Some((i, l, k)) = pick_merge(&sizes, c.fanout, c.seg_max) else { break };
             let (first, last) = (&segs[i], &segs[i + k - 1]);
             let (a, b) = (first["a"].as_u64().unwrap(), last["b"].as_u64().unwrap());
             let seq = st["seq"].as_u64().unwrap_or(0) + 1;

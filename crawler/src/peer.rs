@@ -158,6 +158,9 @@ impl Ctx {
     }
 
     fn mark_dead(&self, a: SocketAddr) {
+        // it accepted a connection before: busy rather than gone. One peer can be the only holder of hundreds of
+        // torrents, so it takes a second failure in a row
+        if self.good_tr.lock().unwrap().remove(&a).is_some() { return; }
         let mut d = self.dead.lock().unwrap();
         if d.len() >= DEAD_CAP {
             d.retain(|_, t| t.elapsed() < DEAD_TTL);

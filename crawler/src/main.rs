@@ -61,6 +61,7 @@ mod peer;
 mod store;
 mod segidx;
 mod pubr;
+mod rutracker;
 mod tracker;
 mod trap;
 mod utp;
@@ -806,6 +807,66 @@ async fn sift(t: Arc<tracker::Tracker>, st: Arc<Mutex<State>>, stats: Arc<Stats>
     }
 }
 
+/// The lists merged so that each one's items are spread evenly over the result.
+fn interleave<T>(l: Vec<Vec<T>>) -> Vec<T> {
+    let mut v: Vec<(f64, T)> = l.into_iter().flat_map(|l| { let n = l.len() as f64; l.into_iter().enumerate().map(move |(i, x)| ((i as f64 + 0.5) / n, x)) }).collect();
+    v.sort_by(|a, b| a.0.total_cmp(&b.0));
+    v.into_iter().map(|x| x.1).collect()
+}
+
+/// Goes through RuTracker, rate announces a second, and launches jobs for what we have no metadata of.
+async fn rutracker_run(t: Arc<rutracker::Rt>, st: Arc<Mutex<State>>, stats: Arc<Stats>, rate: f64) {
+    // in work or done already
+    let busy = |e: Option<Ent>| e.is_some_and(|e| matches!(e.st, S_LOOKUP | S_META | S_DONE));
+    let mut tick = tokio::time::interval(Duration::from_secs_f64(1.0 / rate));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let slots = Arc::new(Semaphore::new(32));
+    let mut passes = 0;
+    loop {
+        let Some((fresh, left)) = t.forums().await else { tokio::time::sleep(rutracker::BREAK).await; continue };
+        // everything was seen in this run: again in a day
+        if fresh && passes > 0 { tokio::time::sleep(Duration::from_secs(86400)).await; }
+        passes += 1;
+        // many forums at once: most of a forum is held by a few peers, and they don't take a connection for every topic at once
+        for ids in left.chunks(40) {
+            let (mut lists, mut ok) = (vec![], vec![]);
+            for id in ids {
+                let Some(mut v) = t.forum(id).await else { t.stats.errors.fetch_add(1, Relaxed); tokio::time::sleep(Duration::from_secs(5)).await; continue };
+                { let s = st.lock().unwrap(); v.retain(|ih| !busy(ent(&s, ih))); }
+                lists.push(v);
+                ok.push(id);
+            }
+            for ih in interleave(lists) {
+                if busy(ent(&st.lock().unwrap(), &ih)) { continue; }
+                t.stats.wanted.fetch_add(1, Relaxed);
+                if t.gone() { tokio::time::sleep(rutracker::BREAK).await; }
+                tick.tick().await;
+                let permit = slots.clone().acquire_owned().await.unwrap();
+                let (t, st, stats) = (t.clone(), st.clone(), stats.clone());
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let Some(peers) = t.peers(&ih).await.filter(|p| !p.is_empty()) else { return };
+                    let mut s = st.lock().unwrap();
+                    let cur = ent(&s, &ih);
+                    if busy(cur) { return; }
+                    if cur.is_none() {
+                        stats.new_ih.fetch_add(1, Relaxed);
+                        let _ = s.out.write_all(&hashlog::ih_rec(&ih, now_s()));
+                    }
+                    // a copy in the disk queue or the retry log is stale from here on
+                    let mut e = cur.unwrap_or_default();
+                    e.st = S_META;
+                    put(&mut s, &ih, e);
+                    s.cls.insert(ih, 13);
+                    for c in [Y_LK, Y_PEERS, Y_JOB] { s.yld[13][c] += 1; }
+                    let _ = s.launch.send((ih, peers));
+                });
+            }
+            for id in ok { t.done(id); }
+        }
+    }
+}
+
 /// A lookup found no peers or a metadata job failed: try again later (10 min, 1 h, 6 h, then daily).
 fn fail(st: &mut State, stats: &Stats, ih: [u8; 20]) {
     let mut e = ent(st, &ih).unwrap_or_default();
@@ -850,9 +911,10 @@ fn due_retries(st: &mut State, stats: &Stats) {
 
 /// kinds of lookups: never tried, tried before, someone asked for it, refresh cycle; from the hot queue: seen on 1, 2-3, 4+ nodes, tried before
 /// not due yet but seen again; from the disk queue: tried before and the node that showed it is known
-/// a tracker says it has seeders: peers from the DHT, peers from the tracker (its packets are not counted); only leechers
-const CLASSES: usize = 13;
-const CLASS_NAMES: [&str; CLASSES] = ["new", "retry", "wanted", "relook", "hot1", "hot2", "hot4", "hot-retry", "hot-early", "retry-node", "trk-dht", "trk-peers", "trk-leech"];
+/// a tracker says it has seeders: peers from the DHT, peers from the tracker (its packets are not counted); only leechers;
+/// a topic of RuTracker with peers from its tracker
+const CLASSES: usize = 14;
+const CLASS_NAMES: [&str; CLASSES] = ["new", "retry", "wanted", "relook", "hot1", "hot2", "hot4", "hot-retry", "hot-early", "retry-node", "trk-dht", "trk-peers", "trk-leech", "rutracker"];
 /// columns of State::yld
 const Y_LK: usize = 0;
 const Y_PK: usize = 1;
@@ -1881,10 +1943,19 @@ async fn main() {
         tokio::spawn(sift(t.clone(), st.clone(), stats.clone(), args.num::<f64>("--trk-rate", "3").clamp(0.1, 100.0), args.get("--trk-peers", "1")));
         trk.push(t);
     }
+    // --rutracker N: N announces a second for the topics of RuTracker we have no metadata of (0: off)
+    let rt = match args.num::<f64>("--rutracker", "0") {
+        n if n > 0.0 => {
+            let t = Arc::new(rutracker::Rt::new(ctx.peer_id, qdir.join("rutracker.done").to_string_lossy().into_owned()).expect("http client"));
+            tokio::spawn(rutracker_run(t.clone(), st.clone(), stats.clone(), n.min(50.0)));
+            Some(t)
+        }
+        _ => None,
+    };
 
     // metrics + pending cleanup
     {
-        let trk = trk.clone();
+        let (trk, rt) = (trk.clone(), rt.clone());
         let (st, stats, meta_out, nodes_path, ctx, trap, metaq, due_path) = (st.clone(), stats.clone(), meta_out.clone(), nodes_path.clone(), ctx.clone(), trap.clone(), metaq.clone(), due_path.clone());
         tokio::spawn(async move {
             let t0 = Instant::now();
@@ -1938,6 +2009,7 @@ async fn main() {
                             format!("{} lk={l} pk={p} peers={q} jobs={j} meta={m} ({:.1}/1000pk)", CLASS_NAMES[c], 1000.0 * m as f64 / p.max(1) as f64) }).collect();
                         eprintln!("yield: {} | sampled={} new={}", y.join(" | "), stats.samples.load(Relaxed), stats.new_ih.load(Relaxed));
                         for t in &trk { eprintln!("tracker {}", t.report()); }
+                        if let Some(t) = &rt { eprintln!("rutracker: {}", t.report()); }
                         if x.lk_mode == LK_AB {
                             let v: Vec<String> = (0..4).map(|i| { let ([l, p, w, n, m], d) = (x.arms[i], ctx.stats.arm_dials[i].load(Relaxed)); let k = |a: u64, b: u64| a as f64 / b.max(1) as f64;
                                 format!("{i} lk={l} pk/lk={:.1} with peers={:.0}% peers/lk={:.1} dials={d} meta={m} ({:.1}/1000pk {:.1}/1000dials {:.1}/1000lk)", k(p, l), 100.0 * k(w, l), k(n, l), 1000.0 * k(m, p), 1000.0 * k(m, d), 1000.0 * k(m, l)) }).collect();
@@ -2251,6 +2323,9 @@ async fn main() {
 
 #[cfg(test)]
 mod mix_tests {
+    #[test]
+    fn interleaves() { assert_eq!(super::interleave(vec![vec![1, 1, 1, 1], vec![2, 2], vec![]]), [1, 2, 1, 1, 2, 1]); }
+
     use super::*;
     #[test]
     fn filler_prefers_the_better_yield() {

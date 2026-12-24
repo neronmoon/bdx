@@ -44,6 +44,8 @@ pub struct PeerStats {
     pub dial_wait: AtomicU64,
     pub dial_late: AtomicU64, pub dial_again: AtomicU64, pub conn_again: AtomicU64,
     pub dial_skip_dead: AtomicU64,
+    /// peers tried, by the last two bits of the infohash (--lk-mode ab)
+    pub arm_dials: [AtomicU64; 4],
     pub dial_v6: AtomicU64,
     pub ok_v6: AtomicU64,
 }
@@ -245,6 +247,7 @@ async fn dial_inner(ctx: &Ctx, a: SocketAddr, by: Instant, prepaid: bool) -> Res
 async fn attempt(ctx: Arc<Ctx>, ih: [u8; 20], a: SocketAddr, deadline: Instant, hp: Option<mpsc::UnboundedSender<HpEv>>, prepaid: bool) -> (SocketAddr, Option<Tr>, meta::Got, bool) {
     let st = &ctx.stats;
     st.attempts.fetch_add(1, Relaxed);
+    st.arm_dials[(ih[19] & 3) as usize].fetch_add(1, Relaxed);
     let none = || meta::Got { info: None, fail: None, pex: vec![], peer_hp: false };
     let t0 = Instant::now();
     let Ok(d) = dial(&ctx, a, deadline, prepaid).await else { return (a, None, none(), false) };

@@ -298,11 +298,23 @@ struct Lookup {
     t_full: u64,
     /// (node, token) from get_peers answers: lets us announce ourselves there (trap)
     tokens: Vec<(SocketAddr, Vec<u8>)>,
+    /// enough peers: ask nobody else, only wait for the answers on their way
+    stop: bool,
 }
+
+/// How a lookup that starts from the node that showed the hash goes on (--lk-mode; ab: every hash gets one of them by
+/// its last bits, and the ab: line compares them).
+/// 0: ask it and the closest nodes at once, stop at its first peer; 1: the same, but wait for the answers on their way;
+/// 2 (default): ask it alone, the others only if it has no peers (18.5 metadata per 1000 packets against 9.6 for 0, 2026-12-24); 3: the same, but go on until there are --lk-enough peers.
+const LK_AB: u8 = 9;
+/// columns: lookups, packets, lookups with peers, peers, metadata
+type Arm = [u64; 5];
+
+fn lk_mode(st: &State, ih: &[u8; 20]) -> u8 { if st.lk_mode == LK_AB { ih[19] & 3 } else { st.lk_mode } }
 
 fn new_lookup(kind: Kind, origin: Option<SocketAddr>) -> Lookup {
     Lookup { kind, relk: false, cand: vec![], asked: HashSet::new(), infl: vec![], resp: vec![], holders: vec![], peers: vec![], pcount: vec![],
-        origin, origin_vals: false, pk: 0, start: Instant::now(), t_full: 0, tokens: vec![] }
+        origin, origin_vals: false, pk: 0, start: Instant::now(), t_full: 0, tokens: vec![], stop: false }
 }
 
 struct State {
@@ -353,6 +365,8 @@ struct State {
     rf_div: u64,
     /// finish a lookup when the sampling node itself returns peers (1 packet instead of ~17)
     lk_early: bool,
+    lk_mode: u8,
+    arms: [Arm; 4],
     /// which kind of lookup each hash in work came from, and what the kinds bring (the yield: line)
     cls: HashMap<[u8; 20], u8>,
     yld: [[u64; 5]; CLASSES],
@@ -363,6 +377,12 @@ struct State {
     /// hashes a node has just sampled, by priority: hash, that node, when (--hot 0 turns it off)
     hot: Vec<VecDeque<([u8; 20], SocketAddr, Instant)>>,
     hot_on: bool,
+    /// lookups started, those without a fresh hash at hand, and what the latter take (see next_share, Filler)
+    starts: u64,
+    fills: u64,
+    filler: Filler,
+    /// share of packets that goes to lookups now
+    share: f64,
     /// class of the lookup about to start, when the start itself knows it
     cls_next: Option<u8>,
     /// infohashes the collector already has (--filter): no lookup, no metadata
@@ -634,12 +654,43 @@ fn sight(st: &mut State, stats: &Stats, ih: &[u8], src: &str, from: SocketAddr) 
 /// Nodes list only hashes announced to them lately, so a hash sampled a moment ago has live peers and that node knows them,
 /// while the disk queue is mostly swarms that have died since. Looked up first: highest priority, newest sighting.
 /// Nothing is lost when an entry falls out: the copy in the disk queue stays.
+/// What to look up once no fresh hash waits: hashes that failed before and were shown again, or the queue on disk.
+/// The one that brings more metadata per packet gets most of the turns, the other enough to keep measuring it.
+#[derive(Default)]
+struct Filler { last: [(u64, u64); 2], avg: [(f64, f64); 2] }
+
+impl Filler {
+    /// totals so far, (packets, metadata), of the hot retries and of the disk queue; call it every 10 s or so
+    fn update(&mut self, tot: [(u64, u64); 2]) {
+        for i in 0..2 {
+            let d = (tot[i].0.saturating_sub(self.last[i].0) as f64, tot[i].1.saturating_sub(self.last[i].1) as f64);
+            // memory of ~5 minutes: metadata comes some seconds after the packets, and the yield drifts
+            self.avg[i] = (self.avg[i].0 * 0.97 + d.0, self.avg[i].1 * 0.97 + d.1);
+        }
+        self.last = tot;
+    }
+    /// share of the turns that goes to the disk queue
+    fn disk(&self) -> f64 {
+        if self.avg.iter().any(|a| a.0 < 20_000.0) { return 0.5; }
+        let y = self.avg.map(|a| a.1 / a.0);
+        if y[1] > y[0] { 0.9 } else { 0.1 }
+    }
+}
+
+/// Share of packets for lookups, the rest samples nodes for hashes. filler: part of the lookups started without a fresh
+/// hash, fresh: how many wait. Too few fresh ones: sample more; plenty: look up more.
+fn next_share(share: f64, filler: f64, fresh: usize, min: f64, max: f64) -> f64 {
+    let d = if filler > 0.1 { -0.005 } else if filler < 0.02 && fresh > 1000 { 0.005 } else { 0.0 };
+    (share + d).clamp(min.min(max), max)
+}
+
 const HOT_PRIO: usize = 8;
 const HOT_CAP: usize = 4096;
 const HOT_AGE: Duration = Duration::from_secs(120);
 
-fn pop_hot(st: &mut State) -> Option<([u8; 20], SocketAddr, Ent)> {
-    for p in (0..HOT_PRIO).rev() {
+/// prios: 1..HOT_PRIO are hashes never tried, 0 the ones that failed before
+fn pop_hot(st: &mut State, prios: std::ops::Range<usize>) -> Option<([u8; 20], SocketAddr, Ent)> {
+    for p in prios.rev() {
         while let Some((ih, from, t)) = st.hot[p].pop_back() {
             if t.elapsed() > HOT_AGE { st.hot[p].clear(); break; }
             // looked up or fetched since then
@@ -731,10 +782,12 @@ fn start_full(st: &mut State, stats: &Stats, ih: [u8; 20], origin: Option<Socket
     c.dedup_by_key(|(_, a)| *a);
     l.cand = c;
     if let Some(o) = origin { l.asked.insert(o); l.infl.push((o, now)); l.pk += 1; st.gp_out.push_back((ih, o)); }
+    let alone = origin.is_some() && lk_mode(st, &ih) >= 2;
     st.lookups.insert(ih, l);
     st.timers.push(Reverse((now + LK_DEADLINE + Q_TIMEOUT, ih, T_FINAL)));
     if relk { stats.rf_relk.fetch_add(1, Relaxed); } else { stats.lk.fetch_add(1, Relaxed); }
-    step(st, stats, ih);
+    // no answer in time: the timer goes on with the closest nodes
+    if alone { st.timers.push(Reverse((now + Q_TIMEOUT, ih, T_STEP))); } else { step(st, stats, ih); }
 }
 
 /// Starts a refresh from a due queue item: one round to the remembered nodes, or a full lookup when
@@ -775,7 +828,7 @@ fn step(st: &mut State, stats: &Stats, ih: [u8; 20]) {
             l.cand.retain(|(_, a)| !lost.contains(a));
         }
         let mut send = vec![];
-        if l.pk < budget && now.duration_since(l.start) < LK_DEADLINE {
+        if !l.stop && l.pk < budget && now.duration_since(l.start) < LK_DEADLINE {
             for (_, a) in l.cand.iter().take(k) {
                 if l.infl.len() + send.len() >= alpha || l.pk as usize + send.len() >= budget as usize { break; }
                 if !l.asked.contains(a) { send.push(*a); }
@@ -829,6 +882,8 @@ fn finish(st: &mut State, stats: &Stats, ih: [u8; 20]) {
     stats.lk_pk.fetch_add(l.pk as u64, Relaxed);
     let mut e = ent(st, &ih).unwrap_or_default();
     if l.kind == Kind::Full {
+        let a = &mut st.arms[(ih[19] & 3) as usize];
+        for (x, n) in a.iter_mut().zip([1, l.pk as u64, (np > 0) as u64, np as u64]) { *x += n; }
         if let Some(&c) = st.cls.get(&ih) {
             let y = &mut st.yld[c as usize];
             y[Y_PK] += l.pk as u64;
@@ -959,6 +1014,7 @@ fn handle(st: &mut State, stats: &Stats, id: &[u8; 20], from: SocketAddr, msg: &
                             .filter(|a| a.port() != 0 && public(a.ip())).collect();
                         stats.peers6.fetch_add(peers.iter().filter(|a| a.is_ipv6()).count() as u64, Relaxed);
                         let token = r.get(b"token").and_then(|x| x.bytes()).filter(|t| !t.is_empty() && t.len() <= 64).map(|t| t.to_vec());
+                        let mode = lk_mode(st, &ih);
                         if let Some(l) = st.lookups.get_mut(&ih) {
                             if let Some(tok) = token { if l.tokens.len() < 8 { l.tokens.push((from, tok)); } }
                             l.infl.retain(|(a, _)| *a != from);
@@ -975,7 +1031,11 @@ fn handle(st: &mut State, stats: &Stats, id: &[u8; 20], from: SocketAddr, msg: &
                                 }
                             }
                             let enough = st.lk_enough > 0 && l.peers.len() >= st.lk_enough && (!st.junk || junk::useful(&l.peers) >= st.lk_enough);
-                            if l.kind == Kind::Full && (enough || st.lk_early && l.origin == Some(from) && !peers.is_empty()) {
+                            let early = st.lk_early && l.origin == Some(from) && !peers.is_empty();
+                            if l.kind == Kind::Full && mode == 1 && (enough || early || l.stop) {
+                                l.stop = true;
+                                if l.infl.is_empty() { finish(st, stats, ih); }
+                            } else if l.kind == Kind::Full && (enough || early && mode != 3) {
                                 // the sampling node already has peers: enough for metadata now; the refresh
                                 // cycle does the full lookup later (holders older than the max age)
                                 finish(st, stats, ih);
@@ -1347,6 +1407,8 @@ async fn main() {
     // share of get_peers while the lookup queue is over --lk-backlog: below 1.0 so sampling never stops
     // (retries due in bulk can fill the queue with hashes that rarely give metadata)
     let gp_max: f64 = args.num("--gp-max", "0.85");
+    // with the hot queue the share moves between the two by itself
+    let gp_min: f64 = args.num("--gp-min", "0.5");
     // backpressure: while more than this many lookups wait, all packets go to get_peers (0 = off).
     // Discovery outruns lookups ~50x; extra samples only grow the hash map without ever being processed.
     let lk_backlog: usize = args.num("--lk-backlog", "0");
@@ -1394,9 +1456,11 @@ async fn main() {
         relk: store::DiskFifo::open(&qdir.join("relookup"), MEM_REFRESH, store::Order::Fifo, |b| b.len() == 20),
         live: hashlog::append(&live_path, hashlog::LIVE).expect("open live"),
         rf_turn: false, rf_n: 0, rf_every: args.num::<u64>("--rf-every", "0"), rf_div: args.num::<u64>("--refresh-div", "1").max(1), lk_early: args.get("--lk-early", "1") == "1",
+        lk_mode: match args.get("--lk-mode", "2").as_str() { "ab" => LK_AB, m => m.parse::<u8>().ok().filter(|m| *m < 4).expect("--lk-mode 0..3 or ab") }, arms: Default::default(),
         cls: HashMap::new(), yld: Default::default(),
         lk_enough: args.num("--lk-enough", "3"), junk: args.get("--junk", "1") == "1", known: None,
         hot: vec![VecDeque::new(); HOT_PRIO], hot_on: args.get("--hot", "1") == "1", cls_next: None,
+        starts: 0, fills: 0, filler: Filler::default(), share: gp_max,
     }));
     // --filter URL: the collector's Bloom filter of infohashes it has (refetched every --filter-secs)
     let filter_url = args.get("--filter", "");
@@ -1503,7 +1567,7 @@ async fn main() {
                 if e.st == S_DONE || STOPPING.load(Relaxed) { return false; }
                 e.st = S_DONE;
                 put(&mut s, &ih, e);
-                if let Some(c) = s.cls.remove(&ih) { s.yld[c as usize][Y_META] += 1; }
+                if let Some(c) = s.cls.remove(&ih) { s.yld[c as usize][Y_META] += 1; s.arms[(ih[19] & 3) as usize][4] += 1; }
             }
             stats.meta_ok.fetch_add(1, Relaxed);
             stats.files.fetch_add(m.files.len() as u64, Relaxed);
@@ -1728,6 +1792,12 @@ async fn main() {
                         let y: Vec<String> = (0..CLASSES).map(|c| { let [l, p, q, j, m] = x.yld[c];
                             format!("{} lk={l} pk={p} peers={q} jobs={j} meta={m} ({:.1}/1000pk)", CLASS_NAMES[c], 1000.0 * m as f64 / p.max(1) as f64) }).collect();
                         eprintln!("yield: {} | sampled={} new={}", y.join(" | "), stats.samples.load(Relaxed), stats.new_ih.load(Relaxed));
+                        if x.lk_mode == LK_AB {
+                            let v: Vec<String> = (0..4).map(|i| { let ([l, p, w, n, m], d) = (x.arms[i], ctx.stats.arm_dials[i].load(Relaxed)); let k = |a: u64, b: u64| a as f64 / b.max(1) as f64;
+                                format!("{i} lk={l} pk/lk={:.1} with peers={:.0}% peers/lk={:.1} dials={d} meta={m} ({:.1}/1000pk {:.1}/1000dials {:.1}/1000lk)", k(p, l), 100.0 * k(w, l), k(n, l), 1000.0 * k(m, p), 1000.0 * k(m, d), 1000.0 * k(m, l)) }).collect();
+                            eprintln!("ab: {}", v.join(" | "));
+                        }
+                        eprintln!("mix: lookups {:.1}% of packets, disk queue {:.0}% of the fillers, fresh waiting {}", x.share * 100.0, x.filler.disk() * 100.0, x.hot[1..].iter().map(|q| q.len()).sum::<usize>());
                         let (used, free) = heap_mb();
                         eprintln!("mem: rss={} heap={used} free={free} track={} junk_ports={} | queue={} requery={} seen={} fn={} resp={} ids={} good={} pending={} gp_out={} timers={} dead={} good_tr={}",
                             rss_mb(), x.tr.bytes() >> 20, junk::bad_ports(), x.queue.len(), x.requery.len(), x.seen.len(), x.fn_tried.len(), x.responded.len(), x.ids.len(), x.good.len(),
@@ -1802,6 +1872,7 @@ async fn main() {
                         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                         let mut credit = 0f64;
                         let mut ann_credit = 0f64;
+                        let (mut tuned, mut tunes) = (Instant::now(), 0u32);
                         let mut last = Instant::now();
                         loop {
                             tick.tick().await;
@@ -1819,7 +1890,22 @@ async fn main() {
                                 timers(s, &stats);
                                 let mut rng = rand::thread_rng();
                                 let mut b = Vec::with_capacity(n);
-                                let share = if lk_backlog > 0 && s.lkq.len() > lk_backlog { gp_max } else { gp_share };
+                                // once a second: the share, by how many lookups went without a fresh hash; every ten: the yields
+                                if now_t.duration_since(tuned) >= Duration::from_secs(1) {
+                                    tuned = now_t;
+                                    if s.starts > 0 {
+                                        let fresh = s.hot[1..].iter().map(|q| q.len()).sum();
+                                        s.share = next_share(s.share, s.fills as f64 / s.starts as f64, fresh, gp_min, gp_max);
+                                    }
+                                    (s.starts, s.fills) = (0, 0);
+                                    tunes += 1;
+                                    if tunes % 10 == 0 {
+                                        let y = |c: &[usize]| c.iter().fold((0, 0), |a, c| (a.0 + s.yld[*c][Y_PK], a.1 + s.yld[*c][Y_META]));
+                                        let tot = [y(&[7]), y(&[0, 1, 2])];
+                                        s.filler.update(tot);
+                                    }
+                                }
+                                let share = if lk_backlog == 0 || s.lkq.len() <= lk_backlog { gp_share } else if s.hot_on { s.share } else { gp_max };
                                 let gp_n = (n as f64 * share).round() as usize;
                                 let now = Instant::now();
                                 // trap announces first, within their share of the budget
@@ -1853,7 +1939,10 @@ async fn main() {
                                             false
                                         };
                                         if s.rf_turn && maint(s) {
-                                        } else if let Some((ih, from, mut e)) = pop_hot(s) {
+                                        } else if let Some((ih, from, mut e)) = { s.starts += 1; pop_hot(s, 1..HOT_PRIO) }.or_else(|| {
+                                            s.fills += 1;
+                                            if rand::random::<f64>() < s.filler.disk() && s.lkq.len() > 0 { None } else { pop_hot(s, 0..1) }
+                                        }) {
                                             e.st = S_LOOKUP;
                                             put(s, &ih, e);
                                             if s.lookups.contains_key(&ih) { return true; }
@@ -1881,6 +1970,8 @@ async fn main() {
                                         if s.gp_out.is_empty() { return true; }
                                     }
                                     let Some((ih, node)) = s.gp_out.pop_front() else { return false };
+                                    // the lookup ended before this packet left
+                                    if !s.lookups.contains_key(&ih) { return true; }
                                     s.next_tid = s.next_tid.wrapping_add(1);
                                     let t = s.next_tid;
                                     s.pending.insert(t, (ih, now));
@@ -1990,4 +2081,29 @@ async fn main() {
         "ann_sent": g(&stats.ann_sent), "ann_ok": g(&stats.ann_ok), "ann_err": g(&stats.ann_err), "ann_rate": g(&stats.ann_rate), "in_rate_max": g(&stats.in_rate_max), "trap": trap.as_ref().map(|t| t.stats.json()),
         "utp_inbound": ctx.utp.as_ref().map(|u| u.stats.inbound.load(Relaxed)),
         "wt": ctx.wt.as_ref().map(|w| w.stats.json())}}));
+}
+
+#[cfg(test)]
+mod mix_tests {
+    use super::*;
+    #[test]
+    fn filler_prefers_the_better_yield() {
+        let mut f = Filler::default();
+        assert_eq!(f.disk(), 0.5);
+        let mut t = [(0u64, 0u64); 2];
+        let mut run = |f: &mut Filler, retry: u64, disk: u64| for _ in 0..60 { t[0].0 += 5000; t[0].1 += retry; t[1].0 += 5000; t[1].1 += disk; f.update(t); };
+        run(&mut f, 25, 50);
+        assert_eq!(f.disk(), 0.9);
+        // and changes its mind when the disk queue gets to worse parts
+        run(&mut f, 25, 5);
+        assert_eq!(f.disk(), 0.1);
+    }
+
+    #[test]
+    fn share_follows_the_fresh_hashes() {
+        assert!(next_share(0.8, 0.4, 0, 0.65, 0.85) < 0.8);
+        assert!(next_share(0.8, 0.0, 5000, 0.65, 0.85) > 0.8);
+        assert_eq!(next_share(0.8, 0.05, 5000, 0.65, 0.85), 0.8);
+        assert_eq!((next_share(0.65, 1.0, 0, 0.65, 0.85), next_share(0.85, 0.0, 9999, 0.65, 0.85)), (0.65, 0.85));
+    }
 }

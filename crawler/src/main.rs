@@ -837,7 +837,7 @@ async fn rutracker_run(t: Arc<rutracker::Rt>, st: Arc<Mutex<State>>, stats: Arc<
                 ok.push(id);
             }
             for ih in interleave(lists) {
-                if busy(ent(&st.lock().unwrap(), &ih)) { continue; }
+                if busy(ent(&st.lock().unwrap(), &ih)) || !t.first_try(&ih) { continue; }
                 t.stats.wanted.fetch_add(1, Relaxed);
                 if t.gone() { tokio::time::sleep(rutracker::BREAK).await; }
                 tick.tick().await;
@@ -863,6 +863,7 @@ async fn rutracker_run(t: Arc<rutracker::Rt>, st: Arc<Mutex<State>>, stats: Arc<
                 });
             }
             for id in ok { t.done(id); }
+            t.next_forums();
         }
     }
 }

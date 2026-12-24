@@ -6,6 +6,7 @@
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::Mutex;
 use std::time::Duration;
 
 const API: &str = "https://api.rutracker.cc/v1/static/";
@@ -17,7 +18,10 @@ pub const BREAK: Duration = Duration::from_secs(300);
 #[derive(Default)]
 pub struct Stats { pub forums: AtomicU64, pub topics: AtomicU64, pub wanted: AtomicU64, pub announces: AtomicU64, pub empty: AtomicU64, pub peers: AtomicU64, pub errors: AtomicU64, lost: AtomicU64 }
 
-pub struct Rt { http: reqwest::Client, peer_id: [u8; 20], done_path: String, pub stats: Stats }
+pub struct Rt { http: reqwest::Client, peer_id: [u8; 20], done_path: String,
+    /// asked for in the forums being worked on (<done_path>.tried): a restart does not ask for them again
+    tried: Mutex<(HashSet<[u8; 20]>, std::fs::File)>,
+    pub stats: Stats }
 
 fn hex20(s: &str) -> Option<[u8; 20]> {
     if s.len() != 40 || !s.is_ascii() { return None; }
@@ -47,10 +51,28 @@ fn parse_peers(b: &[u8]) -> Option<Vec<SocketAddr>> {
 }
 
 impl Rt {
-    pub fn new(peer_id: [u8; 20], done_path: String) -> reqwest::Result<Rt> {
-        let http = reqwest::Client::builder().timeout(Duration::from_secs(20)).user_agent("dht-crawler").build()?;
-        Ok(Rt { http, peer_id, done_path, stats: Stats::default() })
+    pub fn new(peer_id: [u8; 20], done_path: String) -> std::io::Result<Rt> {
+        let http = reqwest::Client::builder().timeout(Duration::from_secs(20)).user_agent("dht-crawler").build().map_err(std::io::Error::other)?;
+        let path = format!("{done_path}.tried");
+        let old = std::fs::read(&path).unwrap_or_default();
+        let f = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
+        // a record cut by a kill
+        f.set_len((old.len() / 20 * 20) as u64)?;
+        let set = old.chunks_exact(20).map(|c| c.try_into().unwrap()).collect();
+        Ok(Rt { http, peer_id, done_path, tried: Mutex::new((set, f)), stats: Stats::default() })
     }
+
+    /// Marks a hash as asked for; false if it was already.
+    pub fn first_try(&self, ih: &[u8; 20]) -> bool {
+        use std::io::Write;
+        let mut t = self.tried.lock().unwrap();
+        let new = t.0.insert(*ih);
+        if new { let _ = t.1.write_all(ih); }
+        new
+    }
+
+    /// The forums at hand are finished.
+    pub fn next_forums(&self) { let mut t = self.tried.lock().unwrap(); t.0.clear(); let _ = t.1.set_len(0); }
 
     async fn get(&self, url: &str) -> Option<Vec<u8>> {
         let r = self.http.get(url).send().await.ok()?;
@@ -115,6 +137,21 @@ impl Rt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remembers_what_was_asked() {
+        let p = std::env::temp_dir().join(format!("bdx-rt-{}", std::process::id())).to_string_lossy().into_owned();
+        let f = format!("{p}.tried");
+        let _ = std::fs::remove_file(&f);
+        let r = Rt::new([0; 20], p.clone()).unwrap();
+        assert!(r.first_try(&[1; 20]) && !r.first_try(&[1; 20]));
+        std::fs::OpenOptions::new().append(true).open(&f).unwrap().set_len(33).unwrap();
+        let r = Rt::new([0; 20], p.clone()).unwrap();
+        assert!(!r.first_try(&[1; 20]) && r.first_try(&[2; 20]));
+        r.next_forums();
+        assert!(Rt::new([0; 20], p).unwrap().first_try(&[1; 20]));
+        let _ = std::fs::remove_file(&f);
+    }
 
     #[test]
     fn reads_forum_and_peers() {

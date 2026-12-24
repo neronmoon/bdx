@@ -390,6 +390,10 @@ struct State {
     share: f64,
     /// class of the lookup about to start, when the start itself knows it
     cls_next: Option<u8>,
+    /// taken off the disk queue for the trackers (take_disk): kinds that bring next to nothing when looked up in the DHT
+    aside: VecDeque<([u8; 20], Option<SocketAddr>)>,
+    /// public trackers are in use
+    sifting: bool,
     /// hashes being looked up or fetched -> the node that showed them, kept for the retry
     org: HashMap<[u8; 20], SocketAddr>,
     /// failed a short while ago
@@ -726,9 +730,14 @@ fn pop_early(st: &mut State) -> Option<([u8; 20], SocketAddr, Ent)> {
     None
 }
 
+/// Hashes from the disk queue that were never tried or that others asked for: 0.7 and 0.3 metadata per 1000 packets
+/// against 2.7 of the other retries (exp/13), so the trackers check them, which costs no lookup.
+fn for_trackers(e: &Ent) -> bool { e.tries == 0 || e.dem > 0 }
+const ASIDE_CAP: usize = 5000;
+
 /// Takes up to n waiting hashes off the disk queue, best first; they are in work (S_LOOKUP) from here on.
 fn take_disk(st: &mut State, stats: &Stats, n: usize) -> Vec<([u8; 20], Option<SocketAddr>)> {
-    let mut v = vec![];
+    let mut v: Vec<_> = (0..n).map_while(|_| st.aside.pop_front()).collect();
     // stale copies are cheap to skip, but not without end under the lock
     for _ in 0..20 * n {
         if v.len() >= n { break; }
@@ -821,9 +830,15 @@ async fn rutracker_run(t: Arc<rutracker::Rt>, st: Arc<Mutex<State>>, stats: Arc<
     let mut tick = tokio::time::interval(Duration::from_secs_f64(1.0 / rate));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let slots = Arc::new(Semaphore::new(32));
-    let mut passes = 0;
+    let (mut passes, mut wait) = (0, Duration::from_secs(10));
     loop {
-        let Some((fresh, left)) = t.forums().await else { tokio::time::sleep(rutracker::BREAK).await; continue };
+        let Some((fresh, left)) = t.forums().await else {
+            eprintln!("rutracker: no list of forums, again in {} s", wait.as_secs());
+            tokio::time::sleep(wait).await;
+            wait = (2 * wait).min(rutracker::BREAK);
+            continue;
+        };
+        wait = Duration::from_secs(10);
         // everything was seen in this run: again in a day
         if fresh && passes > 0 { tokio::time::sleep(Duration::from_secs(86400)).await; }
         passes += 1;
@@ -1644,7 +1659,7 @@ async fn main() {
         lk_mode: match args.get("--lk-mode", "2").as_str() { "ab" => LK_AB, m => m.parse::<u8>().ok().filter(|m| *m < 4).expect("--lk-mode 0..3 or ab") }, arms: Default::default(),
         cls: HashMap::new(), yld: Default::default(),
         lk_enough: args.num("--lk-enough", "3"), junk: args.get("--junk", "1") == "1", known: None,
-        hot: vec![VecDeque::new(); HOT_PRIO], hot_on: args.get("--hot", "1") == "1", cls_next: None, org: HashMap::new(), recent: nodes::Recent::new(), early: VecDeque::new(),
+        hot: vec![VecDeque::new(); HOT_PRIO], hot_on: args.get("--hot", "1") == "1", cls_next: None, aside: VecDeque::new(), sifting: false, org: HashMap::new(), recent: nodes::Recent::new(), early: VecDeque::new(),
         fresh_n: 0, starts: 0, fills: 0, filler: Filler::default(), share: gp_max,
     }));
     // --filter URL: the collector's Bloom filter of infohashes it has (refetched every --filter-secs)
@@ -1941,6 +1956,7 @@ async fn main() {
     let mut trk = vec![];
     for a in args.get("--trackers", "").split(',').filter(|x| !x.is_empty()) {
         let t = tracker::Tracker::start(a.to_string(), ctx.peer_id).await.expect("tracker socket");
+        st.lock().unwrap().sifting = true;
         tokio::spawn(sift(t.clone(), st.clone(), stats.clone(), args.num::<f64>("--trk-rate", "3").clamp(0.1, 100.0), args.get("--trk-peers", "1")));
         trk.push(t);
     }
@@ -2157,7 +2173,7 @@ async fn main() {
                                 let gp = |s: &mut State, b: &mut Vec<(SocketAddr, Vec<u8>, bool)>| -> bool {
                                     if s.gp_out.is_empty() {
                                         // just started, no nodes known yet: a lookup would fail at once
-                                        if s.ids.len() < 200 && !s.queue.is_empty() { return false; }
+                                        if s.ids.is_empty() || s.ids.len() < 200 && !s.queue.is_empty() { return false; }
                                         if s.lookups.len() >= LK_MAX { return false; }
                                         // one start in --rf-every goes to the refresh cycle (due refreshes, then full re-lookups):
                                         // new hashes bring metadata, refreshes only keep peer counts fresh
@@ -2194,6 +2210,7 @@ async fn main() {
                                                     if !matches!(e.st, S_QUEUED | S_NONE) { put(s, &ih, e); stats.lk_stale.fetch_add(1, Relaxed); return true; }
                                                     e.st = S_LOOKUP;
                                                     put(s, &ih, e);
+                                                    if s.sifting && s.aside.len() < ASIDE_CAP && for_trackers(&e) { s.aside.push_back((ih, origin)); return true; }
                                                     // the refresh cycle is looking it up right now: its result counts
                                                     if s.lookups.contains_key(&ih) { return true; }
                                                     if e.tries > 0 && e.dem == 0 && origin.is_some() { s.cls_next = Some(9); }
@@ -2284,6 +2301,7 @@ async fn main() {
         // a refresh cut short: a full lookup in the next run
         for ih in &cut { if s.lookups[ih].kind == Kind::Refresh || s.lookups[ih].relk { s.relk.push(ih.to_vec()); } }
         for ih in cut { if let Some(mut e) = ent(&s, &ih).filter(|e| e.st == S_LOOKUP) { let p = e.qp as usize; enqueue(&mut s, &mut e, &ih, p, None); put(&mut s, &ih, e); } }
+        for (ih, o) in std::mem::take(&mut s.aside) { if let Some(mut e) = ent(&s, &ih).filter(|e| e.st == S_LOOKUP) { let p = e.qp as usize; enqueue(&mut s, &mut e, &ih, p, o); put(&mut s, &ih, e); } }
         { let mut q = metaq.lock().unwrap(); for (_, item) in running.lock().unwrap().drain() { q.push(30, item); } }
         s.lkq.save();
         for q in s.retry.iter_mut() { q.save(); }

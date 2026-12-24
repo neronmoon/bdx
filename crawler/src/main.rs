@@ -354,6 +354,11 @@ struct State {
     lk_enough: usize,
     /// made-up peers don't count toward lk_enough (junk.rs)
     junk: bool,
+    /// hashes a node has just sampled, by priority: hash, that node, when (--hot 0 turns it off)
+    hot: Vec<VecDeque<([u8; 20], SocketAddr, Instant)>>,
+    hot_on: bool,
+    /// class of the lookup about to start, when the start itself knows it
+    cls_next: Option<u8>,
     /// infohashes the collector already has (--filter): no lookup, no metadata
     known: Option<Arc<bloom::Bloom>>,
 }
@@ -606,11 +611,36 @@ fn sight(st: &mut State, stats: &Stats, ih: &[u8], src: &str, from: SocketAddr) 
     match e.st {
         S_NONE => enqueue(st, &mut e, &k, p, origin),
         // already queued: a second copy only for a priority twice as high (1, 2, 4, 8, 16), not for every new node
-        S_QUEUED if p >= (2 * e.qp as usize).max(1) => { enqueue(st, &mut e, &k, p, origin); stats.lk_bumped.fetch_add(1, Relaxed); }
+        // (the hot queue makes even that needless)
+        S_QUEUED if !st.hot_on && p >= (2 * e.qp as usize).max(1) => { enqueue(st, &mut e, &k, p, origin); stats.lk_bumped.fetch_add(1, Relaxed); }
         _ => {}
     }
     put(st, &k, e);
+    if src == "s" && st.hot_on && e.st == S_QUEUED {
+        // failed before: only when nothing untried is hot (they bring next to nothing even when seen again)
+        let q = &mut st.hot[if e.tries > 0 { 0 } else { p.min(HOT_PRIO - 1) }];
+        if q.len() >= HOT_CAP { q.pop_front(); }
+        q.push_back((k, from, Instant::now()));
+    }
     Some(k)
+}
+
+/// Nodes list only hashes announced to them lately, so a hash sampled a moment ago has live peers and that node knows them,
+/// while the disk queue is mostly swarms that have died since. Looked up first: highest priority, newest sighting.
+/// Nothing is lost when an entry falls out: the copy in the disk queue stays.
+const HOT_PRIO: usize = 8;
+const HOT_CAP: usize = 4096;
+const HOT_AGE: Duration = Duration::from_secs(120);
+
+fn pop_hot(st: &mut State) -> Option<([u8; 20], SocketAddr, Ent)> {
+    for p in (0..HOT_PRIO).rev() {
+        while let Some((ih, from, t)) = st.hot[p].pop_back() {
+            if t.elapsed() > HOT_AGE { st.hot[p].clear(); break; }
+            // looked up or fetched since then
+            if let Some(e) = ent(st, &ih).filter(|e| e.st == S_QUEUED) { return Some((ih, from, e)); }
+        }
+    }
+    None
 }
 
 /// A lookup found no peers or a metadata job failed: try again later (10 min, 1 h, 6 h, then daily).
@@ -641,7 +671,8 @@ fn due_retries(st: &mut State, stats: &Stats) {
             let mut e = ent(st, &ih).unwrap_or_default();
             // another number of tries: a stale copy, the hash was looked up on demand and failed again since
             if e.st == S_RETRY && e.tries == it[28].min(15) {
-                let p = prio(&e);
+                // with the hot queue a hash that failed comes up again when a node shows it again, not blindly
+                let p = if st.hot_on { 0 } else { prio(&e) };
                 enqueue(st, &mut e, &ih, p, None);
                 put(st, &ih, e);
                 stats.retry_run.fetch_add(1, Relaxed);
@@ -650,9 +681,9 @@ fn due_retries(st: &mut State, stats: &Stats) {
     }
 }
 
-/// kinds of lookups: never tried, tried before, someone asked for it, refresh cycle
-const CLASSES: usize = 4;
-const CLASS_NAMES: [&str; CLASSES] = ["new", "retry", "wanted", "relook"];
+/// kinds of lookups: never tried, tried before, someone asked for it, refresh cycle; from the hot queue: seen on 1, 2-3, 4+ nodes, tried before
+const CLASSES: usize = 8;
+const CLASS_NAMES: [&str; CLASSES] = ["new", "retry", "wanted", "relook", "hot1", "hot2", "hot4", "hot-retry"];
 /// columns of State::yld
 const Y_LK: usize = 0;
 const Y_PK: usize = 1;
@@ -684,7 +715,7 @@ fn start_full(st: &mut State, stats: &Stats, ih: [u8; 20], origin: Option<Socket
     let mut l = new_lookup(Kind::Full, origin);
     l.relk = relk;
     let e = ent(st, &ih).unwrap_or_default();
-    let c = if relk { 3 } else if e.dem > 0 { 2 } else if e.tries > 0 { 1 } else { 0 };
+    let c = if let Some(c) = st.cls_next.take() { c } else if relk { 3 } else if e.dem > 0 { 2 } else if e.tries > 0 { 1 } else { 0 };
     if st.cls.len() > 200_000 { st.cls.clear(); }
     st.cls.insert(ih, c);
     st.yld[c as usize][Y_LK] += 1;
@@ -1341,6 +1372,7 @@ async fn main() {
         rf_turn: false, rf_n: 0, rf_every: args.num::<u64>("--rf-every", "2").max(1), rf_div: args.num::<u64>("--refresh-div", "1").max(1), lk_early: args.get("--lk-early", "1") == "1",
         cls: HashMap::new(), yld: Default::default(),
         lk_enough: args.num("--lk-enough", "3"), junk: args.get("--junk", "1") == "1", known: None,
+        hot: vec![VecDeque::new(); HOT_PRIO], hot_on: args.get("--hot", "1") == "1", cls_next: None,
     }));
     // --filter URL: the collector's Bloom filter of infohashes it has (refetched every --filter-secs)
     let filter_url = args.get("--filter", "");
@@ -1796,7 +1828,14 @@ async fn main() {
                                             }
                                             false
                                         };
-                                        if !(s.rf_turn && maint(s)) {
+                                        if s.rf_turn && maint(s) {
+                                        } else if let Some((ih, from, mut e)) = pop_hot(s) {
+                                            e.st = S_LOOKUP;
+                                            put(s, &ih, e);
+                                            if s.lookups.contains_key(&ih) { return true; }
+                                            s.cls_next = Some(if e.tries > 0 { 7 } else { match e.mask.count_ones() { 0 | 1 => 4, 2 | 3 => 5, _ => 6 } });
+                                            start_full(s, &stats, ih, Some(from), &[], false);
+                                        } else {
                                             match s.lkq.pop() {
                                                 Some((p, item)) => {
                                                     let Some((ih, origin, _deferred, extra)) = dec_lk(&item) else { return true };

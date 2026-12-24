@@ -61,6 +61,7 @@ mod peer;
 mod store;
 mod segidx;
 mod pubr;
+mod tracker;
 mod trap;
 mod utp;
 mod wt;
@@ -724,6 +725,87 @@ fn pop_early(st: &mut State) -> Option<([u8; 20], SocketAddr, Ent)> {
     None
 }
 
+/// Takes up to n waiting hashes off the disk queue, best first; they are in work (S_LOOKUP) from here on.
+fn take_disk(st: &mut State, stats: &Stats, n: usize) -> Vec<([u8; 20], Option<SocketAddr>)> {
+    let mut v = vec![];
+    // stale copies are cheap to skip, but not without end under the lock
+    for _ in 0..20 * n {
+        if v.len() >= n { break; }
+        let Some((p, item)) = st.lkq.pop() else { break };
+        let Some((ih, origin, _, _)) = dec_lk(&item) else { continue };
+        let Some(mut e) = ent(st, &ih) else { continue };
+        if !e.cp || e.qp as usize != p { stats.lk_stale.fetch_add(1, Relaxed); continue; }
+        e.cp = false;
+        let ok = matches!(e.st, S_QUEUED | S_NONE);
+        if ok { e.st = S_LOOKUP; } else { stats.lk_stale.fetch_add(1, Relaxed); }
+        put(st, &ih, e);
+        if ok { v.push((ih, origin)); }
+    }
+    v
+}
+
+/// The trackers know no seeder: ask again in a day, sooner if a node shows the hash (it isn't marked as a recent failure).
+fn no_seeder(st: &mut State, ih: &[u8; 20], origin: Option<SocketAddr>) {
+    let Some(mut e) = ent(st, ih).filter(|e| e.st == S_LOOKUP) else { return };
+    e.tries = e.tries.saturating_add(1).min(15);
+    e.st = S_RETRY;
+    let lvl = RETRY_SECS.len() - 1;
+    let mut v = (now_s() + RETRY_SECS[lvl]).to_le_bytes().to_vec();
+    v.extend_from_slice(ih);
+    v.push(e.tries);
+    if let Some(o) = origin { put_addr(&mut v, &o); }
+    st.retry[lvl].push(v);
+    put(st, ih, e);
+}
+
+/// Sifts the disk queue through a public tracker, rate scrapes a second, and looks up what has seeders.
+/// ab: every second one gets its peers from the tracker instead of the DHT; 1: all of them; 0: none.
+async fn sift(t: Arc<tracker::Tracker>, st: Arc<Mutex<State>>, stats: Arc<Stats>, rate: f64, from_tracker: String) {
+    let mut tick = tokio::time::interval(Duration::from_secs_f64(1.0 / rate));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let busy = Arc::new(Semaphore::new(48));
+    loop {
+        tick.tick().await;
+        let permit = busy.clone().acquire_owned().await.unwrap();
+        let v = take_disk(&mut st.lock().unwrap(), &stats, tracker::BATCH);
+        if v.is_empty() { tokio::time::sleep(Duration::from_secs(1)).await; continue; }
+        let (t, st, stats, mode) = (t.clone(), st.clone(), stats.clone(), from_tracker.clone());
+        tokio::spawn(async move {
+            let r = t.scrape(&v.iter().map(|x| x.0).collect::<Vec<_>>()).await;
+            let _permit = permit;
+            let mut seeded = vec![];
+            {
+                let mut s = st.lock().unwrap();
+                match r {
+                    Some(r) => for ((ih, o), (seeds, leech)) in v.into_iter().zip(r) { if seeds > 0 || leech > 0 && mode != "0" { seeded.push((ih, o, seeds > 0)); } else { no_seeder(&mut s, &ih, o); } },
+                    // no answer: back where they were
+                    None => for (ih, o) in v { if let Some(mut e) = ent(&s, &ih).filter(|e| e.st == S_LOOKUP) { let p = prio(&e); enqueue(&mut s, &mut e, &ih, p, o); put(&mut s, &ih, e); } },
+                }
+            }
+            for (ih, o, seeds) in seeded {
+                let peers = if mode == "1" || !seeds || mode == "ab" && ih[17] & 1 == 1 { t.peers(&ih).await.unwrap_or_default() } else { vec![] };
+                let mut s = st.lock().unwrap();
+                let Some(mut e) = ent(&s, &ih).filter(|e| e.st == S_LOOKUP) else { continue };
+                if peers.is_empty() && !seeds {
+                    no_seeder(&mut s, &ih, o);
+                } else if peers.is_empty() {
+                    if s.lookups.contains_key(&ih) { continue; }
+                    s.cls_next = Some(10);
+                    start_full(&mut s, &stats, ih, o, &[], false);
+                } else {
+                    let k = if seeds { 11 } else { 12 };
+                    s.cls.insert(ih, k);
+                    for c in [Y_LK, Y_PEERS, Y_JOB] { s.yld[k as usize][c] += 1; }
+                    if let Some(o) = o { s.org.insert(ih, o); }
+                    e.st = S_META;
+                    put(&mut s, &ih, e);
+                    let _ = s.launch.send((ih, peers));
+                }
+            }
+        });
+    }
+}
+
 /// A lookup found no peers or a metadata job failed: try again later (10 min, 1 h, 6 h, then daily).
 fn fail(st: &mut State, stats: &Stats, ih: [u8; 20]) {
     let mut e = ent(st, &ih).unwrap_or_default();
@@ -768,8 +850,9 @@ fn due_retries(st: &mut State, stats: &Stats) {
 
 /// kinds of lookups: never tried, tried before, someone asked for it, refresh cycle; from the hot queue: seen on 1, 2-3, 4+ nodes, tried before
 /// not due yet but seen again; from the disk queue: tried before and the node that showed it is known
-const CLASSES: usize = 10;
-const CLASS_NAMES: [&str; CLASSES] = ["new", "retry", "wanted", "relook", "hot1", "hot2", "hot4", "hot-retry", "hot-early", "retry-node"];
+/// a tracker says it has seeders: peers from the DHT, peers from the tracker (its packets are not counted); only leechers
+const CLASSES: usize = 13;
+const CLASS_NAMES: [&str; CLASSES] = ["new", "retry", "wanted", "relook", "hot1", "hot2", "hot4", "hot-retry", "hot-early", "retry-node", "trk-dht", "trk-peers", "trk-leech"];
 /// columns of State::yld
 const Y_LK: usize = 0;
 const Y_PK: usize = 1;
@@ -1790,8 +1873,18 @@ async fn main() {
         let _ = &sem;
     }
 
+    // --trackers HOST:PORT,...: which hashes of the disk queue have seeders. Each tracker gets its own part of the queue
+    // and --trk-rate scrapes a second
+    let mut trk = vec![];
+    for a in args.get("--trackers", "").split(',').filter(|x| !x.is_empty()) {
+        let t = tracker::Tracker::start(a.to_string(), ctx.peer_id).await.expect("tracker socket");
+        tokio::spawn(sift(t.clone(), st.clone(), stats.clone(), args.num::<f64>("--trk-rate", "3").clamp(0.1, 100.0), args.get("--trk-peers", "1")));
+        trk.push(t);
+    }
+
     // metrics + pending cleanup
     {
+        let trk = trk.clone();
         let (st, stats, meta_out, nodes_path, ctx, trap, metaq, due_path) = (st.clone(), stats.clone(), meta_out.clone(), nodes_path.clone(), ctx.clone(), trap.clone(), metaq.clone(), due_path.clone());
         tokio::spawn(async move {
             let t0 = Instant::now();
@@ -1844,6 +1937,7 @@ async fn main() {
                         let y: Vec<String> = (0..CLASSES).map(|c| { let [l, p, q, j, m] = x.yld[c];
                             format!("{} lk={l} pk={p} peers={q} jobs={j} meta={m} ({:.1}/1000pk)", CLASS_NAMES[c], 1000.0 * m as f64 / p.max(1) as f64) }).collect();
                         eprintln!("yield: {} | sampled={} new={}", y.join(" | "), stats.samples.load(Relaxed), stats.new_ih.load(Relaxed));
+                        for t in &trk { eprintln!("tracker {}", t.report()); }
                         if x.lk_mode == LK_AB {
                             let v: Vec<String> = (0..4).map(|i| { let ([l, p, w, n, m], d) = (x.arms[i], ctx.stats.arm_dials[i].load(Relaxed)); let k = |a: u64, b: u64| a as f64 / b.max(1) as f64;
                                 format!("{i} lk={l} pk/lk={:.1} with peers={:.0}% peers/lk={:.1} dials={d} meta={m} ({:.1}/1000pk {:.1}/1000dials {:.1}/1000lk)", k(p, l), 100.0 * k(w, l), k(n, l), 1000.0 * k(m, p), 1000.0 * k(m, d), 1000.0 * k(m, l)) }).collect();

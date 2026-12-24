@@ -199,7 +199,8 @@ fn dec_job(b: &[u8]) -> Option<([u8; 20], Vec<SocketAddr>)> {
 fn ok_lk(b: &[u8]) -> bool { dec_lk(b).is_some_and(|(_, o, d, ex)| b.len() == 22 + o.iter().map(addr_len).sum::<usize>() + ex.iter().map(|(_, a)| 20 + addr_len(a)).sum::<usize>() && b[20] <= 3 && !d) }
 fn ok_job(b: &[u8]) -> bool { b.len() > 20 && dec_job(b).is_some() }
 fn ok_due(b: &[u8]) -> bool { b.get(..8).is_some_and(|t| (1_700_000_000..now_s() + 30 * 86400).contains(&u64::from_le_bytes(t.try_into().unwrap()))) }
-fn ok_retry(b: &[u8]) -> bool { b.len() == 29 && ok_due(b) }
+/// due time, hash, tries, then maybe the node that showed the hash
+fn ok_retry(b: &[u8]) -> bool { ok_due(b) && (b.len() == 29 || b.len() > 29 && { let mut i = 29; get_addr(b, &mut i).is_some() && i == b.len() }) }
 fn ok_refresh(b: &[u8]) -> bool {
     if b.len() < 37 || !ok_due(b) { return false; }
     let mut i = 37;
@@ -387,6 +388,12 @@ struct State {
     share: f64,
     /// class of the lookup about to start, when the start itself knows it
     cls_next: Option<u8>,
+    /// hashes being looked up or fetched -> the node that showed them, kept for the retry
+    org: HashMap<[u8; 20], SocketAddr>,
+    /// failed a short while ago
+    recent: nodes::Recent,
+    /// shown again by a node before their retry is due
+    early: VecDeque<([u8; 20], SocketAddr, Instant)>,
     /// infohashes the collector already has (--filter): no lookup, no metadata
     known: Option<Arc<bloom::Bloom>>,
 }
@@ -650,6 +657,9 @@ fn sight(st: &mut State, stats: &Stats, ih: &[u8], src: &str, from: SocketAddr) 
         if q.len() >= HOT_CAP { q.pop_front(); }
         q.push_back((k, from, Instant::now()));
         if e.tries == 0 { st.fresh_n += 1; }
+    } else if src == "s" && st.hot_on && e.st == S_RETRY && !st.recent.has(&k) {
+        if st.early.len() >= HOT_CAP { st.early.pop_front(); }
+        st.early.push_back((k, from, Instant::now()));
     }
     Some(k)
 }
@@ -703,16 +713,30 @@ fn pop_hot(st: &mut State, prios: std::ops::Range<usize>) -> Option<([u8; 20], S
     None
 }
 
+/// A hash whose retry isn't due (up to a day), but a node has just shown it again: it is alive there now.
+/// Its record in the retry queue goes stale and is skipped, the number of tries won't match.
+fn pop_early(st: &mut State) -> Option<([u8; 20], SocketAddr, Ent)> {
+    while let Some((ih, from, t)) = st.early.pop_back() {
+        if t.elapsed() > HOT_AGE { st.early.clear(); break; }
+        if st.recent.has(&ih) { continue; }
+        if let Some(e) = ent(st, &ih).filter(|e| e.st == S_RETRY) { return Some((ih, from, e)); }
+    }
+    None
+}
+
 /// A lookup found no peers or a metadata job failed: try again later (10 min, 1 h, 6 h, then daily).
 fn fail(st: &mut State, stats: &Stats, ih: [u8; 20]) {
     let mut e = ent(st, &ih).unwrap_or_default();
-    if e.st == S_DONE || e.st == S_RETRY { return; }
+    if e.st == S_DONE || e.st == S_RETRY { st.org.remove(&ih); return; }
     let lvl = (e.tries as usize).min(RETRY_SECS.len() - 1);
     e.tries = e.tries.saturating_add(1);
     e.st = S_RETRY;
     let mut v = (now_s() + RETRY_SECS[lvl]).to_le_bytes().to_vec();
     v.extend_from_slice(&ih);
     v.push(e.tries);
+    // the node that showed the hash: asking it first is half the packets of a search from scratch
+    if let Some(o) = st.org.remove(&ih) { put_addr(&mut v, &o); }
+    st.recent.add(&ih);
     st.retry[lvl].push(v);
     put(st, &ih, e);
     stats.retry_sched.fetch_add(1, Relaxed);
@@ -733,7 +757,8 @@ fn due_retries(st: &mut State, stats: &Stats) {
             if e.st == S_RETRY && e.tries == it[28].min(15) {
                 // with the hot queue a hash that failed comes up again when a node shows it again, not blindly
                 let p = if st.hot_on { 0 } else { prio(&e) };
-                enqueue(st, &mut e, &ih, p, None);
+                let mut i = 29;
+                enqueue(st, &mut e, &ih, p, get_addr(&it, &mut i));
                 put(st, &ih, e);
                 stats.retry_run.fetch_add(1, Relaxed);
             }
@@ -742,8 +767,9 @@ fn due_retries(st: &mut State, stats: &Stats) {
 }
 
 /// kinds of lookups: never tried, tried before, someone asked for it, refresh cycle; from the hot queue: seen on 1, 2-3, 4+ nodes, tried before
-const CLASSES: usize = 8;
-const CLASS_NAMES: [&str; CLASSES] = ["new", "retry", "wanted", "relook", "hot1", "hot2", "hot4", "hot-retry"];
+/// not due yet but seen again; from the disk queue: tried before and the node that showed it is known
+const CLASSES: usize = 10;
+const CLASS_NAMES: [&str; CLASSES] = ["new", "retry", "wanted", "relook", "hot1", "hot2", "hot4", "hot-retry", "hot-early", "retry-node"];
 /// columns of State::yld
 const Y_LK: usize = 0;
 const Y_PK: usize = 1;
@@ -785,7 +811,8 @@ fn start_full(st: &mut State, stats: &Stats, ih: [u8; 20], origin: Option<Socket
     c.sort_by_key(|(i, _)| xor(i, &ih));
     c.dedup_by_key(|(_, a)| *a);
     l.cand = c;
-    if let Some(o) = origin { l.asked.insert(o); l.infl.push((o, now)); l.pk += 1; st.gp_out.push_back((ih, o)); }
+    if st.org.len() > 200_000 { st.org.clear(); }
+    if let Some(o) = origin { st.org.insert(ih, o); l.asked.insert(o); l.infl.push((o, now)); l.pk += 1; st.gp_out.push_back((ih, o)); }
     let alone = origin.is_some() && lk_mode(st, &ih) >= 2;
     st.lookups.insert(ih, l);
     st.timers.push(Reverse((now + LK_DEADLINE + Q_TIMEOUT, ih, T_FINAL)));
@@ -1471,7 +1498,7 @@ async fn main() {
         lk_mode: match args.get("--lk-mode", "2").as_str() { "ab" => LK_AB, m => m.parse::<u8>().ok().filter(|m| *m < 4).expect("--lk-mode 0..3 or ab") }, arms: Default::default(),
         cls: HashMap::new(), yld: Default::default(),
         lk_enough: args.num("--lk-enough", "3"), junk: args.get("--junk", "1") == "1", known: None,
-        hot: vec![VecDeque::new(); HOT_PRIO], hot_on: args.get("--hot", "1") == "1", cls_next: None,
+        hot: vec![VecDeque::new(); HOT_PRIO], hot_on: args.get("--hot", "1") == "1", cls_next: None, org: HashMap::new(), recent: nodes::Recent::new(), early: VecDeque::new(),
         fresh_n: 0, starts: 0, fills: 0, filler: Filler::default(), share: gp_max,
     }));
     // --filter URL: the collector's Bloom filter of infohashes it has (refetched every --filter-secs)
@@ -1579,6 +1606,7 @@ async fn main() {
                 if e.st == S_DONE || STOPPING.load(Relaxed) { return false; }
                 e.st = S_DONE;
                 put(&mut s, &ih, e);
+                s.org.remove(&ih);
                 if let Some(c) = s.cls.remove(&ih) { s.yld[c as usize][Y_META] += 1; s.arms[(ih[19] & 3) as usize][4] += 1; }
             }
             stats.meta_ok.fetch_add(1, Relaxed);
@@ -1937,7 +1965,7 @@ async fn main() {
                                     tunes += 1;
                                     if tunes % 10 == 0 {
                                         let y = |c: &[usize]| c.iter().fold((0, 0), |a, c| (a.0 + s.yld[*c][Y_PK], a.1 + s.yld[*c][Y_META]));
-                                        let tot = [y(&[7]), y(&[0, 1, 2])];
+                                        let tot = [y(&[7, 8]), y(&[0, 1, 2, 9])];
                                         s.filler.update(tot);
                                         s.requery.fade();
                                     }
@@ -1979,12 +2007,13 @@ async fn main() {
                                         if s.rf_turn && maint(s) {
                                         } else if let Some((ih, from, mut e)) = { s.starts += 1; pop_hot(s, 1..HOT_PRIO) }.or_else(|| {
                                             s.fills += 1;
-                                            if rand::random::<f64>() < s.filler.disk() && s.lkq.len() > 0 { None } else { pop_hot(s, 0..1) }
+                                            if rand::random::<f64>() < s.filler.disk() && s.lkq.len() > 0 { None } else { pop_hot(s, 0..1).or_else(|| pop_early(s)) }
                                         }) {
+                                            let early = e.st == S_RETRY;
                                             e.st = S_LOOKUP;
                                             put(s, &ih, e);
                                             if s.lookups.contains_key(&ih) { return true; }
-                                            s.cls_next = Some(if e.tries > 0 { 7 } else { match e.mask.count_ones() { 0 | 1 => 4, 2 | 3 => 5, _ => 6 } });
+                                            s.cls_next = Some(if early { 8 } else if e.tries > 0 { 7 } else { match e.mask.count_ones() { 0 | 1 => 4, 2 | 3 => 5, _ => 6 } });
                                             start_full(s, &stats, ih, Some(from), &[], false);
                                         } else {
                                             match s.lkq.pop() {
@@ -2000,6 +2029,7 @@ async fn main() {
                                                     put(s, &ih, e);
                                                     // the refresh cycle is looking it up right now: its result counts
                                                     if s.lookups.contains_key(&ih) { return true; }
+                                                    if e.tries > 0 && e.dem == 0 && origin.is_some() { s.cls_next = Some(9); }
                                                     start_full(s, &stats, ih, origin, &extra, false);
                                                 }
                                                 None => { if s.rf_every == 0 || !maint(s) { return false; } }

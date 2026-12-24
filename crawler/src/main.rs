@@ -109,13 +109,14 @@ const S_RETRY: u8 = 5;
 
 /// What we know about one infohash, packed in 32 bits: which nodes showed it (a bit per IP hash,
 /// popcount ~ distinct nodes), state, failed attempts, demand (incoming get_peers seen), refresh cycle flag,
-/// qp: the lookup queue bucket that holds its valid copy (while st is S_QUEUED).
+/// cp: its one copy waits in the lookup queue on disk, in bucket qp (whatever st is: a hash looked up from the hot queue
+/// leaves its copy there, and going back to S_QUEUED needs no new one).
 #[derive(Default, Clone, Copy)]
-struct Ent { mask: u32, st: u8, tries: u8, dem: u8, rf: bool, qp: u8 }
+struct Ent { mask: u32, st: u8, tries: u8, dem: u8, rf: bool, qp: u8, cp: bool }
 
 impl Ent {
-    fn pack(&self) -> u32 { (self.mask & 0xffff) | (self.st as u32 & 7) << 16 | (self.tries.min(15) as u32) << 19 | (self.dem.min(3) as u32) << 23 | (self.rf as u32) << 25 | (self.qp as u32 & 31) << 26 }
-    fn unpack(v: u32) -> Ent { Ent { mask: v & 0xffff, st: ((v >> 16) & 7) as u8, tries: ((v >> 19) & 15) as u8, dem: ((v >> 23) & 3) as u8, rf: (v >> 25) & 1 == 1, qp: ((v >> 26) & 31) as u8 } }
+    fn pack(&self) -> u32 { (self.mask & 0xffff) | (self.st as u32 & 7) << 16 | (self.tries.min(15) as u32) << 19 | (self.dem.min(3) as u32) << 23 | (self.rf as u32) << 25 | (self.qp as u32 & 31) << 26 | (self.cp as u32) << 31 }
+    fn unpack(v: u32) -> Ent { Ent { mask: v & 0xffff, st: ((v >> 16) & 7) as u8, tries: ((v >> 19) & 15) as u8, dem: ((v >> 23) & 3) as u8, rf: (v >> 25) & 1 == 1, qp: ((v >> 26) & 31) as u8, cp: v >> 31 == 1 } }
 }
 
 fn ent(st: &State, ih: &[u8; 20]) -> Option<Ent> { st.tr.get(store::key(ih)).map(Ent::unpack) }
@@ -213,7 +214,8 @@ fn restore(st: &mut State, metaq: &mut store::DiskPq, snap: bool) {
     let t = Instant::now();
     let State { tr, lkq, retry, refresh, relk, .. } = st;
     // work that was in flight at the stop is in the queues again; jobs are claimed below
-    if snap { tr.each_mut(|v| { let mut e = Ent::unpack(*v); if matches!(e.st, S_LOOKUP | S_META) { e.st = S_NONE; *v = e.pack(); } }); }
+    // (a snapshot from before the cp bit: a queued hash has its copy)
+    if snap { tr.each_mut(|v| { let mut e = Ent::unpack(*v); if e.st == S_QUEUED { e.cp = true; } if matches!(e.st, S_LOOKUP | S_META) { e.st = S_NONE; } *v = e.pack(); }); }
     let mut claim = |ih: &[u8], f: &dyn Fn(&mut Ent) -> bool| -> bool {
         let k = store::key(ih.try_into().unwrap());
         let mut e = tr.get(k).map(Ent::unpack).unwrap_or_default();
@@ -227,7 +229,7 @@ fn restore(st: &mut State, metaq: &mut store::DiskPq, snap: bool) {
     for p in (0..31).rev().chain([31]) { gm += metaq.compact(p, |it| claim(&it[..20], &|e| free(e, S_META))); }
     if snap { eprintln!("dedup metadata: {} of {} items kept; other queues as saved, {:.1}s", gm.kept, gm.total, t.elapsed().as_secs_f64()); return; }
     let mut look = |claim: &mut dyn FnMut(&[u8], &dyn Fn(&mut Ent) -> bool) -> bool, r: std::ops::Range<usize>| for p in r.rev() {
-        gl += lkq.compact(p, |it| claim(&it[..20], &|e| { let ok = free(e, S_QUEUED); if ok { e.qp = p as u8; } ok }));
+        gl += lkq.compact(p, |it| claim(&it[..20], &|e| { let ok = free(e, S_QUEUED); if ok { e.qp = p as u8; e.cp = true; } ok }));
     };
     look(&mut claim, 8..store::NPRIO);
     for q in retry.iter_mut().rev() { gr += q.compact(|it| claim(&it[8..28], &|e| { let ok = free(e, S_RETRY); if ok { e.tries = it[28].min(15); } ok })); }
@@ -241,9 +243,11 @@ fn restore(st: &mut State, metaq: &mut store::DiskPq, snap: bool) {
     eprintln!("dedup queues: {:.1}s", t.elapsed().as_secs_f64());
 }
 
-/// Queues a lookup: the copy in bucket p is now the valid one, a copy in another bucket is skipped when it comes up.
+/// Queues a lookup. A hash has one copy on disk at most: if it is there already, only the state changes.
 fn enqueue(st: &mut State, e: &mut Ent, ih: &[u8; 20], p: usize, origin: Option<SocketAddr>) {
     e.st = S_QUEUED;
+    if e.cp { return; }
+    e.cp = true;
     e.qp = p as u8;
     st.lkq.push(p, enc_lk(ih, origin, false, &[]));
 }
@@ -342,6 +346,7 @@ struct State {
     live: BufWriter<std::fs::File>,
     rf_turn: bool,
     rf_n: u64,
+    /// one lookup start in this many goes to the refresh cycle (peer counts in the liveness log); 0: no cycle at all
     rf_every: u64,
     /// divides refresh delays (tests only)
     rf_div: u64,
@@ -612,7 +617,7 @@ fn sight(st: &mut State, stats: &Stats, ih: &[u8], src: &str, from: SocketAddr) 
         S_NONE => enqueue(st, &mut e, &k, p, origin),
         // already queued: a second copy only for a priority twice as high (1, 2, 4, 8, 16), not for every new node
         // (the hot queue makes even that needless)
-        S_QUEUED if !st.hot_on && p >= (2 * e.qp as usize).max(1) => { enqueue(st, &mut e, &k, p, origin); stats.lk_bumped.fetch_add(1, Relaxed); }
+        S_QUEUED if !st.hot_on && p >= (2 * e.qp as usize).max(1) => { e.cp = false; enqueue(st, &mut e, &k, p, origin); stats.lk_bumped.fetch_add(1, Relaxed); }
         _ => {}
     }
     put(st, &k, e);
@@ -787,6 +792,7 @@ fn step(st: &mut State, stats: &Stats, ih: [u8; 20]) {
 
 /// Puts a swarm on the refresh cycle: class by demand and size, nodes to ask next time.
 fn schedule_refresh(st: &mut State, stats: &Stats, ih: &[u8; 20], e: &mut Ent, np: usize, t_full: u64, addrs: &[SocketAddr]) {
+    if st.rf_every == 0 { return; }
     let c = if addrs.is_empty() || np == 0 { 3 } else if e.dem > 0 { 0 } else if np >= 20 { 1 } else { 2 };
     let mut v = (now_s() + REFRESH_SECS[c] / st.rf_div).to_le_bytes().to_vec();
     v.extend_from_slice(ih);
@@ -1369,7 +1375,7 @@ async fn main() {
         refresh: (0..REFRESH_SECS.len()).map(|i| store::DiskFifo::open(&qdir.join(format!("refresh{i}")), MEM_REFRESH, store::Order::Fifo, ok_refresh)).collect(),
         relk: store::DiskFifo::open(&qdir.join("relookup"), MEM_REFRESH, store::Order::Fifo, |b| b.len() == 20),
         live: hashlog::append(&live_path, hashlog::LIVE).expect("open live"),
-        rf_turn: false, rf_n: 0, rf_every: args.num::<u64>("--rf-every", "2").max(1), rf_div: args.num::<u64>("--refresh-div", "1").max(1), lk_early: args.get("--lk-early", "1") == "1",
+        rf_turn: false, rf_n: 0, rf_every: args.num::<u64>("--rf-every", "0"), rf_div: args.num::<u64>("--refresh-div", "1").max(1), lk_early: args.get("--lk-early", "1") == "1",
         cls: HashMap::new(), yld: Default::default(),
         lk_enough: args.num("--lk-enough", "3"), junk: args.get("--junk", "1") == "1", known: None,
         hot: vec![VecDeque::new(); HOT_PRIO], hot_on: args.get("--hot", "1") == "1", cls_next: None,
@@ -1819,7 +1825,7 @@ async fn main() {
                                         // one start in --rf-every goes to the refresh cycle (due refreshes, then full re-lookups):
                                         // new hashes bring metadata, refreshes only keep peer counts fresh
                                         s.rf_n = s.rf_n.wrapping_add(1);
-                                        s.rf_turn = s.rf_n % s.rf_every == 0;
+                                        s.rf_turn = s.rf_every > 0 && s.rf_n % s.rf_every == 0;
                                         let maint = |s: &mut State| -> bool {
                                             if let Some(it) = pop_refresh(s) { start_refresh(s, &stats, &it); return true; }
                                             if let Some(it) = s.relk.pop() {
@@ -1841,14 +1847,17 @@ async fn main() {
                                                     let Some((ih, origin, _deferred, extra)) = dec_lk(&item) else { return true };
                                                     let Some(mut e) = ent(s, &ih) else { return true };
                                                     // dedup: only the copy in the bucket the map names is valid
-                                                    if e.st != S_QUEUED || e.qp as usize != p { stats.lk_stale.fetch_add(1, Relaxed); return true; }
+                                                    if !e.cp || e.qp as usize != p { stats.lk_stale.fetch_add(1, Relaxed); return true; }
+                                                    e.cp = false;
+                                                    // fetched, in work or waiting for a retry: the copy is used up
+                                                    if !matches!(e.st, S_QUEUED | S_NONE) { put(s, &ih, e); stats.lk_stale.fetch_add(1, Relaxed); return true; }
                                                     e.st = S_LOOKUP;
                                                     put(s, &ih, e);
                                                     // the refresh cycle is looking it up right now: its result counts
                                                     if s.lookups.contains_key(&ih) { return true; }
                                                     start_full(s, &stats, ih, origin, &extra, false);
                                                 }
-                                                None => { if !maint(s) { return false; } }
+                                                None => { if s.rf_every == 0 || !maint(s) { return false; } }
                                             }
                                         }
                                         if s.gp_out.is_empty() { return true; }

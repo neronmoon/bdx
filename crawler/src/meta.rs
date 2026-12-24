@@ -40,9 +40,22 @@ pub struct Got {
     /// (peer, BEP 11 flags) from ut_pex
     pub pex: Vec<(SocketAddr, u8)>,
     pub peer_hp: bool,
+    /// the peer had answered with its extensions when the session ended
+    pub asked: bool,
+    /// the peer closed the connection (otherwise it went silent)
+    pub closed: bool,
 }
 
+impl Got {
+    pub fn none(fail: Option<Fail>) -> Got { Got { info: None, fail, pex: vec![], peer_hp: false, asked: false, closed: false } }
+}
+
+#[derive(Clone)]
 pub struct Opts {
+    /// our extension handshake goes out right behind the BitTorrent handshake, not after the peer's answer
+    pub early: bool,
+    /// say that we have no pieces (BEP 6) and are interested, as a downloading client does
+    pub fast: bool,
     /// a peer silent for this long after the handshake is dropped
     pub idle: Duration,
     /// after metadata failed, how long to keep waiting for a PEX message
@@ -80,16 +93,33 @@ async fn send_ext<S: Io>(s: &mut S, ext: u8, payload: &[u8]) -> Option<()> {
 
 /// BitTorrent handshake only; true if the peer answered for the same infohash.
 pub async fn handshake<S: Io>(s: &mut S, ih: &[u8; 20], peer_id: &[u8; 20], deadline: Instant) -> Option<[u8; 8]> {
+    handshake_with(s, ih, peer_id, deadline, false, false).await.map(|r| r.0)
+}
+
+/// The same with the options of Opts; also returns the peer's id.
+pub async fn handshake_with<S: Io>(s: &mut S, ih: &[u8; 20], peer_id: &[u8; 20], deadline: Instant, early: bool, fast: bool) -> Option<([u8; 8], [u8; 20])> {
     let mut hs = vec![19u8];
     hs.extend_from_slice(b"BitTorrent protocol");
-    hs.extend_from_slice(&[0, 0, 0, 0, 0, 0x10, 0, 0]);
+    hs.extend_from_slice(&[0, 0, 0, 0, 0, 0x10, 0, if fast { 4 } else { 0 }]);
     hs.extend_from_slice(ih);
     hs.extend_from_slice(peer_id);
+    if early { hs.extend_from_slice(&opening(fast, true)); }
     tokio::time::timeout_at(deadline, s.write_all(&hs)).await.ok()?.ok()?;
     let mut r = [0u8; 68];
     tokio::time::timeout_at(deadline, s.read_exact(&mut r)).await.ok()?.ok()?;
     if r[0] != 19 || &r[28..48] != ih { return None; }
-    Some(r[20..28].try_into().unwrap())
+    Some((r[20..28].try_into().unwrap(), r[48..68].try_into().unwrap()))
+}
+
+/// What we send after the handshake: have-none (only when both sides support it), the extension handshake, interested.
+fn opening(fast: bool, peer_fast: bool) -> Vec<u8> {
+    let mut m = vec![];
+    if fast && peer_fast { m.extend_from_slice(&[0, 0, 0, 1, 15]); }
+    m.extend_from_slice(&((EXT_HS.len() + 2) as u32).to_be_bytes());
+    m.extend_from_slice(&[20, 0]);
+    m.extend_from_slice(EXT_HS);
+    if fast { m.extend_from_slice(&[0, 0, 0, 1, 2]); }
+    m
 }
 
 fn compact4(b: &[u8]) -> impl Iterator<Item = SocketAddr> + '_ {
@@ -129,18 +159,17 @@ fn hp_parse(p: &[u8]) -> Option<(u8, SocketAddr, u32)> {
 
 pub async fn session<S: Io>(mut s: S, ih: [u8; 20], peer_id: [u8; 20], deadline: Instant, o: &Opts,
                             hp_tx: Option<mpsc::UnboundedSender<HpEv>>) -> Got {
-    let Some(reserved) = handshake(&mut s, &ih, &peer_id, deadline).await else {
-        return Got { info: None, fail: Some(Fail::Handshake), pex: vec![], peer_hp: false };
-    };
+    // have-none may only be sent to a peer that supports it, which we don't know yet when sending early
+    let Some((reserved, _)) = handshake_with(&mut s, &ih, &peer_id, deadline, o.early && !o.fast, o.fast).await else { return Got::none(Some(Fail::Handshake)) };
     session_after(s, ih, reserved, deadline, o, hp_tx).await
 }
 
 /// The rest of a session once both BitTorrent handshakes are done (outgoing or trapped incoming).
 pub async fn session_after<S: Io>(mut s: S, ih: [u8; 20], reserved: [u8; 8], deadline: Instant, o: &Opts,
                                   hp_tx: Option<mpsc::UnboundedSender<HpEv>>) -> Got {
-    let mut g = Got { info: None, fail: None, pex: vec![], peer_hp: false };
+    let mut g = Got::none(None);
     if reserved[5] & 0x10 == 0 { g.fail = Some(Fail::NoExt); return g; }
-    if send_ext(&mut s, 0, EXT_HS).await.is_none() { g.fail = Some(Fail::Bad); return g; }
+    if (!o.early || o.fast) && s.write_all(&opening(o.fast, reserved[7] & 4 != 0)).await.is_err() { g.fail = Some(Fail::Timeout); g.closed = true; return g; }
 
     let mut pieces: Vec<Option<Vec<u8>>> = vec![];
     let mut size = 0usize;
@@ -152,13 +181,14 @@ pub async fn session_after<S: Io>(mut s: S, ih: [u8; 20], reserved: [u8; 8], dea
         // with metadata in hand, the holepunch linger may outlive the job deadline (the job waits for it)
         let dl = match linger_until { Some(l) if g.info.is_some() => l, Some(l) => l.min(deadline), None => deadline.min(Instant::now() + o.idle) };
         let Some(m) = read_msg(&mut s, dl).await else {
-            if g.info.is_none() && g.fail.is_none() { g.fail = Some(Fail::Timeout); }
+            if g.info.is_none() && g.fail.is_none() { g.fail = Some(Fail::Timeout); g.closed = Instant::now() + Duration::from_millis(20) < dl; }
             return g;
         };
         if std::env::var_os("BDX_DEBUG").is_some() { eprintln!("msg id={} sub={:?} len={}", m[0], m.get(1), m.len()); }
         if m[0] != 20 || m.len() < 2 { continue; }
         if m[1] == 0 {
             let Some(d) = decode(&m[2..]) else { g.fail = Some(Fail::Bad); return g };
+            g.asked = true;
             let mm = d.get(b"m");
             their_hp = mm.and_then(|x| x.get(b"ut_holepunch")).and_then(|x| x.int()).unwrap_or(0).clamp(0, 255) as u8;
             g.peer_hp = their_hp > 0;

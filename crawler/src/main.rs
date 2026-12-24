@@ -1034,7 +1034,7 @@ fn handle(st: &mut State, stats: &Stats, id: &[u8; 20], from: SocketAddr, msg: &
                                 }
                             }
                             let enough = st.lk_enough > 0 && l.peers.len() >= st.lk_enough && (!st.junk || junk::useful(&l.peers) >= st.lk_enough);
-                            let early = st.lk_early && l.origin == Some(from) && !peers.is_empty();
+                            let early = st.lk_early && l.origin == Some(from) && !peers.is_empty() && (!st.junk || junk::useful(&l.peers) > 0);
                             if l.kind == Kind::Full && mode == 1 && (enough || early || l.stop) {
                                 l.stop = true;
                                 if l.infl.is_empty() { finish(st, stats, ih); }
@@ -1130,7 +1130,7 @@ async fn make_ctx(a: &Args, allow_local: bool) -> Arc<peer::Ctx> {
     let wt_url = a.get("--wt", "");
     let wt = if wt_url.is_empty() { None } else { Some(wt::Wt::start(wt_url, peer_id, a.get("--wt-local", "0") == "1")) };
     Arc::new(peer::Ctx {
-        peer_id, utp, utp_mode, allow_local, wt,
+        peer_id, utp, utp_mode, allow_local, wt, net_ab: a.num("--net-ab", "0"),
         wt_sample: a.num("--wt-sample", if allow_local { "1" } else { "0.05" }),
         wt_offers: a.num("--wt-offers", "3"),
         pex: a.get("--pex", "0") == "1",
@@ -1142,6 +1142,7 @@ async fn make_ctx(a: &Args, allow_local: bool) -> Arc<peer::Ctx> {
         junk: a.get("--junk", "1") == "1",
         hp_sample: a.num("--hp", "0"),
         opts: meta::Opts {
+            early: a.get("--early", "0") == "1", fast: a.get("--fast", "0") == "1",
             idle: Duration::from_millis(a.num("--idle-ms", "6000")),
             pex_wait: Duration::from_millis(a.num("--pex-wait-ms", "1500")),
             hp_targets: a.num("--hp-targets", "4"),
@@ -1167,7 +1168,7 @@ fn init_v6(a: &Args) {
 
 fn trap_opts(_a: &Args) -> meta::Opts {
     // nothing uses PEX from incoming peers: release the slot as soon as a peer has no metadata
-    meta::Opts { idle: Duration::from_secs(10), pex_wait: Duration::from_millis(0), hp_targets: 0, hp_wait: Duration::from_millis(0) }
+    meta::Opts { early: false, fast: false, idle: Duration::from_secs(10), pex_wait: Duration::from_millis(0), hp_targets: 0, hp_wait: Duration::from_millis(0) }
 }
 
 /// True for an empty or missing file too.
@@ -1640,8 +1641,10 @@ async fn main() {
 
     // who showed hashes in earlier runs, and when each may be asked again
     let due_path = qdir.join("sample-due.bin").to_string_lossy().to_string();
+    let seen_path = qdir.join("seen.bin").to_string_lossy().to_string();
     {
         let mut s = st.lock().unwrap();
+        if s.seen.load(&seen_path) { eprintln!("loaded the addresses met before from {seen_path}"); }
         let v = s.requery.load(&due_path);
         eprintln!("loaded {} nodes to ask again from {due_path}", v.len()); // they count as met
         for a in v { s.seen.insert(a); }
@@ -1812,11 +1815,20 @@ async fn main() {
                                 format!("{i} lk={l} pk/lk={:.1} with peers={:.0}% peers/lk={:.1} dials={d} meta={m} ({:.1}/1000pk {:.1}/1000dials {:.1}/1000lk)", k(p, l), 100.0 * k(w, l), k(n, l), 1000.0 * k(m, p), 1000.0 * k(m, d), 1000.0 * k(m, l)) }).collect();
                             eprintln!("ab: {}", v.join(" | "));
                         }
+                        if ctx.net_ab > 0 {
+                            let mut c: Vec<(String, [u64; 4])> = junk::CLIENTS.lock().unwrap().iter().map(|(k, v)| (k.clone(), *v)).collect();
+                            c.sort_by_key(|x| Reverse(x.1.iter().sum::<u64>()));
+                            eprintln!("clients (ok/closed/silent/other): {}", c.iter().take(30).map(|(k, v)| format!("{k} {}/{}/{}/{}", v[0], v[1], v[2], v[3])).collect::<Vec<_>>().join(" | "));
+                            for (i, way) in peer::NET_WAYS[(ctx.net_ab as usize - 1).min(1)].iter().enumerate() {
+                                let v: Vec<u64> = ctx.stats.net[i].iter().map(|x| x.load(Relaxed)).collect();
+                                eprintln!("net: {way}: {} ({:.1} meta/1000 jobs, {:.1} /1000 tried)", peer::NET_NAMES.iter().zip(&v).map(|(n, x)| format!("{n}={x}")).collect::<Vec<_>>().join(" "), 1000.0 * v[1] as f64 / v[0].max(1) as f64, 1000.0 * v[1] as f64 / v[2].max(1) as f64);
+                            }
+                        }
                         eprintln!("sampling, untried hashes: {}", x.requery.report());
                         eprintln!("mix: lookups {:.1}% of packets, disk queue {:.0}% of the fillers, fresh waiting {}", x.share * 100.0, x.filler.disk() * 100.0, x.hot[1..].iter().map(|q| q.len()).sum::<usize>());
                         let (used, free) = heap_mb();
-                        eprintln!("mem: rss={} heap={used} free={free} track={} junk_ports={} | queue={} requery={} seen={} fn={} resp={} ids={} good={} pending={} gp_out={} timers={} dead={} good_tr={}",
-                            rss_mb(), x.tr.bytes() >> 20, junk::bad_ports(), x.queue.len(), x.requery.len(), x.seen.len(), x.fn_tried.len(), x.responded.len(), x.ids.len(), x.good.len(),
+                        eprintln!("mem: rss={} heap={used} free={free} track={} junk_ports={} junk_hosts={} | queue={} requery={} seen={} fn={} resp={} ids={} good={} pending={} gp_out={} timers={} dead={} good_tr={}",
+                            rss_mb(), x.tr.bytes() >> 20, junk::bad_ports(), junk::bad_hosts(), x.queue.len(), x.requery.len(), x.seen.len(), x.fn_tried.len(), x.responded.len(), x.ids.len(), x.good.len(),
                             x.pending.len(), x.gp_out.len(), x.timers.len(), ctx.dead.lock().unwrap().len(), ctx.good_tr.lock().unwrap().len());
                     }
                     if x.bep51.len() > SEEN_CAP / 4 { x.bep51.clear(); }
@@ -2079,6 +2091,7 @@ async fn main() {
     let s = st.lock().unwrap();
     save_nodes(&s, &nodes_path);
     if let Err(e) = s.requery.save(&due_path) { eprintln!("{due_path}: {e}"); }
+    if let Err(e) = s.seen.save(&seen_path) { eprintln!("{seen_path}: {e}"); }
     let el = t0.elapsed().as_secs_f64();
     let ih = stats.new_ih.load(Relaxed);
     let ok = stats.meta_ok.load(Relaxed);

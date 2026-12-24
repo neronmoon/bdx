@@ -46,6 +46,9 @@ pub struct PeerStats {
     pub dial_skip_dead: AtomicU64,
     /// peers tried, by the last two bits of the infohash (--lk-mode ab)
     pub arm_dials: [AtomicU64; 4],
+    /// --net-ab: per arm: jobs, metadata, peers tried, TCP connected, uTP connected, handshake closed, handshake timed out
+    /// or wrong, no extensions, no metadata, rejected, bad; after the handshake closed or silent, before and after its extensions
+    pub net: [[AtomicU64; 15]; 4],
     pub dial_v6: AtomicU64,
     pub ok_v6: AtomicU64,
 }
@@ -69,8 +72,11 @@ impl PeerStats {
 pub struct Ctx {
     pub peer_id: [u8; 20],
     pub utp: Option<Arc<Utp>>,
-    /// 0: TCP only, 1: race TCP and uTP, 2: uTP only
+    /// 0: TCP only, 1: race TCP and uTP, 2: uTP only, 3: uTP after TCP failed, 4: race, but uTP is not counted in
+    /// dial_rate (it is UDP like the DHT packets; the hoster's limit is about TCP SYNs)
     pub utp_mode: u8,
+    /// --net-ab: every infohash gets one of four ways to connect (1) or to talk (2) by its bits; the net: lines compare them
+    pub net_ab: u8,
     pub pex: bool,
     /// 0: plaintext only, 1: retry with MSE when the plaintext handshake is dropped, 2: MSE only
     pub mse: u8,
@@ -116,7 +122,27 @@ const DEAD_TTL: Duration = Duration::from_secs(20 * 60);
 const DEAD_CAP: usize = 300_000;
 const GOOD_CAP: usize = 300_000;
 
+pub const NET_NAMES: [&str; 15] = ["jobs", "meta", "tried", "tcp", "utp", "hs_closed", "hs_silent", "noext", "nometa", "reject", "bad", "closed", "silent", "asked_closed", "asked_silent"];
+pub const NET_WAYS: [[&str; 4]; 2] = [["tcp", "tcp+utp", "tcp+mse", "tcp+utp+mse"], ["now", "early", "fast", "patient"]];
+
 impl Ctx {
+    pub fn arm(ih: &[u8; 20]) -> usize { (ih[18] & 3) as usize }
+
+    /// (uTP mode, MSE mode) for this infohash
+    fn ways(&self, ih: &[u8; 20]) -> (u8, u8) {
+        if self.net_ab != 1 { return (self.utp_mode, self.mse); }
+        [(0, 0), (4, 0), (0, 1), (4, 1)][Self::arm(ih)]
+    }
+
+    /// session options for this infohash
+    fn talk(&self, ih: &[u8; 20]) -> Opts {
+        let mut o = self.opts.clone();
+        if self.net_ab == 2 { match Self::arm(ih) { 1 => o.early = true, 2 => o.fast = true, 3 => o.idle = Duration::from_secs(6), _ => {} } }
+        o
+    }
+
+    fn net(&self, ih: &[u8; 20], col: usize) { self.stats.net[Self::arm(ih)][col].fetch_add(1, Relaxed); }
+
     pub fn is_dead(&self, a: &SocketAddr) -> bool {
         self.dead.lock().unwrap().get(a).is_some_and(|t| t.elapsed() < DEAD_TTL)
     }
@@ -206,17 +232,17 @@ async fn utp(u: Option<Arc<Utp>>, a: SocketAddr, to: Duration) -> Option<Box<dyn
 }
 
 /// Ok(None): dialed, no connection. Err: not dialed (no connection budget before the job deadline).
-pub async fn dial(ctx: &Ctx, a: SocketAddr, by: Instant, prepaid: bool) -> Result<Option<(Box<dyn Io>, Tr)>, ()> {
+pub async fn dial(ctx: &Ctx, um: u8, a: SocketAddr, by: Instant, prepaid: bool) -> Result<Option<(Box<dyn Io>, Tr)>, ()> {
     // leave time for the handshake and the metadata after connecting
     let by = by.checked_sub(Duration::from_millis(1500)).unwrap_or(by);
-    dial_inner(ctx, a, by, prepaid).await
+    dial_inner(ctx, um, a, by, prepaid).await
 }
 
-async fn dial_inner(ctx: &Ctx, a: SocketAddr, by: Instant, prepaid: bool) -> Result<Option<(Box<dyn Io>, Tr)>, ()> {
+async fn dial_inner(ctx: &Ctx, um: u8, a: SocketAddr, by: Instant, prepaid: bool) -> Result<Option<(Box<dyn Io>, Tr)>, ()> {
     let utp_ok = ctx.utp.is_some();
     // a transport that worked before for this address: use only it
-    let known = if ctx.utp_mode == 1 { ctx.good_tr.lock().unwrap().get(&a).copied() } else { None };
-    let mode = match known { Some(Tr::Tcp) => 0, Some(Tr::Utp) => 2, None => ctx.utp_mode };
+    let known = if um == 1 || um == 4 { ctx.good_tr.lock().unwrap().get(&a).copied() } else { None };
+    let mode = match known { Some(Tr::Tcp) => 0, Some(Tr::Utp) => 2, None => um };
     // mode 3: TCP first, uTP only if TCP failed (1 connection token per try instead of 2 at once)
     let cost = if mode == 1 && utp_ok { 2.0 } else { 1.0 };
     // prepaid (the job's first dial, reserved at the job gate) covers up to dial_cost() tokens
@@ -248,9 +274,13 @@ async fn attempt(ctx: Arc<Ctx>, ih: [u8; 20], a: SocketAddr, deadline: Instant, 
     let st = &ctx.stats;
     st.attempts.fetch_add(1, Relaxed);
     st.arm_dials[(ih[19] & 3) as usize].fetch_add(1, Relaxed);
-    let none = || meta::Got { info: None, fail: None, pex: vec![], peer_hp: false };
+    let (um, mse) = ctx.ways(&ih);
+    ctx.net(&ih, 2);
+    let none = || meta::Got::none(None);
+    let opts = ctx.talk(&ih);
+    let mut client = String::new();
     let t0 = Instant::now();
-    let Ok(d) = dial(&ctx, a, deadline, prepaid).await else { return (a, None, none(), false) };
+    let Ok(d) = dial(&ctx, um, a, deadline, prepaid).await else { return (a, None, none(), false) };
     let t_conn = t0.elapsed().as_millis();
     let Some((s, tr)) = d else {
         st.conn_fail.fetch_add(1, Relaxed);
@@ -260,37 +290,46 @@ async fn attempt(ctx: Arc<Ctx>, ih: [u8; 20], a: SocketAddr, deadline: Instant, 
         return (a, None, none(), false)
     };
     ctx.mark_good(a, tr);
+    ctx.net(&ih, if tr == Tr::Tcp { 3 } else { 4 });
     if tr == Tr::Tcp { st.conn_tcp.fetch_add(1, Relaxed); } else { st.conn_utp.fetch_add(1, Relaxed); }
     // holepunch needs the relay to see our UDP endpoint, i.e. a uTP session
     let hp = if tr == Tr::Utp { hp } else { None };
-    let mut used_mse = ctx.mse == 2;
+    let mut used_mse = mse == 2;
+    let t_up = Instant::now();
     let mut t_hs = -1i128;
+    let mut hung_up = false;
     let mut g = if used_mse {
         st.mse_try.fetch_add(1, Relaxed);
         match crate::mse::wrap(s, &ih, deadline).await {
-            Some(e) => { st.mse_conn.fetch_add(1, Relaxed); meta::session(e, ih, ctx.peer_id, deadline, &ctx.opts, hp.clone()).await }
+            Some(e) => { st.mse_conn.fetch_add(1, Relaxed); meta::session(e, ih, ctx.peer_id, deadline, &opts, hp.clone()).await }
             None => { let mut g = none(); g.fail = Some(Fail::Handshake); g }
         }
     } else {
         let mut s = s;
-        match meta::handshake(&mut s, &ih, &ctx.peer_id, deadline.min(Instant::now() + ctx.hs_to)).await {
-            Some(rs) => { t_hs = t0.elapsed().as_millis() as i128; meta::session_after(s, ih, rs, deadline, &ctx.opts, hp.clone()).await }
-            None => { let mut g = none(); g.fail = Some(Fail::Handshake); g }
+        match meta::handshake_with(&mut s, &ih, &ctx.peer_id, deadline.min(Instant::now() + ctx.hs_to), opts.early && !opts.fast, opts.fast).await {
+            Some((rs, pid)) => {
+                t_hs = t0.elapsed().as_millis() as i128;
+                client = pid[..6].iter().map(|b| if b.is_ascii_graphic() { *b as char } else { '.' }).collect();
+                meta::session_after(s, ih, rs, deadline, &opts, hp.clone()).await
+            }
+            None => { hung_up = t_up.elapsed() + Duration::from_millis(20) < ctx.hs_to; ctx.net(&ih, if hung_up { 5 } else { 6 }); let mut g = none(); g.fail = Some(Fail::Handshake); g }
         }
     };
     // the peer dropped our plaintext handshake: it may require encryption
-    if g.fail == Some(Fail::Handshake) && ctx.mse == 1 {
+    if g.fail == Some(Fail::Handshake) && mse == 1 {
         st.mse_try.fetch_add(1, Relaxed);
-        if let Ok(Some((s2, _))) = dial(&ctx, a, deadline, false).await {
+        if let Ok(Some((s2, _))) = dial(&ctx, um, a, deadline, false).await {
             if let Some(e) = crate::mse::wrap(s2, &ih, deadline).await {
                 st.mse_conn.fetch_add(1, Relaxed);
                 used_mse = true;
-                g = meta::session(e, ih, ctx.peer_id, deadline, &ctx.opts, hp).await;
+                g = meta::session(e, ih, ctx.peer_id, deadline, &opts, hp).await;
             }
         }
     }
     if ctx.trace { eprintln!("PT {t_conn} {t_hs} {} {} {a} {}", t0.elapsed().as_millis(), if g.info.is_some() { "ok".into() } else { format!("{:?}", g.fail) }, crate::hex(&ih)); }
     crate::junk::note(&a, g.info.is_some());
+    if g.info.is_none() { match g.fail { Some(Fail::NoExt) => ctx.net(&ih, 7), Some(Fail::NoMeta) => ctx.net(&ih, 8), Some(Fail::Reject) => ctx.net(&ih, 9), Some(Fail::Timeout) => ctx.net(&ih, 11 + 2 * g.asked as usize + !g.closed as usize), Some(Fail::Bad) => ctx.net(&ih, 10), _ => {} } }
+    if ctx.junk { crate::junk::host_note(&a, g.info.is_some(), if used_mse { false } else { hung_up || g.closed && !g.asked }, &client); }
     match g.fail {
         Some(Fail::Handshake) => st.f_handshake.fetch_add(1, Relaxed),
         Some(Fail::NoExt) => st.f_noext.fetch_add(1, Relaxed),
@@ -335,6 +374,7 @@ pub async fn job_ex(ctx: Arc<Ctx>, ih: [u8; 20], peers: Vec<SocketAddr>, total: 
         prepaid = true;
     }
     let deadline = Instant::now() + total;
+    ctx.net(&ih, 0);
     let mut cand: VecDeque<SocketAddr> = VecDeque::new();
     let mut tried: HashSet<SocketAddr> = HashSet::new();
     let mut from_pex: HashSet<SocketAddr> = HashSet::new();
@@ -377,6 +417,7 @@ pub async fn job_ex(ctx: Arc<Ctx>, ih: [u8; 20], peers: Vec<SocketAddr>, total: 
         }
         let Ok(Some(Ok((a, tr, g, used_mse)))) = tokio::time::timeout_at(wait_until, js.join_next()).await else { break };
         if let Some(info) = g.info {
+            ctx.net(&ih, 1);
             match tr { Some(Tr::Utp) => ctx.stats.ok_utp.fetch_add(1, Relaxed), _ => ctx.stats.ok_tcp.fetch_add(1, Relaxed) };
             if from_pex.contains(&a) { ctx.stats.ok_pex.fetch_add(1, Relaxed); }
             if used_mse { ctx.stats.ok_mse.fetch_add(1, Relaxed); }

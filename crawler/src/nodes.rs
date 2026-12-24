@@ -146,24 +146,45 @@ impl Nodes {
 /// Addresses met in the last 6-12 hours (two Bloom filters taking turns, 64 MB together): a node must not be asked again
 /// before its interval is over, and there are far more of them than a hash set can hold. About 1 in 200 is taken for
 /// a known one at 20 million addresses.
-pub struct Seen { cur: Vec<u64>, old: Vec<u64>, turned: Instant, n: usize }
+pub struct Seen { cur: Vec<u64>, old: Vec<u64>, turn_at: u64, n: usize, count: u32 }
 
 const SEEN_BITS: u64 = 1 << 28;
-const SEEN_TURN: Duration = Duration::from_secs(6 * 3600);
+/// seconds
+const SEEN_TURN: u64 = 6 * 3600;
 
 impl Seen {
-    pub fn new() -> Seen { Seen { cur: vec![0; (SEEN_BITS / 64) as usize], old: vec![0; (SEEN_BITS / 64) as usize], turned: Instant::now(), n: 0 } }
+    pub fn new() -> Seen { Seen { cur: vec![0; (SEEN_BITS / 64) as usize], old: vec![0; (SEEN_BITS / 64) as usize], turn_at: unix() + SEEN_TURN, n: 0, count: 0 } }
+
+    /// Kept across restarts: otherwise the first 45 minutes go to nodes that have nothing new to show yet.
+    pub fn save(&self, path: &str) -> std::io::Result<()> {
+        use std::io::Write;
+        let tmp = format!("{path}.tmp");
+        let mut f = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&tmp)?);
+        f.write_all(&self.turn_at.to_le_bytes())?;
+        for w in self.cur.iter().chain(&self.old) { f.write_all(&w.to_le_bytes())?; }
+        f.into_inner().map_err(|e| e.into_error())?;
+        std::fs::rename(tmp, path)
+    }
+
+    /// true: read back; no file, another size or one too old: nothing changes.
+    pub fn load(&mut self, path: &str) -> bool {
+        let Ok(b) = std::fs::read(path) else { return false };
+        let (n, now) = (self.cur.len(), unix());
+        if b.len() != 8 + 16 * n { return false; }
+        let t = u64::from_le_bytes(b[..8].try_into().unwrap());
+        if t + SEEN_TURN < now || t > now + SEEN_TURN { return false; }
+        for (w, c) in self.cur.iter_mut().chain(self.old.iter_mut()).zip(b[8..].chunks_exact(8)) { *w = u64::from_le_bytes(c.try_into().unwrap()); }
+        self.turn_at = t;
+        true
+    }
 
     /// false: met before
     pub fn insert(&mut self, a: SocketAddr) -> bool {
-        use std::hash::{BuildHasher, RandomState};
-        static KEY: LazyLock<RandomState> = LazyLock::new(RandomState::new);
-        if self.turned.elapsed() >= SEEN_TURN {
-            std::mem::swap(&mut self.cur, &mut self.old);
-            self.cur.fill(0);
-            self.turned = Instant::now();
-        }
-        let h = KEY.hash_one(a);
+        use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+        self.count = self.count.wrapping_add(1);
+        if self.count % 1024 == 0 && unix() >= self.turn_at { self.turn(); }
+        // the same hash in every run: the filter is read back after a restart
+        let h = BuildHasherDefault::<DefaultHasher>::default().hash_one(a);
         let at = |i: u64| { let b = (h & 0xffff_ffff).wrapping_add(i.wrapping_mul(h >> 32 | 1)) % SEEN_BITS; ((b / 64) as usize, 1u64 << (b % 64)) };
         let has = |v: &Vec<u64>| (0..4).all(|i| { let (w, m) = at(i); v[w] & m != 0 });
         // met in the turn before: not renewed, or a node mentioned often would never be asked again
@@ -171,6 +192,12 @@ impl Seen {
         for i in 0..4 { let (w, m) = at(i); self.cur[w] |= m; }
         self.n += 1;
         true
+    }
+
+    fn turn(&mut self) {
+        std::mem::swap(&mut self.cur, &mut self.old);
+        self.cur.fill(0);
+        self.turn_at = unix() + SEEN_TURN;
     }
 
     /// addresses met since the start
@@ -227,13 +254,17 @@ mod tests {
         assert!(n > 199_900, "{n}");
         assert_eq!((0..200_000).filter(|i| s.insert(a(*i))).count(), 0);
         // one turn later they are still known, after two they are not
-        let back = Instant::now().checked_sub(SEEN_TURN);
-        if let Some(b) = back {
-            s.turned = b;
-            assert!(!s.insert(a(1)));
-            s.turned = b;
-            assert!(s.insert(a(1)) && !s.insert(a(1)));
-        }
+        s.turn();
+        assert!(!s.insert(a(1)));
+        let p = std::env::temp_dir().join(format!("bdx-seen-{}", std::process::id()));
+        let p = p.to_str().unwrap();
+        s.save(p).unwrap();
+        let mut b = Seen::new();
+        assert!(b.load(p) && !b.insert(a(1)) && b.insert(a(300_000)));
+        std::fs::remove_file(p).unwrap();
+        assert!(!Seen::new().load(p));
+        s.turn();
+        assert!(s.insert(a(1)) && !s.insert(a(1)));
     }
 
     #[test]

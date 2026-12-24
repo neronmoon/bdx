@@ -5,7 +5,8 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex};
+use std::time::Instant;
 
 /// tries before a port can be called bad: a normal one has ~10 successes by then
 const PORT_MIN: u32 = 300;
@@ -31,6 +32,51 @@ pub fn bad_port(port: u16) -> bool {
 
 pub fn bad_ports() -> usize { (0..=65535u16).filter(|p| bad_port(*p)).count() }
 
+/// strikes that make an address bad, and for how long
+const STRIKES: u8 = 3;
+const BAD_SECS: u64 = 6 * 3600;
+const HOSTS_CAP: usize = 400_000;
+/// connections after which a client that never gave metadata is known for it
+const CLIENT_MIN: u64 = 200;
+
+/// Hosts that accept a connection and close it at once: strikes and when the last one was.
+static HOSTS: LazyLock<Mutex<HashMap<u64, (u8, Instant)>>> = LazyLock::new(Default::default);
+/// Outcomes by the client name in the peer id: metadata, closed after the handshake, silent, other. In 2026-12 one of them
+/// ("-XT100") was a fifth of all TCP connections: 17 680 closed right after the handshake, not one gave metadata.
+pub static CLIENTS: LazyLock<Mutex<HashMap<String, [u64; 4]>>> = LazyLock::new(Default::default);
+
+/// IPv4 address or the /64 of an IPv6 one; None for local addresses (tests).
+fn host(a: &SocketAddr) -> Option<u64> {
+    subnet(a)?;
+    Some(match a.ip() { IpAddr::V4(v) => u32::from(v) as u64, IpAddr::V6(v) => 1 << 63 | (u128::from(v) >> 64) as u64 })
+}
+
+/// A connection to the peer ended: with metadata, or closed by it before it said anything useful.
+pub fn host_note(a: &SocketAddr, ok: bool, closed: bool, client: &str) {
+    let known = !client.is_empty() && {
+        let mut m = CLIENTS.lock().unwrap();
+        if m.len() < 5000 || m.contains_key(client) { m.entry(client.to_string()).or_default()[if ok { 0 } else if closed { 1 } else { 3 }] += 1; }
+        m.get(client).is_some_and(|c| c[0] == 0 && c[1] >= CLIENT_MIN)
+    };
+    let Some(h) = host(a) else { return };
+    let mut m = HOSTS.lock().unwrap();
+    if ok { m.remove(&h); return; }
+    if !closed { return; }
+    if m.len() >= HOSTS_CAP { m.retain(|_, x| x.0 >= STRIKES && x.1.elapsed().as_secs() < BAD_SECS); }
+    if m.len() >= HOSTS_CAP { m.clear(); }
+    let e = m.entry(h).or_insert((0, Instant::now()));
+    if e.1.elapsed().as_secs() >= BAD_SECS { e.0 = 0; }
+    *e = (if known { STRIKES } else { e.0.saturating_add(1) }, Instant::now());
+}
+
+pub fn bad_host(a: &SocketAddr) -> bool {
+    host(a).is_some_and(|h| HOSTS.lock().unwrap().get(&h).is_some_and(|x| x.0 >= STRIKES && x.1.elapsed().as_secs() < BAD_SECS))
+}
+
+pub fn bad_hosts() -> usize { HOSTS.lock().unwrap().values().filter(|x| x.0 >= STRIKES).count() }
+
+fn bad(a: &SocketAddr) -> bool { bad_port(a.port()) || bad_host(a) }
+
 /// /24 of an IPv4 address, /48 of an IPv6 one; None for local addresses (tests).
 fn subnet(a: &SocketAddr) -> Option<u64> {
     match a.ip() {
@@ -51,7 +97,7 @@ fn sizes(peers: &[SocketAddr]) -> HashMap<u64, usize> {
 pub fn useful(peers: &[SocketAddr]) -> usize {
     let n = sizes(peers);
     let local = peers.iter().filter(|a| subnet(a).is_none()).count();
-    let mut nets: Vec<u64> = peers.iter().filter(|a| !bad_port(a.port())).filter_map(subnet).filter(|s| n[s] < RUN).collect();
+    let mut nets: Vec<u64> = peers.iter().filter(|a| !bad(a)).filter_map(subnet).filter(|s| n[s] < RUN).collect();
     nets.sort_unstable();
     nets.dedup();
     local + nets.len()
@@ -64,7 +110,7 @@ pub fn order(peers: Vec<SocketAddr>) -> Vec<SocketAddr> {
     let mut v: Vec<(usize, SocketAddr)> = vec![];
     for a in peers {
         let Some(s) = subnet(&a) else { v.push((0, a)); continue };
-        if bad_port(a.port()) && rand::random::<u32>() % PORT_PROBE != 0 { continue; }
+        if bad(&a) && rand::random::<u32>() % PORT_PROBE != 0 { continue; }
         let i = nth.entry(s).or_insert(0);
         *i += 1;
         if n[&s] >= RUN { if *i <= 2 { v.push((RUN, a)); } } else { v.push((*i - 1, a)); }
@@ -77,6 +123,23 @@ pub fn order(peers: Vec<SocketAddr>) -> Vec<SocketAddr> {
 mod tests {
     use super::*;
     fn p(s: &str) -> SocketAddr { s.parse().unwrap() }
+
+    #[test]
+    fn hosts_that_hang_up_go() {
+        let (a, b, c) = (p("5.5.5.5:1000"), p("5.5.5.5:2000"), p("5.5.6.6:1000"));
+        for _ in 0..2 { host_note(&a, false, true, ""); }
+        assert!(!bad_host(&a));
+        host_note(&a, false, true, "");
+        // the whole host, any port; another one is not touched
+        assert!(bad_host(&b) && !bad_host(&c) && useful(&[a, b, c]) == 1);
+        host_note(&b, true, false, "");
+        assert!(!bad_host(&a));
+        // a client known for it: once is enough
+        for i in 0..CLIENT_MIN { host_note(&p(&format!("6.7.{}.{}:1", i / 200, i % 200)), false, true, "-JUNK0"); }
+        host_note(&c, false, true, "-JUNK0");
+        host_note(&p("5.5.7.7:1"), false, true, "-GOOD0");
+        assert!(bad_host(&c) && !bad_host(&p("5.5.7.7:1")));
+    }
 
     #[test]
     fn runs_and_bad_ports_go() {

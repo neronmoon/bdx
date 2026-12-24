@@ -1,7 +1,7 @@
 //! Public UDP trackers (BEP 15) as a hint: one scrape packet tells which of ~70 waiting infohashes have seeders now.
 //! Most of the hashes in the disk queue are dead; measured 2026-12-25, 13 % of the never tried ones have a seeder on one
 //! big tracker, and those gave metadata 8 times as often as the queue as a whole.
-//! peers() announces us and takes it back at once, so other peers hardly ever learn our address.
+//! peers() announces us with port 0 and takes it back at once, so nobody dials us because of it.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -31,8 +31,6 @@ pub struct Tracker {
     conn: tokio::sync::Mutex<Conn>,
     wait: Mutex<HashMap<[u8; 4], oneshot::Sender<Vec<u8>>>>,
     peer_id: [u8; 20],
-    /// the port we announce; nothing listens on it
-    port: u16,
     pub stats: Stats,
 }
 
@@ -52,7 +50,7 @@ fn parse_announce(b: &[u8]) -> Option<Vec<SocketAddr>> {
 impl Tracker {
     pub async fn start(host: String, peer_id: [u8; 20]) -> std::io::Result<Arc<Tracker>> {
         let t = Arc::new(Tracker { sock: UdpSocket::bind("0.0.0.0:0").await?, host, conn: tokio::sync::Mutex::new(Conn { addr: None, cid: None, lost: 0 }),
-            wait: Default::default(), peer_id, port: rand::random::<u16>() % 20_000 + 30_000, stats: Stats::default() });
+            wait: Default::default(), peer_id, stats: Stats::default() });
         let u = t.clone();
         tokio::spawn(async move {
             let mut b = vec![0u8; 4096];
@@ -117,7 +115,9 @@ impl Tracker {
         let mut v = [&ih[..], &self.peer_id].concat();
         for x in [0u64, 1 << 20, 0] { v.extend_from_slice(&x.to_be_bytes()); }
         for x in [event, 0, 0x1234, want] { v.extend_from_slice(&x.to_be_bytes()); }
-        v.extend_from_slice(&self.port.to_be_bytes());
+        // port 0: whoever gets our address before the "stopped" can't dial it. With a real port, though closed and taken
+        // back at once, 140 connections/s came in. Some trackers refuse port 0: those are of no use here
+        v.extend_from_slice(&[0, 0]);
         v
     }
 
@@ -130,8 +130,8 @@ impl Tracker {
             let _ = self.sock.send_to(&[&id[..], &1u32.to_be_bytes(), &tid, &self.announce(ih, 3, 0)].concat(), a).await;
         }
         let Some(mut v) = parse_announce(&b?) else { self.stats.errors.fetch_add(1, Relaxed); return None };
-        // the port is ours: so is the address
-        v.retain(|a| a.port() != 0 && a.port() != self.port && crate::public(a.ip()));
+        // our own entry has port 0 too
+        v.retain(|a| a.port() != 0 && crate::public(a.ip()));
         self.stats.peers.fetch_add(v.len() as u64, Relaxed);
         Some(v)
     }
@@ -180,7 +180,7 @@ mod tests {
         let (a, stopped) = fake().await;
         let t = Tracker::start(a, [3; 20]).await.unwrap();
         assert_eq!(t.scrape(&[[1; 20], [2; 20], [0; 20]]).await, Some(vec![(5, 0), (0, 1), (0, 0)]));
-        // our own address (our port) is left out
+        // our own address (port 0) is left out
         assert_eq!(t.peers(&[1; 20]).await, Some(vec!["8.8.8.8:256".parse().unwrap()]));
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(stopped.load(Relaxed), 1);

@@ -754,7 +754,8 @@ const Y_META: usize = 4;
 const T_STEP: u8 = 0;
 const T_FINAL: u8 = 1;
 
-const ANN_QUEUE_CAP: usize = 200_000;
+/// short: tokens are only good for some minutes
+const ANN_QUEUE_CAP: usize = 300;
 
 /// Trap: queue announce_peer to the nodes that gave us a token for ih. A swarm with peers has
 /// seeders that will see us: 3 closest nodes, high priority. A swarm without peers: 1 node, low.
@@ -1398,6 +1399,9 @@ async fn main() {
     // the announce rate starts low, grows slowly and drops fast.
     let in_max: f64 = args.num("--trap-in-max", "300");
     let ann_max: u64 = args.num("--ann-max", "500");
+    // announce packets in this run at most (0 = no cap). An announce can't be taken back: peers and crawlers keep
+    // dialing the port for days, so the total is what bounds the inbound rate
+    let ann_total: u64 = args.num("--ann-total", "0");
     let duration: u64 = args.num("--duration", "120");
     let pps: u64 = args.num("--pps", "2000");
     let port: u16 = args.num("--port", "0");
@@ -1478,7 +1482,7 @@ async fn main() {
     }
     let meta_out = Arc::new(Mutex::new(BufWriter::new(OpenOptions::new().create(true).append(true).open(&meta_path).expect("open meta"))));
     let stats = Arc::new(Stats::default());
-    stats.ann_rate.store(20, Relaxed);
+    stats.ann_rate.store(ann_max.min(20), Relaxed);
     let sem = Arc::new(Semaphore::new(meta_conc));
     // A clean stop leaves the map in <queue-dir>/state.snap, tagged with the log sizes and the time of the last full pass.
     // It is used once: after a crash, a change of the logs, or a day without a full pass everything is read again.
@@ -1827,6 +1831,7 @@ async fn main() {
                                 eprintln!("net: {way}: {} ({:.1} meta/1000 jobs, {:.1} /1000 tried)", peer::NET_NAMES.iter().zip(&v).map(|(n, x)| format!("{n}={x}")).collect::<Vec<_>>().join(" "), 1000.0 * v[1] as f64 / v[0].max(1) as f64, 1000.0 * v[1] as f64 / v[2].max(1) as f64);
                             }
                         }
+                        if let Some(t) = trap.as_ref() { eprintln!("trap stats: ann_sent={} {}", stats.ann_sent.load(Relaxed), t.stats.json()); }
                         eprintln!("sampling, untried hashes: {}", x.requery.report());
                         eprintln!("mix: lookups {:.1}% of packets, disk queue {:.0}% of the fillers, fresh waiting {}", x.share * 100.0, x.filler.disk() * 100.0, x.hot[1..].iter().map(|q| q.len()).sum::<usize>());
                         let (used, free) = heap_mb();
@@ -1943,7 +1948,8 @@ async fn main() {
                                 // trap announces first, within their share of the budget
                                 // announces: at most trap_share of the packets and at most ann_rate/s, which the
                                 // inbound controller sets (every announce brings peers that dial us later)
-                                let ann_n = ((n as f64 * trap_share).round() as usize).min(ann_credit as usize);
+                                let ann_n = ((n as f64 * trap_share).round() as usize).min(ann_credit as usize)
+                                    .min(if ann_total > 0 { ann_total.saturating_sub(stats.ann_sent.load(Relaxed)) as usize } else { usize::MAX });
                                 ann_credit -= ann_n as f64;
                                 while b.len() < ann_n {
                                     let Some((ih, a, tok)) = s.ann_hi.pop_front().or_else(|| s.ann_out.pop_front()) else { break };

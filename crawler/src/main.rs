@@ -927,6 +927,8 @@ async fn list_run(c: Arc<Lists>, a: String, tls: bool, by_http: bool, fixed: boo
     let mut asked: VecDeque<(Instant, [u8; 20], usize)> = VecDeque::new();
     let mut fails = 0;
     let mut y = lists::Yield::default();
+    // the address is taken while waiting too: another name of it must not be asked meanwhile
+    if from > now_s() { if let Some((_, ip)) = trkreg::client(&a, !fixed).await { let mut on = c.on.lock().unwrap(); if !on.values().any(|i| *i == ip) { on.insert(a.clone(), ip); c.reg.take(ip); } } }
     tokio::time::sleep(Duration::from_secs(from.saturating_sub(now_s()))).await;
     loop {
         let t0 = Instant::now();
@@ -936,12 +938,12 @@ async fn list_run(c: Arc<Lists>, a: String, tls: bool, by_http: bool, fixed: boo
         if let Some((_, ip)) = &http {
             let mut on = c.on.lock().unwrap();
             if !fixed && on.iter().any(|(n, i)| n != &a && i == ip) { drop(on); c.reg.checked(&a, trkreg::Kind::NoList, now_s()); break; }
-            on.insert(a.clone(), *ip);
+            if let Some(old) = on.insert(a.clone(), *ip).filter(|old| old != ip) { c.reg.give_back(old, now_s()); }
+            c.reg.take(*ip);
         }
         let r = match &http {
             Some((http, to)) => {
                 c.reg.read_now(&a, now_s());
-                c.reg.asked_now(*to, now_s());
                 lists::read(http, &base, *to, &c.ls, |b| {
                     let s = c.st.lock().unwrap();
                     for (ih, seeded) in b {
@@ -955,9 +957,9 @@ async fn list_run(c: Arc<Lists>, a: String, tls: bool, by_http: bool, fixed: boo
         };
         if r != Some(true) {
             c.ls.errors.fetch_add(1, Relaxed);
-            if r.is_none() { fails += 1; } else { c.reg.shy(&a); }
+            if r.is_none() { fails += 1; }
             if fails >= LIST_FAILS && !fixed { c.reg.checked(&a, trkreg::Kind::Dead, now_s()); break; }
-            let wait = if r.is_none() { 600u64 << (fails - 1).min(5) } else { trkreg::pause(true) };
+            let wait = match (r, &http) { (Some(_), Some((_, to))) => c.reg.refused(&a, *to), _ => 600u64 << fails.saturating_sub(1).min(5) };
             eprintln!("list of {a}: {}, again in {} min", if r.is_none() { "none" } else { "not now" }, wait / 60);
             tokio::time::sleep(Duration::from_secs(wait)).await;
             continue;
@@ -997,11 +999,11 @@ async fn list_run(c: Arc<Lists>, a: String, tls: bool, by_http: bool, fixed: boo
         }
         row.left.store(0, Relaxed);
         // the list is big: not more than once an hour
-        tokio::time::sleep(Duration::from_secs(3600).saturating_sub(t0.elapsed())).await;
+        tokio::time::sleep(Duration::from_secs(c.reg.pause(&a).max(3600)).saturating_sub(t0.elapsed())).await;
     }
     t.stop();
     row.gone.store(true, Relaxed);
-    c.on.lock().unwrap().remove(&a);
+    if let Some(ip) = c.on.lock().unwrap().remove(&a) { c.reg.give_back(ip, now_s()); }
 }
 
 /// Keeps the list of trackers: reads the public lists once a day, checks what is due, puts to work what gives a list.
@@ -2191,12 +2193,12 @@ async fn main() {
         for a in hosts.split(',').filter(|x| !x.is_empty()) {
             let (a, rate) = a.split_once('=').map_or((a, None), |(a, r)| (a, r.parse::<f64>().ok().map(|r| r.clamp(0.1, 100.0))));
             let (scheme, host) = a.split_once("://").unwrap_or(("", a));
-            let from = known.remove(host).map_or(0, |r| r.read + trkreg::pause(r.shy));
+            let from = known.remove(host).map_or(0, |r| r.read + r.pause);
             c.reg.put(host, if scheme.is_empty() { trkreg::Kind::Udp } else { trkreg::Kind::Http }, scheme == "https");
             tokio::spawn(list_run(c.clone(), host.to_string(), scheme == "https", !scheme.is_empty(), true, rate, from));
         }
         if !sources.is_empty() {
-            for (a, r) in known { tokio::spawn(list_run(c.clone(), a, r.tls, r.kind == trkreg::Kind::Http, false, None, r.read + trkreg::pause(r.shy))); }
+            for (a, r) in known { tokio::spawn(list_run(c.clone(), a, r.tls, r.kind == trkreg::Kind::Http, false, None, r.read + r.pause)); }
             tokio::spawn(trackers_run(c.clone(), if sources == "default" { trkreg::SOURCES.into() } else { sources }));
         }
         Some(c)

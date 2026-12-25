@@ -31,11 +31,14 @@ impl Kind {
 
 #[derive(Clone, Debug)]
 pub struct Rec { pub kind: Kind, pub tls: bool, pub fails: u32, pub next: u64, pub read: u64,
-    /// refused its list as asked for too often: keep a longer pause, also after a restart
-    pub shy: bool }
+    /// refused its list as asked for too often: seconds to leave it alone after each request, also after a restart
+    pub pause: u64 }
 
-/// Seconds to leave a tracker alone after its list was asked for. Measured: one refuses after 8 min, not after 17.
-pub fn pause(shy: bool) -> u64 { if shy { 1200 } else { 0 } }
+/// Measured: one tracker refuses after 8 min, not after 17; the biggest one still does after 51 min, and asking in
+/// vain seems to start its clock again. So each refusal doubles the pause.
+const PAUSE: (u64, u64) = (1200, 4 * 3600);
+/// the address is somebody's who works on its list and will ask for it when it's time
+const TAKEN: u64 = u64::MAX / 2;
 
 /// host:port and whether it is https; None for anything but a public tracker's plain address.
 pub fn clean(url: &str) -> Option<(String, bool)> {
@@ -57,7 +60,7 @@ pub fn clean(url: &str) -> Option<(String, bool)> {
 
 pub struct Reg { path: String, m: Mutex<HashMap<String, Rec>>,
     /// when each address was last asked for its list, under whatever name: some have three
-    asked: Mutex<HashMap<SocketAddr, u64>> }
+    asked: Mutex<HashMap<SocketAddr, (u64, u64)>> }
 
 impl Reg {
     pub fn open(path: String) -> Reg {
@@ -65,7 +68,7 @@ impl Reg {
         let m = t.lines().filter_map(|l| {
             let f: Vec<&str> = l.split('\t').collect();
             let (a, tls) = clean(f.first()?)?;
-            Some((a, Rec { kind: Kind::parse(f.get(1)?), tls, fails: f.get(2)?.parse().ok()?, next: f.get(3)?.parse().ok()?, read: f.get(4)?.parse().ok()?, shy: f.get(5) == Some(&"shy") }))
+            Some((a, Rec { kind: Kind::parse(f.get(1)?), tls, fails: f.get(2)?.parse().ok()?, next: f.get(3)?.parse().ok()?, read: f.get(4)?.parse().ok()?, pause: match f.get(5) { Some(&"shy") => PAUSE.0, Some(x) => x.parse().unwrap_or(0), None => 0 } }))
         }).collect();
         Reg { path, m: Mutex::new(m), asked: Default::default() }
     }
@@ -73,7 +76,7 @@ impl Reg {
     pub fn save(&self) {
         let mut t = String::new();
         for (a, r) in self.m.lock().unwrap().iter() {
-            t += &format!("{}://{a}\t{}\t{}\t{}\t{}\t{}\n", if r.tls { "https" } else { "http" }, r.kind.name(), r.fails, r.next, r.read, if r.shy { "shy" } else { "-" });
+            t += &format!("{}://{a}\t{}\t{}\t{}\t{}\t{}\n", if r.tls { "https" } else { "http" }, r.kind.name(), r.fails, r.next, r.read, r.pause);
         }
         let tmp = format!("{}.tmp", self.path);
         if std::fs::write(&tmp, t).is_ok() { let _ = std::fs::rename(&tmp, &self.path); }
@@ -85,13 +88,13 @@ impl Reg {
         let mut n = 0;
         for (a, tls) in text.split(|c: char| c.is_whitespace() || matches!(c, ',' | '"' | '\'' | '<' | '>')).filter_map(clean) {
             if n >= max || m.len() >= MAX { break; }
-            m.entry(a).or_insert_with(|| { n += 1; Rec { kind: Kind::New, tls, fails: 0, next: 0, read: 0, shy: false } });
+            m.entry(a).or_insert_with(|| { n += 1; Rec { kind: Kind::New, tls, fails: 0, next: 0, read: 0, pause: 0 } });
         }
         n
     }
 
     pub fn put(&self, a: &str, kind: Kind, tls: bool) {
-        self.m.lock().unwrap().entry(a.into()).and_modify(|r| (r.kind, r.tls) = (kind, tls)).or_insert(Rec { kind, tls, fails: 0, next: 0, read: 0, shy: false });
+        self.m.lock().unwrap().entry(a.into()).and_modify(|r| (r.kind, r.tls) = (kind, tls)).or_insert(Rec { kind, tls, fails: 0, next: 0, read: 0, pause: 0 });
     }
 
     pub fn working(&self) -> Vec<(String, Rec)> { self.m.lock().unwrap().iter().filter(|(_, r)| r.kind.works()).map(|(a, r)| (a.clone(), r.clone())).collect() }
@@ -105,7 +108,7 @@ impl Reg {
     pub fn checked(&self, a: &str, kind: Kind, now: u64) {
         if let Some(r) = self.m.lock().unwrap().get_mut(a) {
             r.fails = if kind == Kind::Dead { r.fails + 1 } else { 0 };
-            r.next = now + match kind { Kind::Dead => DAY << (r.fails - 1).min(5), Kind::New => 3600, _ => 7 * DAY };
+            r.next = now + match kind { Kind::Dead => DAY << (r.fails - 1).min(5), Kind::New => 3600.max(r.pause), _ => 7 * DAY };
             r.kind = kind;
         }
     }
@@ -113,17 +116,28 @@ impl Reg {
     /// The list was asked for just now: a tracker may refuse to give it again for some minutes, also after a restart.
     pub fn read_now(&self, a: &str, now: u64) { if let Some(r) = self.m.lock().unwrap().get_mut(a) { r.read = now; } }
 
-    pub fn asked_now(&self, to: SocketAddr, now: u64) { self.asked.lock().unwrap().insert(to, now); }
+    /// No other name of this address is asked for a list from now on; or again.
+    pub fn take(&self, to: SocketAddr) { self.asked.lock().unwrap().insert(to, (0, TAKEN)); }
+    pub fn give_back(&self, to: SocketAddr, now: u64) { self.asked.lock().unwrap().insert(to, (now, PAUSE.0)); }
 
     /// May this address be asked for its list? Marks it as asked if so.
     pub fn may_ask(&self, to: SocketAddr, now: u64) -> bool {
         let mut m = self.asked.lock().unwrap();
-        if m.get(&to).is_some_and(|t| now < t + pause(true)) { return false; }
-        m.insert(to, now);
+        let p = match m.get(&to) { Some((t, p)) if now < t + p => return false, Some((_, p)) => *p, None => PAUSE.0 };
+        m.insert(to, (now, p));
         true
     }
 
-    pub fn shy(&self, a: &str) { if let Some(r) = self.m.lock().unwrap().get_mut(a) { r.shy = true; } }
+    pub fn pause(&self, a: &str) -> u64 { self.m.lock().unwrap().get(a).map_or(0, |r| r.pause) }
+
+    /// It said: too often. Seconds to wait now.
+    pub fn refused(&self, a: &str, to: SocketAddr) -> u64 {
+        let mut m = self.m.lock().unwrap();
+        let Some(r) = m.get_mut(a) else { return PAUSE.1 };
+        r.pause = (2 * r.pause).clamp(PAUSE.0, PAUSE.1);
+        if let Some(x) = self.asked.lock().unwrap().get_mut(&to).filter(|x| x.1 != TAKEN) { x.1 = x.1.max(r.pause); }
+        r.pause
+    }
 
     pub fn report(&self) -> String {
         let m = self.m.lock().unwrap();
@@ -165,7 +179,7 @@ pub async fn check(reg: &Reg, a: &str, tls: bool, peer_id: [u8; 20], strict: boo
     };
     let v = match tokio::time::timeout(Duration::from_secs(40), go).await { Ok(Some((false, v))) => v,
         // asked too often: it may well have a list
-        Ok(Some((true, _))) => return Kind::New,
+        Ok(Some((true, _))) => { reg.refused(a, to); return Kind::New }
         _ => return Kind::Dead };
     if v.is_empty() { return Kind::NoList; }
     let step = (v.len() / 8).max(1);
@@ -227,14 +241,19 @@ mod tests {
         r.checked("a.example.org:1", Kind::Udp, 100);
         for n in [1, 2, 4, 8, 16, 32, 32] { r.checked("b.example.org:2", Kind::Dead, 100); assert_eq!(r.m.lock().unwrap()["b.example.org:2"].next, 100 + n * DAY); }
         r.read_now("a.example.org:1", 7);
-        r.shy("a.example.org:1");
+        let ip = "8.8.4.4:1".parse().unwrap();
+        assert_eq!((0..6).map(|_| r.refused("a.example.org:1", ip)).collect::<Vec<_>>(), [1200, 2400, 4800, 9600, 14400, 14400]);
         r.save();
         assert!(!std::fs::read_to_string(&p).unwrap().contains("secret"));
         let q = Reg::open(p.clone());
-        assert_eq!(q.working().iter().map(|(a, r)| (a.as_str(), r.read, r.shy)).collect::<Vec<_>>(), [("a.example.org:1", 7, true)]);
+        assert_eq!(q.working().iter().map(|(a, r)| (a.as_str(), r.read, r.pause)).collect::<Vec<_>>(), [("a.example.org:1", 7, 14400)]);
         assert_eq!(q.m.lock().unwrap()["b.example.org:2"].fails, 7);
         let ip = "8.8.8.8:1".parse().unwrap();
         assert_eq!([q.may_ask(ip, 5000), q.may_ask(ip, 6199), q.may_ask(ip, 6200)], [true, false, true]);
+        q.take(ip);
+        assert!(!q.may_ask(ip, 1 << 40));
+        q.give_back(ip, 7000);
+        assert_eq!([q.may_ask(ip, 8199), q.may_ask(ip, 8200)], [false, true]);
         std::fs::remove_file(p).unwrap();
     }
 

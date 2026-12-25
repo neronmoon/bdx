@@ -59,6 +59,7 @@ mod meta;
 mod mse;
 mod peer;
 mod store;
+mod segext;
 mod segidx;
 mod pubr;
 mod rutracker;
@@ -1503,15 +1504,18 @@ async fn replay(a: Args) {
 }
 
 /// Reads a dump (jsonl or jsonl.gz) into torrents.
-fn read_dump(path: &str, c: &segidx::Cfg) -> Vec<segidx::Tor> {
+fn read_dump(path: &str, c: &segidx::Cfg) -> Vec<segidx::Tor> { dump_lines(path).filter_map(|l| segidx::parse_tor(&l, c)).collect() }
+
+fn dump_lines(path: &str) -> impl Iterator<Item = String> {
     use std::io::BufRead;
     let f = std::fs::File::open(path).expect("open dump");
     let r: Box<dyn std::io::Read> = if path.ends_with(".gz") { Box::new(flate2::read::GzDecoder::new(f)) } else { Box::new(f) };
-    std::io::BufReader::new(r).lines().map_while(Result::ok).filter_map(|l| segidx::parse_tor(&l, c)).collect()
+    // a dump cut short must not become a smaller segment
+    std::io::BufReader::new(r).lines().map(|l| l.expect("read dump"))
 }
 
 fn seg_cfg(a: &Args) -> segidx::Cfg {
-    segidx::Cfg { level: a.num("--zlevel", "6"), max_files: a.num("--max-files", "50"), ..Default::default() }
+    segidx::Cfg { level: a.num("--zlevel", "6"), max_files: a.num("--max-files", "50"), shard: a.num::<usize>("--shard-mb", "90") << 20, ..Default::default() }
 }
 
 /// train-dicts --dump X --out DIR: shared compression dictionaries (zdict.bin, del-dict.bin, pre-dict.bin).
@@ -1519,9 +1523,11 @@ fn seg_cfg(a: &Args) -> segidx::Cfg {
 fn seg_tools(a: Args, sub: &str) {
     let t = Instant::now();
     let c = seg_cfg(&a);
-    let tors = read_dump(&a.get("--dump", ""), &c);
     let out = a.get("--out", "seg");
     std::fs::create_dir_all(&out).unwrap();
+    // --ext MB: sort on disk with buffers of that size, for segments that don't fit in memory; --dump takes several files then
+    let ext: usize = a.num("--ext", "0");
+    let tors = if ext > 0 { vec![] } else { read_dump(&a.get("--dump", ""), &c) };
     if sub == "train-dicts" {
         let (r, d, p) = segidx::train(&tors, &c);
         for (n, b) in [("zdict.bin", &r), ("del-dict.bin", &d), ("pre-dict.bin", &p)] { std::fs::write(format!("{out}/{n}"), b).unwrap(); }
@@ -1536,7 +1542,14 @@ fn seg_tools(a: Args, sub: &str) {
     let d = segidx::Dicts { rec: rd("zdict.bin"), del: rd("del-dict.bin"), pre: rd("pre-dict.bin"),
         rec_name: nm("zdict.bin"), del_name: nm("del-dict.bin"), pre_name: nm("pre-dict.bin") };
     let mut o = segidx::Out { dir: Some(out.clone()), files: vec![], mem: vec![] };
-    segidx::build(&tors, &d, &c, &mut o);
+    if ext > 0 {
+        let tmp = format!("{}.tmp", out.trim_end_matches('/'));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let dumps = a.get("--dump", "");
+        segext::build(dumps.split(',').flat_map(|p| dump_lines(p).filter_map(|l| segidx::parse_tor(&l, &c))), &d, &c, &tmp, ext << 20, &mut o);
+        let _ = std::fs::remove_dir_all(&tmp);
+    } else { segidx::build(&tors, &d, &c, &mut o); }
     drop(tors);
     let total: usize = o.files.iter().map(|f| f.1).sum();
     if dref.is_empty() { for n in ["zdict.bin", "del-dict.bin", "pre-dict.bin"] { std::fs::write(format!("{out}/{n}"), rd(n)).unwrap(); } }
@@ -1545,7 +1558,7 @@ fn seg_tools(a: Args, sub: &str) {
 
 fn pub_cfg(a: &Args, log: String, dir: String) -> pubr::Cfg {
     let sign = Some(a.get("--sign-key", "")).filter(|s| !s.is_empty()).map(|p| dist::read_key(&p).expect("read --sign-key (hex seed)"));
-    pubr::Cfg { log, dir, bucket: a.get("--pub-bucket", ""), prefix: a.get("--pub-prefix", "live"),
+    pubr::Cfg { log, dir, fold_max: a.num("--fold-max", "0"), bucket: a.get("--pub-bucket", ""), prefix: a.get("--pub-prefix", "live"),
         dicts: a.get("--pub-dicts", "dicts"), dict_key: a.get("--pub-dict-key", "/live/dicts/d1"),
         seg_secs: a.num("--seg-secs", "60"), fanout: a.num("--fanout", "8"), seg_max: a.num("--seg-max", "40000"), seg_bytes: a.num("--seg-bytes", "20000000"),
         build_nice: a.num("--build-nice", "5"), legacy: a.get("--pub-legacy", ""),

@@ -4,15 +4,18 @@
 //! complete lines become a level-0 segment; when --fanout segments of one level pile up, they are merged into
 //! one segment of the next level (rebuilt from their byte range), up to --seg-max torrents per segment.
 //! A segment is built by a child process (this binary, build-seg, at nice 19) so the crawler's memory and CPU
-//! stay its own. Files are immutable under <prefix>/<segment id>/; the manifest (<prefix>/manifest.json,
+//! stay its own. Bigger ones (--fold-max) are built from the archived parts of the log by a thread beside this. Files are immutable under <prefix>/<segment id>/; the manifest (<prefix>/manifest.json,
 //! max-age 15 s) lists the live segments. State (log offset and segment list) is in <dir>/state.json.
 use serde_json::{json, Value};
 use std::io::{Read, Seek, SeekFrom};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub struct Cfg {
     pub log: String, pub dir: String, pub bucket: String, pub prefix: String, pub dicts: String, pub dict_key: String,
     pub seg_secs: u64, pub fanout: usize, pub seg_max: u64, pub legacy: String, pub seg_bytes: u64, pub build_nice: i32,
+    /// archived segments are folded into ones of up to this many torrents, in the background (0: off)
+    pub fold_max: u64,
     pub dist: Dist,
 }
 
@@ -249,19 +252,86 @@ fn pick_merge(s: &[(u64, u64)], fanout: usize, max: u64) -> Option<(usize, u64, 
 }
 
 fn publish_range(c: &Cfg, r2: &R2, id: &str, level: u64, a: u64, b: u64, t0: u64, t1: u64) -> Result<Value, String> {
+    let dump = format!("{}/work/{id}.jsonl", c.dir);
+    read_range(&c.log, a, Some(b), &dump).map_err(|e| e.to_string())?;
+    let r = publish_dump(c, r2, id, level, &dump, c.build_nice, 6);
+    let _ = std::fs::remove_file(&dump);
+    let mut seg = r?;
+    for (k, v) in [("a", a), ("b", b), ("t0", t0), ("t1", t1)] { seg[k] = json!(v); }
+    Ok(seg)
+}
+
+/// What to fold: (first, how many) of the oldest run of archived segments whose log ranges join and that fill a segment
+/// of max torrents. The server's own merges stop at --seg-max, and every search reads every segment.
+fn pick_fold(segs: &[Value], max: u64) -> Option<(usize, usize)> {
+    let n = |s: &Value| s["ntorrents"].as_u64().unwrap_or(0);
+    let small = |s: &Value| s["raw"].as_bool() == Some(true) && s["a"].is_u64() && s["b"].is_u64() && n(s) * 2 < max;
+    let mut i = 0;
+    while i < segs.len() {
+        if !small(&segs[i]) { i += 1; continue; }
+        let (mut k, mut sum) = (1, n(&segs[i]));
+        while i + k < segs.len() && small(&segs[i + k]) && segs[i + k]["a"] == segs[i + k - 1]["b"] {
+            if sum + n(&segs[i + k]) > max { return Some((i, k)); }
+            sum += n(&segs[i + k]);
+            k += 1;
+        }
+        i += k;
+    }
+    None
+}
+
+/// Builds one segment from the archives of several (raw/<id>.jsonl.gz) and uploads it.
+fn fold(c: &Cfg, r2: &R2, segs: &[Value]) -> Result<Value, String> {
+    let name = format!("fold{}", now());
+    let dir = format!("{}/work/{name}.raw", c.dir);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let r = (|| {
+        let mut dumps = vec![];
+        for s in segs {
+            let id = s["id"].as_str().ok_or("no id")?;
+            let b = match r2.get(&c.bucket, &format!("raw/{id}.jsonl.gz"))? { (200, b) => b, (st, _) => return Err(format!("raw/{id}: HTTP {st}")) };
+            let p = format!("{dir}/{id}.jsonl.gz");
+            std::fs::write(&p, b).map_err(|e| e.to_string())?;
+            dumps.push(p);
+        }
+        // in the background: the new segments of the crawler go first
+        publish_dump(c, r2, &name, 9, &dumps.join(","), 10, 2)
+    })();
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(format!("{}/work/{name}", c.dir));
+    let _ = std::fs::remove_dir_all(format!("{}/work/{name}.tmp", c.dir));
+    let mut seg = r?;
+    let (got, want) = (seg["ntorrents"].as_u64().unwrap_or(0), segs.iter().map(|s| s["ntorrents"].as_u64().unwrap_or(0)).sum::<u64>());
+    if got * 100 < want * 98 { return Err(format!("{got} torrents from {want}")); }
+    let (f, l) = (&segs[0], &segs[segs.len() - 1]);
+    for (k, v) in [("a", &f["a"]), ("b", &l["b"]), ("t0", &f["t0"]), ("t1", &l["t1"])] { seg[k] = v.clone(); }
+    seg["raw"] = json!(true);
+    // its torrents are in these archives
+    seg["raws"] = json!(segs.iter().map(|s| s["id"].clone()).collect::<Vec<_>>());
+    Ok(seg)
+}
+
+/// Puts the folded segment in the place of its inputs; false if they are not there as they were.
+fn put_fold(segs: &mut Vec<Value>, seg: Value) -> bool {
+    let ids = seg["raws"].as_array().cloned().unwrap_or_default();
+    let Some(i) = segs.iter().position(|s| Some(&s["id"]) == ids.first()) else { return false };
+    if i + ids.len() > segs.len() || segs[i..i + ids.len()].iter().zip(&ids).any(|(s, id)| s["id"] != *id) { return false; }
+    segs.splice(i..i + ids.len(), [seg]);
+    true
+}
+
+/// Builds the segment of the dump files (joined by commas) and uploads it; returns its manifest entry without the log range.
+fn publish_dump(c: &Cfg, r2: &R2, id: &str, level: u64, dump: &str, nice: i32, par: usize) -> Result<Value, String> {
     let t = Instant::now();
     let work = format!("{}/work/{id}", c.dir);
     let _ = std::fs::remove_dir_all(&work);
     std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
-    let dump = format!("{}/work/{id}.jsonl", c.dir);
-    read_range(&c.log, a, Some(b), &dump).map_err(|e| e.to_string())?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     // nice 19 starves the build next to a busy crawler (CFS weight 15 vs 1024: ~1.5% of the core);
     // nice 5 (weight 335) gives it ~25% when both want the CPU
-    let st = std::process::Command::new("nice").args(["-n", &c.build_nice.to_string()]).arg(exe)
-        .args(["build-seg", "--dump", &dump, "--out", &work, "--dicts", &c.dicts, "--dict-ref", &c.dict_key])
+    let st = std::process::Command::new("nice").args(["-n", &nice.to_string()]).arg(exe)
+        .args(["build-seg", "--dump", dump, "--out", &work, "--dicts", &c.dicts, "--dict-ref", &c.dict_key, "--ext", "32", "--shard-mb", "32"])
         .status().map_err(|e| e.to_string())?;
-    let _ = std::fs::remove_file(&dump);
     if !st.success() { return Err(format!("build-seg {id}: {st}")); }
     let built = t.elapsed().as_secs_f64();
     let root: Value = serde_json::from_slice(&std::fs::read(format!("{work}/root.json")).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
@@ -294,7 +364,7 @@ fn publish_range(c: &Cfg, r2: &R2, id: &str, level: u64, a: u64, b: u64, t0: u64
     let id = id.as_str();
     let mut bytes = 0u64;
     let errs: Vec<String> = std::thread::scope(|s| {
-        let chunks: Vec<Vec<String>> = (0..6).map(|i| names.iter().skip(i).step_by(6).cloned().collect()).collect();
+        let chunks: Vec<Vec<String>> = (0..par).map(|i| names.iter().skip(i).step_by(par).cloned().collect()).collect();
         let hs: Vec<_> = chunks.into_iter().map(|ch| { let work = &work; s.spawn(move || {
             let mut e = vec![];
             for n in ch {
@@ -311,7 +381,7 @@ fn publish_range(c: &Cfg, r2: &R2, id: &str, level: u64, a: u64, b: u64, t0: u64
     let _ = std::fs::remove_dir_all(&work);
     log(&format!("{id} L{level}: {} torrents, {} docs, {:.1} MB, build {built:.1}s, total {:.1}s",
         root["ntorrents"], root["ndocs"], bytes as f64 / 1e6, t.elapsed().as_secs_f64()));
-    let mut seg = json!({"id": id, "level": level, "a": a, "b": b, "t0": t0, "t1": t1, "ndocs": root["ndocs"], "ntorrents": root["ntorrents"], "bytes": bytes});
+    let mut seg = json!({"id": id, "level": level, "ndocs": root["ndocs"], "ntorrents": root["ntorrents"], "bytes": bytes});
     if !btih.is_null() { seg["btih"] = btih; }
     Ok(seg)
 }
@@ -350,6 +420,9 @@ fn snapshot(c: &Cfg, r2: &R2, mf: &[u8]) -> Result<(), String> {
 
 pub fn run(c: Cfg) {
     let Some(r2) = R2::from_env() else { log("R2_ACCOUNT/R2_KEY/R2_SECRET not set: publisher off"); return };
+    let (c, r2) = (Arc::new(c), Arc::new(r2));
+    let mut folding: Option<std::thread::JoinHandle<Result<Value, String>>> = None;
+    let mut fold_after = Instant::now();
     // leftovers of builds cut short by a restart
     let _ = std::fs::remove_dir_all(format!("{}/work", c.dir));
     std::fs::create_dir_all(format!("{}/work", c.dir)).unwrap();
@@ -381,6 +454,27 @@ pub fn run(c: Cfg) {
     loop {
         if !behind { std::thread::sleep(Duration::from_secs(c.seg_secs)); }
         behind = std::fs::metadata(&c.log).map(|m| m.len()).unwrap_or(0) > st["offset"].as_u64().unwrap_or(0) + 2 * c.seg_bytes; // a whole segment more is waiting; a small rest waits for its turn
+        // folding runs beside the rest, for minutes
+        if folding.as_ref().is_some_and(|h| h.is_finished()) {
+            match folding.take().unwrap().join().unwrap_or_else(|_| Err("panicked".into())) {
+                Ok(seg) => {
+                    let (id, k) = (seg["id"].clone(), seg["raws"].as_array().map_or(0, |a| a.len()));
+                    if put_fold(st["segments"].as_array_mut().unwrap(), seg) {
+                        save_state(&c, &st);
+                        if let Err(e) = put_manifest(&c, &r2, &st, &dicts) { log(&format!("manifest: {e}")); }
+                        log(&format!("folded {k} segments into {id}, {} now", st["segments"].as_array().unwrap().len()));
+                    } else { log(&format!("fold {id}: its inputs changed meanwhile, left out")); }
+                }
+                Err(e) => { log(&format!("fold failed: {e}")); fold_after = Instant::now() + Duration::from_secs(900); }
+            }
+        }
+        if c.fold_max > 0 && folding.is_none() && Instant::now() >= fold_after {
+            let segs = st["segments"].as_array().unwrap();
+            if let Some((i, k)) = pick_fold(segs, c.fold_max) {
+                let (c, r2, segs) = (c.clone(), r2.clone(), segs[i..i + k].to_vec());
+                folding = Some(std::thread::spawn(move || fold(&c, &r2, &segs)));
+            }
+        }
         // level 0: new complete lines of the log
         let a = st["offset"].as_u64().unwrap();
         let probe = format!("{}/work/probe", c.dir);
@@ -513,6 +607,25 @@ fn trim_log(c: &Cfg, r2: &R2, st: &mut Value) {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
+    #[test]
+    fn folds_only_full_runs_that_join() {
+        let s = |id: &str, a: u64, n: u64| json!({"id": id, "a": a, "b": a + 1, "ntorrents": n, "raw": true});
+        let mut v = vec![json!({"id": "old", "ntorrents": 10, "rebuilt": true}), s("a", 1, 40), s("gap", 5, 40), s("b", 6, 40), s("c", 7, 30), s("d", 8, 40), s("e", 9, 40)];
+        assert_eq!(super::pick_fold(&v, 100), Some((2, 2)));
+        assert_eq!(super::pick_fold(&v, 150), Some((2, 4)));
+        assert_eq!(super::pick_fold(&v, 1000), None);
+        // not archived yet: stops the run
+        v[4]["raw"] = json!(false);
+        assert_eq!(super::pick_fold(&v, 100), None);
+        let f = json!({"id": "f", "raws": ["gap", "b"]});
+        assert!(!super::put_fold(&mut v, json!({"id": "f", "raws": ["gap", "c"]})));
+        assert!(super::put_fold(&mut v, f.clone()));
+        assert_eq!(v.iter().map(|s| s["id"].as_str().unwrap()).collect::<Vec<_>>(), ["old", "a", "f", "c", "d", "e"]);
+        assert!(!super::put_fold(&mut v, f));
+    }
+
     #[test]
     fn done_list_has_every_hash_once() {
         let p = std::env::temp_dir().join(format!("bdx-done-{}", std::process::id())).to_string_lossy().into_owned();

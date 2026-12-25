@@ -9,8 +9,8 @@ use std::io::Write;
 
 pub const H_INLINE: usize = 200;
 const PRE_MAX: usize = 8;
-const PRE_TOP: usize = 16;
-const DEL_TOP: usize = 32;
+pub const PRE_TOP: usize = 16;
+pub const DEL_TOP: usize = 32;
 const DEL_MAX: usize = 16;
 
 /// files: only the indexed ones (see keep_files), with their index in the torrent.
@@ -21,9 +21,9 @@ pub struct Tor { pub ih: [u8; 20], pub name: String, pub seeders: u64, pub files
 /// peers.bin: PEER_SLOTS * 6 bytes per torrent id (zeros = empty slot)
 pub const PEER_SLOTS: usize = 8;
 /// size table: at most this many (torrent, file) per size in a segment
-const SIZE_CAP: usize = 256;
+pub const SIZE_CAP: usize = 256;
 /// files smaller than this are not in the size table (small sizes collide across unrelated files)
-const SIZE_MIN: u64 = 1 << 20;
+pub const SIZE_MIN: u64 = 1 << 20;
 
 /// Files of a torrent that go into the index: at least min_size, at most max_files of them (the largest).
 pub fn keep_files<P: Into<String>>(files: Vec<(u32, P, u64)>, c: &Cfg) -> Vec<(u32, String, u64)> {
@@ -129,24 +129,24 @@ fn fuzzy_ok(t: &[char]) -> bool {
 fn is_digits(t: &[char]) -> bool { !t.is_empty() && t.iter().all(|c| c.is_numeric()) }
 
 // ---- binary encoding ----
-fn varint(mut n: u64, out: &mut Vec<u8>) {
+pub fn varint(mut n: u64, out: &mut Vec<u8>) {
     while n >= 0x80 { out.push((n as u8 & 0x7f) | 0x80); n >>= 7; }
     out.push(n as u8);
 }
-fn put_str(s: &str, out: &mut Vec<u8>, cap: usize) {
+pub fn put_str(s: &str, out: &mut Vec<u8>, cap: usize) {
     let b = s.as_bytes();
     let b = &b[..b.len().min(cap)];
     varint(b.len() as u64, out);
     out.extend_from_slice(b);
 }
-fn clean(s: &str) -> String { s.replace(['\t', '\n', '\r', '\x01'], " ") }
+pub fn clean(s: &str) -> String { s.replace(['\t', '\n', '\r', '\x01'], " ") }
 
-fn zlib9(data: &[u8]) -> Vec<u8> {
+pub fn zlib9(data: &[u8]) -> Vec<u8> {
     let mut e = flate2::write::ZlibEncoder::new(vec![], flate2::Compression::new(9));
     e.write_all(data).unwrap();
     e.finish().unwrap()
 }
-fn pack_sizes(sizes: &[usize]) -> String {
+pub fn pack_sizes(sizes: &[usize]) -> String {
     use base64::Engine;
     let mut b = vec![];
     for &s in sizes { varint(s as u64, &mut b); }
@@ -168,10 +168,10 @@ fn unpack_sizes(s: &str) -> Vec<usize> {
     out
 }
 
-struct Z { c: zstd::bulk::Compressor<'static> }
+pub struct Z { c: zstd::bulk::Compressor<'static> }
 impl Z {
-    fn new(level: i32, dict: &[u8]) -> Z { Z { c: zstd::bulk::Compressor::with_dictionary(level, dict).expect("zstd dict") } }
-    fn z(&mut self, d: &[u8]) -> Vec<u8> { self.c.compress(d).expect("zstd") }
+    pub fn new(level: i32, dict: &[u8]) -> Z { Z { c: zstd::bulk::Compressor::with_dictionary(level, dict).expect("zstd dict") } }
+    pub fn z(&mut self, d: &[u8]) -> Vec<u8> { self.c.compress(d).expect("zstd") }
 }
 
 struct Doc { score: u64, size: u64, refs: Vec<(u32, u32)>, fname: String, tname: String }
@@ -230,13 +230,13 @@ fn enc_aux(key: &str, items: &[&TermInfo]) -> Vec<u8> {
     b
 }
 
-fn del_keys(tc: &[char]) -> Vec<Vec<char>> {
+pub fn del_keys(tc: &[char]) -> Vec<Vec<char>> {
     if !(fuzzy_ok(tc) && !is_digits(tc)) { return vec![]; }
     let mut v: Vec<Vec<char>> = deletes_upto(tc, if tc.len() >= 4 { 2 } else { 1 }).into_iter().filter(|k| k.len() >= 2).collect();
     v.sort_unstable();
     v
 }
-fn pre_keys(tc: &[char]) -> Vec<Vec<char>> {
+pub fn pre_keys(tc: &[char]) -> Vec<Vec<char>> {
     if tc.len() < 4 { return vec![]; }
     let mut keys: HashSet<Vec<char>> = HashSet::new();
     for l in 3..=(tc.len() - 1).min(PRE_MAX) {

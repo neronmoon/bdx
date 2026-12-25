@@ -150,6 +150,19 @@ fn fetch_json(agent: &ureq::Agent, url: &str) -> Result<Value> {
     Err(last.unwrap())
 }
 
+/// Where the tables of contents of the segments stay between runs, a directory per set of feeds:
+/// $BDX_ROOTS_CACHE (empty: nowhere), else ~/.cache/bdx/roots.
+fn roots_dir(base: &str, feeds: &[Feed]) -> Option<std::path::PathBuf> {
+    let d = match std::env::var("BDX_ROOTS_CACHE") {
+        Ok(v) if v.is_empty() => return None,
+        Ok(v) => v.into(),
+        Err(_) => std::path::PathBuf::from(std::env::var_os("HOME")?).join(".cache/bdx/roots"),
+    };
+    let mut key = base.to_string();
+    for f in feeds { key += &format!("\n{:?} {}", f.pubkey, f.mirrors.join(" ")); }
+    Some(d.join(&sha256_hex(key.as_bytes())[..12]))
+}
+
 impl Index {
     /// Loads every feed's manifest (see `feeds`) and every segment's root.json and dictionaries.
     pub fn open(base: &str) -> Result<Index> {
@@ -218,8 +231,9 @@ impl Index {
                 if let (Some(n), Some(h)) = (d[0].as_str(), d[1].as_str()) { DICT_SHA.lock().unwrap().insert(n.to_string(), h.to_string()); }
             }
         }
-        let cls = http::par_map(&jobs, jobs.len().max(1), |(id, mirrors, canon, swarm, up)| {
-            let rem = Remote::mirrors(agent.clone(), mirrors, id, canon, 12)?.with_swarm(swarm.clone(), *up);
+        let disk = roots_dir(&base, feeds);
+        let open = |(id, mirrors, canon, swarm, up): &(String, Vec<String>, String, Option<p2p::Swarm>, bool), disk: Option<std::path::PathBuf>| {
+            let rem = Remote::mirrors(agent.clone(), mirrors, id, canon, 12)?.with_swarm(swarm.clone(), *up).with_disk(disk);
             let mut sha: HashMap<String, String> = DICT_SHA.lock().unwrap().clone();
             // content-addressed segment: files.json must hash to the id, and root.json to its entry there
             if let Some(h) = id.strip_prefix('c') {
@@ -229,7 +243,19 @@ impl Index {
                 if let Some(r) = list.iter().find(|f| f[0] == "root.json") { if let Some(x) = r[2].as_str() { sha.insert("root.json".into(), x.into()); } }
             }
             Client::open_checked(rem, &mut Counters::default(), &sha)
+        };
+        let cls = http::par_map(&jobs, jobs.len().max(1), |j| {
+            let Some(d) = disk.as_ref().map(|d| d.join(&j.0)) else { return open(j, None) };
+            // a damaged cache must not keep a segment closed: read it afresh, and cache it again next time
+            open(j, Some(d.clone())).or_else(|_| { let _ = std::fs::remove_dir_all(&d); open(j, None) })
         })?;
+        // segments merged away since; not when a feed was left out, its segments are still wanted
+        if let Some(d) = disk.as_ref().filter(|_| got.iter().all(|g| g.is_some())) {
+            let ids: std::collections::HashSet<&str> = jobs.iter().map(|j| j.0.as_str()).collect();
+            for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+                if e.path().is_dir() && !e.file_name().to_str().is_some_and(|n| ids.contains(n)) { let _ = std::fs::remove_dir_all(e.path()); }
+            }
+        }
         if cls.iter().any(|c| c.rem.over_p2p()) { p2p::prune(&btihs); }
         let mf = if feeds.len() == 1 && got[0].is_some() { got[0].as_ref().unwrap().0.clone() } else {
             serde_json::json!({"segments": segs_all, "ntorrents": ntor, "ndocs": ndocs, "updated": updated})

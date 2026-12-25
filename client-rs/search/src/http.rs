@@ -60,6 +60,8 @@ pub struct Remote {
     p2p: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// a mirror has answered: errors are likely passing, worth retrying before the swarm is asked
     up: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// whole files are kept here between runs: they never change under their name
+    disk: Option<std::path::PathBuf>,
 }
 
 /// Counters of one search on one remote.
@@ -73,7 +75,7 @@ pub struct Counters {
 impl Remote {
     pub fn new(agent: ureq::Agent, base: &str, threads: usize) -> Result<Remote> {
         let (origin, path) = split_url(base)?;
-        Ok(Remote { agent, bases: vec![Base { origin, path: path.clone(), root: path }], canon: String::new(), cur: Default::default(), threads, swarm: None, p2p: Default::default(), up: Default::default() })
+        Ok(Remote { agent, bases: vec![Base { origin, path: path.clone(), root: path }], canon: String::new(), cur: Default::default(), threads, swarm: None, p2p: Default::default(), up: Default::default(), disk: None })
     }
 
     /// A remote served by several mirrors (tried in order, the next one on errors): `roots` are the mirrors' bases
@@ -84,7 +86,16 @@ impl Remote {
             let path = if sub.is_empty() { root.clone() } else { format!("{root}/{sub}") };
             Ok(Base { origin, path, root })
         }).collect::<Result<Vec<_>>>()?;
-        Ok(Remote { agent, bases, canon: canon.trim_end_matches('/').to_string(), cur: Default::default(), threads, swarm: None, p2p: Default::default(), up: Default::default() })
+        Ok(Remote { agent, bases, canon: canon.trim_end_matches('/').to_string(), cur: Default::default(), threads, swarm: None, p2p: Default::default(), up: Default::default(), disk: None })
+    }
+
+    /// Keep whole files (root.json, files.json, dictionaries) in this directory.
+    pub fn with_disk(mut self, d: Option<std::path::PathBuf>) -> Remote { self.disk = d; self }
+
+    /// Absolute names (dictionaries) are shared by the segments and live next to their directories.
+    fn on_disk(&self, name: &str, ln: Option<u64>) -> Option<std::path::PathBuf> {
+        let d = self.disk.as_ref().filter(|_| ln.is_none())?;
+        Some(match name.strip_prefix('/') { Some(n) => d.parent()?.join(format!("@{}", n.replace('/', "@"))), None => d.join(name) })
     }
 
     /// Is this remote read over BitTorrent now?
@@ -113,6 +124,18 @@ impl Remote {
     }
 
     pub fn get(&self, name: &str, off: u64, ln: Option<u64>) -> Result<Vec<u8>> {
+        let Some(p) = self.on_disk(name, ln) else { return self.read(name, off, ln) };
+        if let Ok(b) = std::fs::read(&p) { return Ok(b); }
+        let b = self.read(name, off, ln)?;
+        // written aside first: another client may be reading. A cache that can't be written is only slower.
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let tmp = p.with_extension(format!("tmp{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+        let _ = std::fs::create_dir_all(p.parent().unwrap());
+        if std::fs::write(&tmp, &b).and_then(|_| std::fs::rename(&tmp, &p)).is_err() { let _ = std::fs::remove_file(&tmp); }
+        Ok(b)
+    }
+
+    fn read(&self, name: &str, off: u64, ln: Option<u64>) -> Result<Vec<u8>> {
         let Some(sw) = &self.swarm else { return self.http_get(name, off, ln) };
         if !self.bases.is_empty() && !self.p2p.load(Ordering::Relaxed) {
             match self.http_get(name, off, ln) {

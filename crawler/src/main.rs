@@ -47,6 +47,7 @@
 #![recursion_limit = "256"]
 
 mod junk;
+mod lists;
 mod mmsg;
 mod nodes;
 mod bencode;
@@ -883,10 +884,62 @@ fn interleave<T>(l: Vec<Vec<T>>) -> Vec<T> {
     v.into_iter().map(|x| x.1).collect()
 }
 
+/// in work or done already
+fn busy(e: Option<Ent>) -> bool { e.is_some_and(|e| matches!(e.st, S_LOOKUP | S_META | S_DONE)) }
+
+/// Starts a job for a hash that came with its peers, not from the DHT.
+fn launch_known(st: &Mutex<State>, stats: &Stats, ih: [u8; 20], peers: Vec<SocketAddr>, class: u8) {
+    let mut s = st.lock().unwrap();
+    let cur = ent(&s, &ih);
+    if busy(cur) { return; }
+    if cur.is_none() {
+        stats.new_ih.fetch_add(1, Relaxed);
+        let _ = s.out.write_all(&hashlog::ih_rec(&ih, now_s()));
+    }
+    // a copy in the disk queue or the retry log is stale from here on
+    let mut e = cur.unwrap_or_default();
+    e.st = S_META;
+    put(&mut s, &ih, e);
+    s.cls.insert(ih, class);
+    for c in [Y_LK, Y_PEERS, Y_JOB] { s.yld[class as usize][c] += 1; }
+    let _ = s.launch.send((ih, peers));
+}
+
+/// Goes through the whole list of a public tracker, rate announces a second, and launches jobs for the living hashes
+/// we have no metadata of, with the tracker's peers.
+/// base: its HTTP side, where the list is; by_http: there is no UDP side to announce to.
+async fn list_run(t: Arc<tracker::Tracker>, base: String, by_http: bool, peer_id: [u8; 20], http: reqwest::Client, tried: Arc<lists::Tried>, ls: Arc<lists::Stats>, st: Arc<Mutex<State>>, stats: Arc<Stats>, rate: f64) {
+    let mut tick = tokio::time::interval(Duration::from_secs_f64(1.0 / rate));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let slots = Arc::new(Semaphore::new(64));
+    loop {
+        let t0 = Instant::now();
+        let mut v: Vec<[u8; 20]> = vec![];
+        let r = lists::read(&http, &base, &ls, |b| {
+            let s = st.lock().unwrap();
+            v.extend(b.iter().filter(|ih| !busy(ent(&s, ih)) && !tried.has(ih)));
+            v.len() < lists::CAP
+        }).await;
+        if r.is_none() { ls.errors.fetch_add(1, Relaxed); eprintln!("list of {}: none, again in 10 min", t.host()); tokio::time::sleep(Duration::from_secs(600)).await; continue; }
+        else { eprintln!("list of {}: {} to ask for, {:.0} s", t.host(), v.len(), t0.elapsed().as_secs_f64()); }
+        for ih in v {
+            if busy(ent(&st.lock().unwrap(), &ih)) || !tried.first(&ih, now_s()) { continue; }
+            ls.wanted.fetch_add(1, Relaxed);
+            tick.tick().await;
+            let permit = slots.clone().acquire_owned().await.unwrap();
+            let (t, base, http, ls, st, stats) = (t.clone(), base.clone(), http.clone(), ls.clone(), st.clone(), stats.clone());
+            tokio::spawn(async move {
+                let _permit = permit;
+                match if by_http { lists::http_peers(&http, &base, &peer_id, &ih).await } else { t.peers(&ih).await } { Some(p) if !p.is_empty() => launch_known(&st, &stats, ih, p, 14), _ => { ls.nopeers.fetch_add(1, Relaxed); } }
+            });
+        }
+        // the list is big: not more than once an hour
+        tokio::time::sleep(Duration::from_secs(3600).saturating_sub(t0.elapsed())).await;
+    }
+}
+
 /// Goes through RuTracker, rate announces a second, and launches jobs for what we have no metadata of.
 async fn rutracker_run(t: Arc<rutracker::Rt>, st: Arc<Mutex<State>>, stats: Arc<Stats>, rate: f64) {
-    // in work or done already
-    let busy = |e: Option<Ent>| e.is_some_and(|e| matches!(e.st, S_LOOKUP | S_META | S_DONE));
     let mut tick = tokio::time::interval(Duration::from_secs_f64(1.0 / rate));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let slots = Arc::new(Semaphore::new(32));
@@ -921,20 +974,7 @@ async fn rutracker_run(t: Arc<rutracker::Rt>, st: Arc<Mutex<State>>, stats: Arc<
                 tokio::spawn(async move {
                     let _permit = permit;
                     let Some(peers) = t.peers(&ih).await.filter(|p| !p.is_empty()) else { return };
-                    let mut s = st.lock().unwrap();
-                    let cur = ent(&s, &ih);
-                    if busy(cur) { return; }
-                    if cur.is_none() {
-                        stats.new_ih.fetch_add(1, Relaxed);
-                        let _ = s.out.write_all(&hashlog::ih_rec(&ih, now_s()));
-                    }
-                    // a copy in the disk queue or the retry log is stale from here on
-                    let mut e = cur.unwrap_or_default();
-                    e.st = S_META;
-                    put(&mut s, &ih, e);
-                    s.cls.insert(ih, 13);
-                    for c in [Y_LK, Y_PEERS, Y_JOB] { s.yld[13][c] += 1; }
-                    let _ = s.launch.send((ih, peers));
+                    launch_known(&st, &stats, ih, peers, 13);
                 });
             }
             for id in ok { t.done(id); }
@@ -990,9 +1030,9 @@ fn due_retries(st: &mut State, stats: &Stats) {
 /// kinds of lookups: never tried, tried before, someone asked for it, refresh cycle; from the hot queue: seen on 1, 2-3, 4+ nodes, tried before
 /// not due yet but seen again; from the disk queue: tried before and the node that showed it is known
 /// a tracker says it has seeders: peers from the DHT, peers from the tracker (its packets are not counted); only leechers;
-/// a topic of RuTracker with peers from its tracker
-const CLASSES: usize = 14;
-const CLASS_NAMES: [&str; CLASSES] = ["new", "retry", "wanted", "relook", "hot1", "hot2", "hot4", "hot-retry", "hot-early", "retry-node", "trk-dht", "trk-peers", "trk-leech", "rutracker"];
+/// a topic of RuTracker with peers from its tracker; from the whole list of a public tracker, with its peers
+const CLASSES: usize = 15;
+const CLASS_NAMES: [&str; CLASSES] = ["new", "retry", "wanted", "relook", "hot1", "hot2", "hot4", "hot-retry", "hot-early", "retry-node", "trk-dht", "trk-peers", "trk-leech", "rutracker", "lists"];
 /// columns of State::yld
 const Y_LK: usize = 0;
 const Y_PK: usize = 1;
@@ -2047,9 +2087,25 @@ async fn main() {
         _ => None,
     };
 
+    // --lists HOST:PORT,...: trackers that give their whole list (http://HOST:PORT or https://: no UDP announces there); --list-rate announces a second to each
+    let lst = Arc::new(lists::Stats::default());
+    let mut lt = vec![];
+    let hosts = args.get("--lists", "");
+    if !hosts.is_empty() {
+        let tried = Arc::new(lists::Tried::open(qdir.join("lists.tried").to_string_lossy().into_owned(), now_s()).expect("lists.tried"));
+        let http = reqwest::Client::builder().connect_timeout(Duration::from_secs(10)).user_agent("dht-crawler").http09_responses().build().expect("http client");
+        for a in hosts.split(',').filter(|x| !x.is_empty()) {
+            let (scheme, host) = a.split_once("://").unwrap_or(("", a));
+            let base = format!("{}://{host}", if scheme == "https" { scheme } else { "http" });
+            let t = tracker::Tracker::start(host.to_string(), ctx.peer_id).await.expect("tracker socket");
+            tokio::spawn(list_run(t.clone(), base, !scheme.is_empty(), ctx.peer_id, http.clone(), tried.clone(), lst.clone(), st.clone(), stats.clone(), args.num::<f64>("--list-rate", "20").clamp(0.1, 100.0)));
+            lt.push(t);
+        }
+    }
+
     // metrics + pending cleanup
     {
-        let (trk, rt) = (trk.clone(), rt.clone());
+        let (trk, rt, lt, lst) = (trk.clone(), rt.clone(), lt.clone(), lst.clone());
         let (st, stats, meta_out, nodes_path, ctx, trap, metaq, due_path) = (st.clone(), stats.clone(), meta_out.clone(), nodes_path.clone(), ctx.clone(), trap.clone(), metaq.clone(), due_path.clone());
         tokio::spawn(async move {
             let t0 = Instant::now();
@@ -2105,6 +2161,7 @@ async fn main() {
                         for t in &trk { eprintln!("tracker {}", t.report()); }
                         if !trk.is_empty() { eprintln!("waiting hashes for the trackers: read={} valid={} aside={} | batches, ms for a slot, to take, to scrape, to announce: {:?}", x.waited.0, x.waited.1, x.aside.len(), x.sift_ms); }
                         if let Some(t) = &rt { eprintln!("rutracker: {}", t.report()); }
+                        if !lt.is_empty() { eprintln!("lists: {}", lst.report()); for t in &lt { eprintln!("list tracker {}", t.report()); } }
                         if x.lk_mode == LK_AB {
                             let v: Vec<String> = (0..4).map(|i| { let ([l, p, w, n, m], d) = (x.arms[i], ctx.stats.arm_dials[i].load(Relaxed)); let k = |a: u64, b: u64| a as f64 / b.max(1) as f64;
                                 format!("{i} lk={l} pk/lk={:.1} with peers={:.0}% peers/lk={:.1} dials={d} meta={m} ({:.1}/1000pk {:.1}/1000dials {:.1}/1000lk)", k(p, l), 100.0 * k(w, l), k(n, l), 1000.0 * k(m, p), 1000.0 * k(m, d), 1000.0 * k(m, l)) }).collect();

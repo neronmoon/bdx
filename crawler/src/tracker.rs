@@ -136,6 +136,8 @@ impl Tracker {
         Some(v)
     }
 
+    pub fn host(&self) -> &str { &self.host }
+
     pub fn report(&self) -> String {
         let g = |a: &AtomicU64| a.load(Relaxed);
         let s = &self.stats;

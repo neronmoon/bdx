@@ -41,7 +41,7 @@ fn parse_forum(b: &[u8]) -> Option<(usize, Vec<[u8; 20]>)> {
 }
 
 /// Peers of an announce reply (compact), None if it isn't one.
-fn parse_peers(b: &[u8]) -> Option<Vec<SocketAddr>> {
+pub fn parse_peers(b: &[u8]) -> Option<Vec<SocketAddr>> {
     let i = b.windows(7).position(|w| w == b"5:peers")? + 7;
     let c = i + b[i..].iter().take(8).position(|x| *x == b':')?;
     let n: usize = std::str::from_utf8(&b[i..c]).ok()?.parse().ok()?;

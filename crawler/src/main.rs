@@ -64,6 +64,7 @@ mod segext;
 mod segidx;
 mod pubr;
 mod rutracker;
+mod source;
 mod tracker;
 mod trkreg;
 mod trap;
@@ -949,7 +950,8 @@ async fn list_run(c: Arc<Lists>, a: String, tls: bool, by_http: bool, fixed: boo
     let j = judge(&c.rows, a.clone());
     let row = j.row.clone();
     let base = trkreg::base(&a, tls);
-    let slots = Arc::new(Semaphore::new(128));
+    let feed = source::Feed::new(j.clone(), c.st.clone(), c.stats.clone(), 14, rate, 128);
+    let udp = Arc::new(source::Announcer::Udp(t.clone()));
     let mut fails = 0;
     // the address is taken while waiting too: another name of it must not be asked meanwhile
     let path = c.reg.list_path(&a);
@@ -999,7 +1001,7 @@ async fn list_run(c: Arc<Lists>, a: String, tls: bool, by_http: bool, fixed: boo
         }
         fails = 0;
         eprintln!("list of {a}: {} seeded and {} others to ask for, {:.0} s", v.len(), leeched.len(), t0.elapsed().as_secs_f64());
-        let http = http.unwrap().0;
+        let ann = [if by_http { Arc::new(source::Announcer::http(http.unwrap().0, format!("{base}/announce"), c.peer_id, Default::default())) } else { udp.clone() }];
         let mut left = [v, leeched];
         // not more than once an hour, the lists are big
         let again = Duration::from_secs(c.reg.pause(&a).max(3600));
@@ -1007,23 +1009,11 @@ async fn list_run(c: Arc<Lists>, a: String, tls: bool, by_http: bool, fixed: boo
             // those with leechers only are worth little: better read the list again for new seeded ones
             if left[0].is_empty() && t0.elapsed() > again { break; }
             let Some(kind) = j.pick([left[0].len(), left[1].len()]) else { break };
-            let ih = &left[kind].pop().unwrap();
+            let ih = left[kind].pop().unwrap();
             row.left.store((left[0].len() + left[1].len()) as u64, Relaxed);
-            if busy(ent(&c.st.lock().unwrap(), ih)) || !c.tried.first(ih, now_s()) { continue; }
+            if feed.busy(&ih) || !c.tried.first(&ih, now_s()) { continue; }
             c.ls.wanted.fetch_add(1, Relaxed);
-            j.asked(*ih, kind, |ih| has_meta(&c.st, ih));
-            let n = rate.unwrap_or(j.rate(kind));
-            row.rate.store(n as u64, Relaxed);
-            tokio::time::sleep(Duration::from_secs_f64(1.0 / n)).await;
-            let permit = slots.clone().acquire_owned().await.unwrap();
-            let (t, base, http, c, row, ih) = (t.clone(), base.clone(), http.clone(), c.clone(), row.clone(), *ih);
-            tokio::spawn(async move {
-                let _permit = permit;
-                match if by_http { lists::http_peers(&http, &base, &c.peer_id, &ih).await } else { t.peers(&ih).await } {
-                    Some(p) if !p.is_empty() => { row.peers.fetch_add(1, Relaxed); launch_known(&c.st, &c.stats, ih, p, 14) }
-                    _ => { c.ls.nopeers.fetch_add(1, Relaxed); }
-                }
-            });
+            feed.push(ih, kind, &ann).await;
         }
         row.left.store(0, Relaxed);
         // the list is big: not more than once an hour
@@ -1059,17 +1049,15 @@ async fn trackers_run(c: Arc<Lists>, sources: String) {
     }
 }
 
-/// Goes through RuTracker, rate announces a second, and launches jobs for what we have no metadata of.
-async fn rutracker_run(j: Arc<lists::Judge>, t: Arc<rutracker::Rt>, st: Arc<Mutex<State>>, stats: Arc<Stats>, rate: f64) {
-    let mut tick = tokio::time::interval(Duration::from_secs_f64(1.0 / rate));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let slots = Arc::new(Semaphore::new(32));
+/// Goes through RuTracker for what we have no metadata of.
+async fn rutracker_run(feed: source::Feed, t: Arc<rutracker::Rt>, peer_id: [u8; 20]) {
+    let ann = [Arc::new(source::Announcer::http(t.http.clone(), rutracker::ANN.into(), peer_id, source::opt_of(rutracker::ANN)))];
     let (mut passes, mut wait) = (0, Duration::from_secs(10));
     loop {
         let Some((fresh, left)) = t.forums().await else {
             eprintln!("rutracker: no list of forums, again in {} s", wait.as_secs());
             tokio::time::sleep(wait).await;
-            wait = (2 * wait).min(rutracker::BREAK);
+            wait = (2 * wait).min(source::BREAK);
             continue;
         };
         wait = Duration::from_secs(10);
@@ -1081,24 +1069,14 @@ async fn rutracker_run(j: Arc<lists::Judge>, t: Arc<rutracker::Rt>, st: Arc<Mute
             let (mut lists, mut ok) = (vec![], vec![]);
             for id in ids {
                 let Some(mut v) = t.forum(id).await else { t.stats.errors.fetch_add(1, Relaxed); tokio::time::sleep(Duration::from_secs(5)).await; continue };
-                { let s = st.lock().unwrap(); v.retain(|ih| !busy(ent(&s, ih))); }
+                v.retain(|ih| !feed.busy(ih));
                 lists.push(v);
                 ok.push(id);
             }
             for ih in interleave(lists) {
-                if busy(ent(&st.lock().unwrap(), &ih)) || !t.first_try(&ih) { continue; }
+                if feed.busy(&ih) || !t.first_try(&ih) { continue; }
                 t.stats.wanted.fetch_add(1, Relaxed);
-                j.asked(ih, 0, |ih| has_meta(&st, ih));
-                if t.gone() { tokio::time::sleep(rutracker::BREAK).await; }
-                tick.tick().await;
-                let permit = slots.clone().acquire_owned().await.unwrap();
-                let (j, t, st, stats) = (j.clone(), t.clone(), st.clone(), stats.clone());
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    let Some(peers) = t.peers(&ih).await.filter(|p| !p.is_empty()) else { return };
-                    j.row.peers.fetch_add(1, Relaxed);
-                    launch_known(&st, &stats, ih, peers, 13);
-                });
+                feed.push(ih, 0, &ann).await;
             }
             for id in ok { t.done(id); }
             t.next_forums();
@@ -2206,12 +2184,23 @@ async fn main() {
     // --rutracker N: N announces a second for the topics of RuTracker we have no metadata of (0: off)
     let rt = match args.num::<f64>("--rutracker", "0") {
         n if n > 0.0 => {
-            let t = Arc::new(rutracker::Rt::new(ctx.peer_id, qdir.join("rutracker.done").to_string_lossy().into_owned()).expect("http client"));
-            tokio::spawn(rutracker_run(judge(&rows, "rutracker".into()), t.clone(), st.clone(), stats.clone(), n.min(50.0)));
+            let t = Arc::new(rutracker::Rt::new(qdir.join("rutracker.done").to_string_lossy().into_owned()).expect("http client"));
+            let feed = source::Feed::new(judge(&rows, "rutracker".into()), st.clone(), stats.clone(), 13, Some(n.min(50.0)), 32);
+            tokio::spawn(rutracker_run(feed, t.clone(), ctx.peer_id));
             Some(t)
         }
         _ => None,
     };
+
+    // --magnets FILE: a magnet link a line, from anywhere (source.rs)
+    match args.get("--magnets", "") {
+        p if !p.is_empty() => {
+            let feed = source::Feed::new(judge(&rows, "magnets".into()), st.clone(), stats.clone(), 14, None, 128);
+            let tried = lists::Tried::open(qdir.join("magnets.tried").to_string_lossy().into_owned(), now_s()).expect("magnets.tried");
+            tokio::spawn(source::magnets_run(feed, p, tried, ctx.peer_id, trk.iter().map(|t| Arc::new(source::Announcer::Udp(t.clone()))).collect()));
+        }
+        _ => {}
+    }
 
     // --lists HOST:PORT[=RATE],...: trackers that give their whole list, always kept (http://HOST:PORT or https://: no UDP
     // announces there); --tracker-sources default|URL,...: find more of them in public lists of trackers (trkreg.rs)

@@ -20,7 +20,7 @@ const ROUND_SECS: u64 = 24 * 3600;
 const ENTRY_MAX: usize = 1024;
 
 #[derive(Default)]
-pub struct Stats { pub lists: AtomicU64, pub seen: AtomicU64, pub alive: AtomicU64, pub wanted: AtomicU64, pub nopeers: AtomicU64, pub errors: AtomicU64 }
+pub struct Stats { pub lists: AtomicU64, pub seen: AtomicU64, pub alive: AtomicU64, pub wanted: AtomicU64, pub errors: AtomicU64 }
 
 /// One source of hashes with peers in work, whatever it is; rate: announces a second, by how many of its hashes give metadata.
 #[derive(Default)]
@@ -259,20 +259,10 @@ pub async fn read(http: &reqwest::Client, base: &str, to: std::net::SocketAddr, 
     Some(true)
 }
 
-/// Peers of one hash from a tracker that only speaks HTTP; like tracker.rs, with port 0 and taken back at once.
-pub async fn http_peers(http: &reqwest::Client, base: &str, peer_id: &[u8; 20], ih: &[u8; 20]) -> Option<Vec<std::net::SocketAddr>> {
-    let pct = |b: &[u8]| b.iter().map(|x| format!("%{x:02X}")).collect::<String>();
-    let url = format!("{base}/announce?info_hash={}&peer_id={}&port=0&uploaded=0&downloaded=0&left=1048576&compact=1&numwant=50", pct(ih), pct(peer_id));
-    let get = |u: String| async move { http.get(u).timeout(Duration::from_secs(10)).send().await.ok()?.bytes().await.ok() };
-    let r = get(format!("{url}&event=started")).await;
-    let _ = get(format!("{url}&event=stopped")).await;
-    crate::rutracker::parse_peers(&r?)
-}
-
 impl Stats {
     pub fn report(&self) -> String {
         let g = |a: &AtomicU64| a.load(Relaxed);
-        format!("lists={} seen={} alive={} wanted={} nopeers={} errors={}", g(&self.lists), g(&self.seen), g(&self.alive), g(&self.wanted), g(&self.nopeers), g(&self.errors))
+        format!("lists={} seen={} alive={} wanted={} errors={}", g(&self.lists), g(&self.seen), g(&self.alive), g(&self.wanted), g(&self.errors))
     }
 }
 

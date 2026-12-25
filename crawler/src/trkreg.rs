@@ -195,7 +195,8 @@ pub async fn check(reg: &Reg, a: &str, tls: bool, peer_id: [u8; 20], strict: boo
             if got.iter().flatten().any(|p| !p.is_empty()) { return Kind::Udp; }
         }
     }
-    for ih in &some { if lists::http_peers(&http, &base, &peer_id, ih).await.is_some_and(|p| !p.is_empty()) { return Kind::Http; } }
+    let ann = crate::source::Announcer::http(http, format!("{base}/announce"), peer_id, Default::default());
+    for ih in &some { if ann.peers(ih).await.is_some_and(|p| !p.is_empty()) { return Kind::Http; } }
     Kind::NoList
 }
 

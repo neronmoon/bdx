@@ -914,14 +914,21 @@ async fn list_run(t: Arc<tracker::Tracker>, base: String, by_http: bool, peer_id
     let slots = Arc::new(Semaphore::new(64));
     loop {
         let t0 = Instant::now();
-        let mut v: Vec<[u8; 20]> = vec![];
+        // the seeded ones first: they give metadata several times as often
+        let (mut v, mut leeched): (Vec<[u8; 20]>, Vec<[u8; 20]>) = (vec![], vec![]);
         let r = lists::read(&http, &base, &ls, |b| {
             let s = st.lock().unwrap();
-            v.extend(b.iter().filter(|ih| !busy(ent(&s, ih)) && !tried.has(ih)));
+            for (ih, seeded) in b {
+                if !seeded && leeched.len() >= lists::CAP || busy(ent(&s, ih)) || tried.has(ih) { continue; }
+                if *seeded { v.push(*ih) } else { leeched.push(*ih) }
+            }
             v.len() < lists::CAP
         }).await;
+        leeched.truncate(lists::CAP.saturating_sub(v.len()));
+        let seeded = v.len();
+        v.append(&mut leeched);
         if r.is_none() { ls.errors.fetch_add(1, Relaxed); eprintln!("list of {}: none, again in 10 min", t.host()); tokio::time::sleep(Duration::from_secs(600)).await; continue; }
-        else { eprintln!("list of {}: {} to ask for, {:.0} s", t.host(), v.len(), t0.elapsed().as_secs_f64()); }
+        else { eprintln!("list of {}: {} to ask for, {seeded} seeded, {:.0} s", t.host(), v.len(), t0.elapsed().as_secs_f64()); }
         for ih in v {
             if busy(ent(&st.lock().unwrap(), &ih)) || !tried.first(&ih, now_s()) { continue; }
             ls.wanted.fetch_add(1, Relaxed);
@@ -2095,10 +2102,11 @@ async fn main() {
         let tried = Arc::new(lists::Tried::open(qdir.join("lists.tried").to_string_lossy().into_owned(), now_s()).expect("lists.tried"));
         let http = reqwest::Client::builder().connect_timeout(Duration::from_secs(10)).user_agent("dht-crawler").http09_responses().build().expect("http client");
         for a in hosts.split(',').filter(|x| !x.is_empty()) {
+            let (a, rate) = a.split_once('=').map_or((a, None), |(a, r)| (a, r.parse::<f64>().ok().filter(|r| *r > 0.0)));
             let (scheme, host) = a.split_once("://").unwrap_or(("", a));
             let base = format!("{}://{host}", if scheme == "https" { scheme } else { "http" });
             let t = tracker::Tracker::start(host.to_string(), ctx.peer_id).await.expect("tracker socket");
-            tokio::spawn(list_run(t.clone(), base, !scheme.is_empty(), ctx.peer_id, http.clone(), tried.clone(), lst.clone(), st.clone(), stats.clone(), args.num::<f64>("--list-rate", "20").clamp(0.1, 100.0)));
+            tokio::spawn(list_run(t.clone(), base, !scheme.is_empty(), ctx.peer_id, http.clone(), tried.clone(), lst.clone(), st.clone(), stats.clone(), rate.unwrap_or(args.num("--list-rate", "20")).clamp(0.1, 100.0)));
             lt.push(t);
         }
     }

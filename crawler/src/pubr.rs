@@ -8,6 +8,7 @@
 //! max-age 15 s) lists the live segments. State (log offset and segment list) is in <dir>/state.json.
 use serde_json::{json, Value};
 use std::io::{Read, Seek, SeekFrom};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -16,6 +17,8 @@ pub struct Cfg {
     pub seg_secs: u64, pub fanout: usize, pub seg_max: u64, pub legacy: String, pub seg_bytes: u64, pub build_nice: i32,
     /// archived segments are folded into ones of up to this many torrents, in the background (0: off)
     pub fold_max: u64,
+    /// segments out of the manifest are deleted after this many seconds (0: kept for ever)
+    pub drop_old: u64,
     pub dist: Dist,
 }
 
@@ -311,13 +314,12 @@ fn fold(c: &Cfg, r2: &R2, segs: &[Value]) -> Result<Value, String> {
     Ok(seg)
 }
 
-/// Puts the folded segment in the place of its inputs; false if they are not there as they were.
-fn put_fold(segs: &mut Vec<Value>, seg: Value) -> bool {
+/// Puts the folded segment in the place of its inputs and returns them; None if they are not there as they were.
+fn put_fold(segs: &mut Vec<Value>, seg: Value) -> Option<Vec<Value>> {
     let ids = seg["raws"].as_array().cloned().unwrap_or_default();
-    let Some(i) = segs.iter().position(|s| Some(&s["id"]) == ids.first()) else { return false };
-    if i + ids.len() > segs.len() || segs[i..i + ids.len()].iter().zip(&ids).any(|(s, id)| s["id"] != *id) { return false; }
-    segs.splice(i..i + ids.len(), [seg]);
-    true
+    let Some(i) = segs.iter().position(|s| Some(&s["id"]) == ids.first()) else { return None };
+    if i + ids.len() > segs.len() || segs[i..i + ids.len()].iter().zip(&ids).any(|(s, id)| s["id"] != *id) { return None; }
+    Some(segs.splice(i..i + ids.len(), [seg]).collect())
 }
 
 /// Builds the segment of the dump files (joined by commas) and uploads it; returns its manifest entry without the log range.
@@ -389,7 +391,76 @@ fn publish_dump(c: &Cfg, r2: &R2, id: &str, level: u64, dump: &str, nice: i32, p
 fn put_manifest(c: &Cfg, r2: &R2, st: &Value, dicts: &Value) -> Result<Vec<u8>, String> {
     let b = manifest(c, st, dicts);
     r2.put(&c.bucket, &format!("{}/manifest.json", c.prefix), b.clone(), "application/json", "public, max-age=15")?;
+    PUBLISHED.store(now(), Relaxed);
     Ok(b)
+}
+
+/// when the manifest was last written by this process
+static PUBLISHED: AtomicU64 = AtomicU64::new(0);
+/// what an interrupted upload left is deleted a day after it was found: another machine may be uploading a segment
+/// (a rebuild) that gets into the manifest only when it's whole
+const ORPHAN_SECS: u64 = 86400;
+/// segments deleted in one round, so that new ones don't wait long
+const DROP_MAX: usize = 10;
+
+/// Puts segments that were just taken out of the list among those to delete; saved with the list itself.
+fn retire(st: &mut Value, gone: &[Value], at: u64) {
+    if !st["trash"].is_array() { st["trash"] = json!([]); }
+    let t = st["trash"].as_array_mut().unwrap();
+    for s in gone { t.push(json!({"id": s["id"], "btih": s["btih"], "at": at})); }
+}
+
+/// Is it a name this publisher gives to segments? Nothing else under the prefix is ever deleted.
+fn is_seg_id(id: &str) -> bool {
+    let hex = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    let num = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    id.len() == 25 && id.starts_with('c') && hex(&id[1..]) || id.strip_prefix('g').and_then(|x| x.split_once('-')).is_some_and(|(a, b)| num(a) && num(b))
+}
+
+/// Takes out of the trash what may be deleted now: old enough, and a manifest without it was written since. What is in
+/// use again (ids come from the content) just leaves the trash.
+fn pick_drop(st: &mut Value, age: u64, published: u64, now: u64) -> Vec<Value> {
+    let used: std::collections::HashSet<String> = st["segments"].as_array().unwrap().iter().filter_map(|s| s["id"].as_str().map(String::from)).collect();
+    let Some(t) = st["trash"].as_array_mut() else { return vec![] };
+    t.retain(|x| x["id"].as_str().is_some_and(|i| is_seg_id(i) && !used.contains(i)));
+    let mut out = vec![];
+    t.retain(|x| { let at = x["at"].as_u64().unwrap_or(now); let due = out.len() < DROP_MAX && now >= at + age && published > at; if due { out.push(x.clone()); } !due });
+    out
+}
+
+fn drop_old(c: &Cfg, r2: &R2, st: &mut Value) {
+    if c.drop_old == 0 { return; }
+    let due = pick_drop(st, c.drop_old, PUBLISHED.load(Relaxed), now());
+    if due.is_empty() { return; }
+    let used: Vec<Value> = st["segments"].as_array().unwrap().iter().map(|s| s["btih"].clone()).collect();
+    let (mut n, mut bytes, mut again) = (0, 0, vec![]);
+    for x in due {
+        let id = x["id"].as_str().unwrap();
+        let r = (|| -> Result<(), String> {
+            let del = |k: &str| match r2.delete(&c.bucket, k)? { 200..=299 | 404 => Ok(()), s => Err(format!("delete {k}: HTTP {s}")) };
+            for (k, sz) in r2.list(&c.bucket, &format!("{}/{id}/", c.prefix))? { del(&k)?; bytes += sz; }
+            match x["btih"].as_str() { Some(b) if !used.contains(&x["btih"]) => del(&format!("{}/t/{b}.torrent", c.prefix)), _ => Ok(()) }
+        })();
+        match r { Ok(()) => n += 1, Err(e) => { log(&format!("old segment {id}: {e}")); again.push(x); } }
+    }
+    st["trash"].as_array_mut().unwrap().extend(again);
+    save_state(c, st);
+    log(&format!("deleted {n} old segments, {} MB, {} wait", bytes >> 20, st["trash"].as_array().unwrap().len()));
+}
+
+/// Segments under the prefix that neither the list nor the trash knows: uploads cut short by a restart.
+fn find_orphans(c: &Cfg, r2: &R2, st: &mut Value) {
+    let keys = match r2.list(&c.bucket, &format!("{}/", c.prefix)) { Ok(k) => k, Err(e) => { log(&format!("orphans: {e}")); return } };
+    let mut known: std::collections::HashSet<String> = st["segments"].as_array().unwrap().iter().chain(st["trash"].as_array().into_iter().flatten()).filter_map(|s| s["id"].as_str().map(String::from)).collect();
+    let mut found = vec![];
+    for (k, _) in keys {
+        let Some(id) = k.strip_prefix(&format!("{}/", c.prefix)).and_then(|k| k.split_once('/')).map(|x| x.0) else { continue };
+        if is_seg_id(id) && known.insert(id.to_string()) { found.push(json!({"id": id})); }
+    }
+    if found.is_empty() { return; }
+    log(&format!("{} segments are in nobody's list: deleted in a day", found.len()));
+    retire(st, &found, now() + ORPHAN_SECS);
+    save_state(c, st);
 }
 
 /// A snapshot of the manifest (immutable, <prefix>/snap/<seq>.json) as a torrent, and a BEP 46 pointer to it:
@@ -452,6 +523,7 @@ pub fn run(c: Cfg) {
     log(&format!("start: offset {}, {} segments", st["offset"], st["segments"].as_array().unwrap().len()));
     // the state may have been changed while stopped (exp/10-rebuild): readers get it now, not after the first new segment
     if !st["segments"].as_array().unwrap().is_empty() { if let Err(e) = put_manifest(&c, &r2, &st, &dicts) { log(&format!("manifest: {e}")); } }
+    if c.drop_old > 0 { find_orphans(&c, &r2, &mut st); }
     let mut behind = false;
     loop {
         if !behind { std::thread::sleep(Duration::from_secs(c.seg_secs)); }
@@ -461,7 +533,8 @@ pub fn run(c: Cfg) {
             match folding.take().unwrap().join().unwrap_or_else(|_| Err("panicked".into())) {
                 Ok(seg) => {
                     let (id, k) = (seg["id"].clone(), seg["raws"].as_array().map_or(0, |a| a.len()));
-                    if put_fold(st["segments"].as_array_mut().unwrap(), seg) {
+                    if let Some(old) = put_fold(st["segments"].as_array_mut().unwrap(), seg) {
+                        if c.drop_old > 0 { retire(&mut st, &old, now()); }
                         save_state(&c, &st);
                         if let Err(e) = put_manifest(&c, &r2, &st, &dicts) { log(&format!("manifest: {e}")); }
                         log(&format!("folded {k} segments into {id}, {} now", st["segments"].as_array().unwrap().len()));
@@ -521,6 +594,7 @@ pub fn run(c: Cfg) {
                     ns.push(seg);
                     ns.extend_from_slice(&segs[i + k..]);
                     st["seq"] = json!(seq); st["segments"] = json!(ns);
+                    if c.drop_old > 0 { retire(&mut st, &segs[i..i + k], now()); }
                     save_state(&c, &st);
                     if let Err(e) = put_manifest(&c, &r2, &st, &dicts) { log(&format!("manifest: {e}")); }
                 }
@@ -536,6 +610,7 @@ pub fn run(c: Cfg) {
             Ok(_) => {}
         }
         trim_log(&c, &r2, &mut st);
+        drop_old(&c, &r2, &mut st);
     }
 }
 
@@ -622,10 +697,27 @@ mod tests {
         v[4]["raw"] = json!(false);
         assert_eq!(super::pick_fold(&v, 100), None);
         let f = json!({"id": "f", "raws": ["gap", "b"]});
-        assert!(!super::put_fold(&mut v, json!({"id": "f", "raws": ["gap", "c"]})));
-        assert!(super::put_fold(&mut v, f.clone()));
+        assert!(super::put_fold(&mut v, json!({"id": "f", "raws": ["gap", "c"]})).is_none());
+        assert_eq!(super::put_fold(&mut v, f.clone()).unwrap().iter().map(|s| s["id"].as_str().unwrap()).collect::<Vec<_>>(), ["gap", "b"]);
         assert_eq!(v.iter().map(|s| s["id"].as_str().unwrap()).collect::<Vec<_>>(), ["old", "a", "f", "c", "d", "e"]);
-        assert!(!super::put_fold(&mut v, f));
+        assert!(super::put_fold(&mut v, f).is_none());
+    }
+
+    #[test]
+    fn drops_only_what_nobody_reads() {
+        let id = |c: char| format!("c{}", c.to_string().repeat(24));
+        assert!(super::is_seg_id(&id('a')) && super::is_seg_id("g1798-12"));
+        for bad in ["", "dicts", "t", "snap", "raw", "manifest.json", "g1-", "g-1", "c12", &id('z'), "../x"] { assert!(!super::is_seg_id(bad), "{bad}"); }
+        let mut st = json!({"segments": [{"id": id('a')}]});
+        assert!(super::pick_drop(&mut st, 900, 5000, 5000).is_empty());
+        super::retire(&mut st, &[json!({"id": id('a')}), json!({"id": id('b'), "btih": "x"}), json!({"id": "dicts"})], 1000);
+        super::retire(&mut st, &[json!({"id": id('d')})], 1500);
+        // too early; no manifest written since; then only b, as a is in use again and d is younger
+        assert!(super::pick_drop(&mut st, 900, 1001, 1899).is_empty());
+        assert!(super::pick_drop(&mut st, 900, 1000, 1900).is_empty());
+        let d = super::pick_drop(&mut st, 900, 1001, 1900);
+        assert_eq!((d.len(), d[0]["id"].as_str().unwrap()), (1, id('b').as_str()));
+        assert_eq!(st["trash"], json!([{"id": id('d'), "btih": null, "at": 1500}]));
     }
 
     #[test]

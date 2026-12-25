@@ -1699,7 +1699,7 @@ fn seg_tools(a: Args, sub: &str) {
 
 fn pub_cfg(a: &Args, log: String, dir: String) -> pubr::Cfg {
     let sign = Some(a.get("--sign-key", "")).filter(|s| !s.is_empty()).map(|p| dist::read_key(&p).expect("read --sign-key (hex seed)"));
-    pubr::Cfg { log, dir, fold_max: a.num("--fold-max", "0"), bucket: a.get("--pub-bucket", ""), prefix: a.get("--pub-prefix", "live"),
+    pubr::Cfg { log, dir, fold_max: a.num("--fold-max", "0"), drop_old: a.num("--drop-old", "0"), bucket: a.get("--pub-bucket", ""), prefix: a.get("--pub-prefix", "live"),
         dicts: a.get("--pub-dicts", "dicts"), dict_key: a.get("--pub-dict-key", "/live/dicts/d1"),
         seg_secs: a.num("--seg-secs", "60"), fanout: a.num("--fanout", "8"), seg_max: a.num("--seg-max", "40000"), seg_bytes: a.num("--seg-bytes", "20000000"),
         build_nice: a.num("--build-nice", "5"), legacy: a.get("--pub-legacy", ""),

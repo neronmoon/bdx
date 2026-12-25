@@ -1041,6 +1041,20 @@ async fn trackers_run(c: Arc<Lists>, sources: String) {
     }
 }
 
+/// What the forums have that we lack, forum by forum, and the forums that could be read.
+async fn forums_load(feed: &source::Feed, t: &rutracker::Rt, ids: &[String], gap: Duration) -> (Vec<Vec<[u8; 20]>>, Vec<String>) {
+    let (mut lists, mut ok) = (vec![], vec![]);
+    for id in ids {
+        let Some(mut v) = t.forum(id).await else { t.stats.errors.fetch_add(1, Relaxed); tokio::time::sleep(Duration::from_secs(5)).await; continue };
+        v.retain(|ih| !feed.busy(ih));
+        v.shrink_to_fit();
+        lists.push(v);
+        ok.push(id.clone());
+        tokio::time::sleep(gap).await;
+    }
+    (lists, ok)
+}
+
 /// Goes through RuTracker for what we have no metadata of.
 async fn rutracker_run(feed: source::Feed, t: Arc<rutracker::Rt>, peer_id: [u8; 20]) {
     let ann = [Arc::new(source::Announcer::http(t.http.clone(), rutracker::ANN.into(), peer_id, source::opt_of(rutracker::ANN)))];
@@ -1057,21 +1071,22 @@ async fn rutracker_run(feed: source::Feed, t: Arc<rutracker::Rt>, peer_id: [u8; 
         if fresh && passes > 0 { tokio::time::sleep(Duration::from_secs(86400)).await; }
         passes += 1;
         // many forums at once: most of a forum is held by a few peers, and they don't take a connection for every topic at once
-        for ids in left.chunks(150) {
-            let (mut lists, mut ok) = (vec![], vec![]);
-            for id in ids {
-                let Some(mut v) = t.forum(id).await else { t.stats.errors.fetch_add(1, Relaxed); tokio::time::sleep(Duration::from_secs(5)).await; continue };
-                v.retain(|ih| !feed.busy(ih));
-                lists.push(v);
-                ok.push(id);
-            }
-            for ih in interleave(lists) {
-                if feed.busy(&ih) || !t.first_try(&ih) { continue; }
-                t.stats.wanted.fetch_add(1, Relaxed);
-                feed.push(ih, 0, &ann).await;
-            }
-            for id in ok { t.done(id); }
+        let mut parts = left.chunks(150);
+        let mut cur = match parts.next() { Some(ids) => forums_load(&feed, &t, ids, Duration::ZERO).await, None => continue };
+        loop {
+            // the next ones are read meanwhile, without haste: the source does not stand still between them
+            let ahead = async { match parts.next() { Some(ids) => Some(forums_load(&feed, &t, ids, Duration::from_secs(1)).await), None => None } };
+            let work = async {
+                for ih in interleave(std::mem::take(&mut cur.0)) {
+                    if feed.busy(&ih) || !t.first_try(&ih) { continue; }
+                    t.stats.wanted.fetch_add(1, Relaxed);
+                    feed.push(ih, 0, &ann).await;
+                }
+            };
+            let ((), next) = tokio::join!(work, ahead);
+            for id in &cur.1 { t.done(id); }
             t.next_forums();
+            match next { Some(n) => cur = n, None => break }
         }
     }
 }

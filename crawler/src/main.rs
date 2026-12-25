@@ -650,8 +650,8 @@ fn sight(st: &mut State, stats: &Stats, ih: &[u8], src: &str, from: SocketAddr) 
     if cur.is_none() {
         stats.new_ih.fetch_add(1, Relaxed);
         match src {
-            "s" => stats.new_sample.fetch_add(1, Relaxed),
-            "g" => stats.new_gp.fetch_add(1, Relaxed),
+            "s" => { st.queue.own[k[0] as usize] += 1; stats.new_sample.fetch_add(1, Relaxed) }
+            "g" => { st.queue.others[k[0] as usize] += 1; stats.new_gp.fetch_add(1, Relaxed) }
             _ => stats.new_ann.fetch_add(1, Relaxed),
         };
         let _ = st.out.write_all(&hashlog::ih_rec(&k, now_s()));
@@ -2363,6 +2363,7 @@ async fn main() {
                         if let Some(t) = trap.as_ref() { eprintln!("trap stats: ann_sent={} {}", stats.ann_sent.load(Relaxed), t.stats.json()); }
                         eprintln!("sampling, untried hashes: {}", x.requery.report());
                         eprintln!("areas: {}", x.queue.report());
+                        eprintln!("new hashes by first byte: {}", x.queue.report_new());
                         eprintln!("mix: lookups {:.1}% of packets, disk queue {:.0}% of the fillers, fresh waiting {}", x.share * 100.0, x.filler.disk() * 100.0, x.hot[1..].iter().map(|q| q.len()).sum::<usize>());
                         let (used, free) = heap_mb();
                         eprintln!("mem: rss={} heap={used} free={free} track={} junk_ports={} junk_hosts={} | queue={} requery={} seen={} fn={} resp={} ids={} good={} pending={} gp_out={} timers={} dead={} good_tr={} shed={} trims={trims} longest_ms={trim_ms}",

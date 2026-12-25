@@ -155,6 +155,9 @@ pub struct Areas<T> {
     cap: usize, next: usize, turn: u32, n: usize,
     /// nodes taken and untried hashes shown since the start, by the first hex digit
     pub asked: [u64; 16], pub fresh: [u64; 16],
+    /// hashes never met before, by the first byte: shown by the nodes we asked, and asked for by others. Other crawlers go
+    /// through the space area by area, so the second kind says nothing about how evenly we do.
+    pub own: Vec<u32>, pub others: Vec<u32>,
 }
 pub const AREAS: usize = 4096;
 const MISC_CAP: usize = 20_000;
@@ -165,7 +168,7 @@ impl<T> Areas<T> {
     /// cap: places in total, 0: no limit
     pub fn new(cap: usize) -> Self {
         Areas { q: (0..AREAS).map(|_| VecDeque::new()).collect(), some: [0; AREAS / 64], misc: VecDeque::new(),
-            cap: if cap == 0 { usize::MAX } else { (cap / AREAS).max(1) }, next: 0, turn: 0, n: 0, asked: [0; 16], fresh: [0; 16] }
+            cap: if cap == 0 { usize::MAX } else { (cap / AREAS).max(1) }, next: 0, turn: 0, n: 0, asked: [0; 16], fresh: [0; 16], own: vec![0; 256], others: vec![0; 256] }
     }
     pub fn has_room(&self, id: &[u8; 20]) -> bool { self.q[area(id)].len() < self.cap }
     pub fn push(&mut self, id: &[u8; 20], x: T) { let a = area(id); self.q[a].push_back(x); self.some[a / 64] |= 1 << (a % 64); self.n += 1; }
@@ -210,6 +213,7 @@ impl<T> Areas<T> {
         self.n = self.q.iter().map(|q| q.len()).sum();
     }
 
+    pub fn report_new(&self) -> String { format!("own={:?} others={:?}", self.own, self.others).replace(", ", ",") }
     pub fn report(&self) -> String { format!("{} of {AREAS} filled, {} wait, asked={:?} fresh={:?}", self.filled(), self.n, self.asked, self.fresh) }
 }
 

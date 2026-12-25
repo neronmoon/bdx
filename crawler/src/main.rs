@@ -997,12 +997,23 @@ async fn list_run(c: Arc<Lists>, a: String, tls: bool, by_http: bool, fixed: boo
         let mut left = [v, leeched];
         // not more than once an hour, the lists are big
         let again = Duration::from_secs(c.reg.pause(&a).max(3600));
+        // seeded a moment ago
+        let mut sure: Vec<[u8; 20]> = vec![];
         while t0.elapsed() < Duration::from_secs(lists::OLD) {
             // those with leechers only are worth little: better read the list again for new seeded ones
-            if left[0].is_empty() && t0.elapsed() > again { break; }
-            let Some(kind) = j.pick([left[0].len(), left[1].len()]) else { break };
-            let ih = left[kind].pop().unwrap();
+            if left[0].is_empty() && sure.is_empty() && t0.elapsed() > again { break; }
+            let Some(kind) = j.pick([left[0].len() + sure.len(), left[1].len()]) else { break };
             row.left.store((left[0].len() + left[1].len()) as u64, Relaxed);
+            // the list gets old while it is worked on: a third of its seeders are gone after an hour and a half, in places two thirds.
+            // One packet tells of a whole batch
+            if kind == 0 && sure.is_empty() && !by_http && t0.elapsed() > lists::CHECK_AFTER {
+                let mut b = vec![];
+                while b.len() < tracker::BATCH { let Some(ih) = left[0].pop() else { break }; if !feed.busy(&ih) && !c.tried.has(&ih) { b.push(ih); } }
+                if b.is_empty() { continue; }
+                sure = match t.scrape(&b).await { Some(r) => b.into_iter().zip(r).filter(|(_, x)| x.0 > 0).map(|x| x.0).collect(), None => b };
+                continue;
+            }
+            let Some(ih) = (if kind == 0 { sure.pop() } else { None }).or_else(|| left[kind].pop()) else { continue };
             if feed.busy(&ih) || !c.tried.first(&ih, now_s()) { continue; }
             c.ls.wanted.fetch_add(1, Relaxed);
             feed.push(ih, kind, &ann).await;

@@ -14,6 +14,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 pub const CAP: [usize; 2] = [300_000, 50_000];
 /// a list older than this is not worth going on with
 pub const OLD: u64 = 4 * 3600;
+/// the seeders in a list older than this are looked at again before a hash is worked on
+pub const CHECK_AFTER: Duration = Duration::from_secs(600);
 /// a hash that gave nothing is asked for again in the next round of this length
 const ROUND_SECS: u64 = 24 * 3600;
 /// one entry is ~70 bytes, more with a name; what is cut off by the end of a chunk is shorter than this

@@ -760,14 +760,17 @@ impl Aside { fn new(ih: [u8; 20], origin: Option<SocketAddr>, shown: bool) -> As
 /// a tracker that is gone for now must not hold up what the others have seen
 const ASIDE_MAX: Duration = Duration::from_secs(60);
 
-/// Up to n of them that the tracker with this bit wasn't asked about.
-fn take_aside(st: &mut State, n: usize, bit: u8) -> Vec<Aside> {
+/// Bits of the trackers that answer now.
+fn trackers_up(all: &[Arc<tracker::Tracker>]) -> u8 { all.iter().enumerate().take(8).filter(|(_, t)| t.down().is_none()).fold(0, |m, (i, _)| m | 1 << i) }
+
+/// Up to n of them that the tracker with this bit wasn't asked about. up: trackers_up(); there is no waiting for the others.
+fn take_aside(st: &mut State, n: usize, bit: u8, up: u8) -> Vec<Aside> {
     let mut v = vec![];
     for _ in 0..st.aside.len() {
         if v.len() >= n { break; }
         let a = st.aside.pop_front().unwrap();
         if a.asked & bit == 0 { v.push(a); }
-        else if a.since.elapsed() > ASIDE_MAX { no_seeder(st, &a.ih, a.origin, a.shown); }
+        else if up & !a.asked == 0 || a.since.elapsed() > ASIDE_MAX { no_seeder(st, &a.ih, a.origin, a.shown); }
         else { st.aside.push_back(a); }
     }
     v
@@ -805,8 +808,8 @@ fn take_waiting(st: &mut State, n: usize) -> Vec<([u8; 20], Option<SocketAddr>)>
 }
 
 /// Takes up to n waiting hashes off the disk queue, best first; they are in work (S_LOOKUP) from here on.
-fn take_disk(st: &mut State, stats: &Stats, n: usize, bit: u8) -> Vec<Aside> {
-    let mut v = take_aside(st, n, bit);
+fn take_disk(st: &mut State, stats: &Stats, n: usize, bit: u8, up: u8) -> Vec<Aside> {
+    let mut v = take_aside(st, n, bit, up);
     // stale copies are cheap to skip, but not without end under the lock
     for _ in 0..20 * n {
         if v.len() >= n { break; }
@@ -866,7 +869,7 @@ async fn sift(j: Arc<lists::Judge>, t: Arc<tracker::Tracker>, all: Arc<Vec<Arc<t
         let t1 = Instant::now();
         let (v, first) = {
             let mut s = st.lock().unwrap();
-            let mut v = take_disk(&mut s, &stats, tracker::BATCH, bit);
+            let mut v = take_disk(&mut s, &stats, tracker::BATCH, bit, trackers_up(&all));
             let first = v.len();
             // the long queue: one tracker a day for each
             v.extend(take_waiting(&mut s, tracker::BATCH - first).into_iter().map(|(ih, o)| Aside { asked: !bit, ..Aside::new(ih, o, false) }));
@@ -882,6 +885,7 @@ async fn sift(j: Arc<lists::Judge>, t: Arc<tracker::Tracker>, all: Arc<Vec<Arc<t
             let _permit = permit;
             let mut seeded = vec![];
             {
+                let up = trackers_up(&all);
                 let mut s = st.lock().unwrap();
                 match r {
                     Some(r) => for (i, (a, (seeds, leech))) in v.into_iter().zip(r).enumerate() {
@@ -889,7 +893,7 @@ async fn sift(j: Arc<lists::Judge>, t: Arc<tracker::Tracker>, all: Arc<Vec<Arc<t
                         if i < first && a.asked > 0 { s.sift_more[0] += 1; s.sift_more[1] += (seeds > 0) as u64; }
                         // only leechers: 2 % of them give metadata, not worth an announce for a hash that failed before
                         if seeds > 0 || leech > 0 && mode != "0" && i < first && ent(&s, &ih).is_some_and(|e| e.tries == 0) { seeded.push((ih, o, seeds > 0)); }
-                        else if shown && (a.asked | bit).count_ones() < all.len() as u32 && s.aside.len() < ASIDE_CAP { s.aside.push_back(Aside { asked: a.asked | bit, ..a }); }
+                        else if shown && up & !(a.asked | bit) != 0 && s.aside.len() < ASIDE_CAP { s.aside.push_back(Aside { asked: a.asked | bit, ..a }); }
                         else { no_seeder(&mut s, &ih, o, shown); }
                     },
                     // no answer: back where they were

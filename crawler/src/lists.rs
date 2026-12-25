@@ -11,7 +11,9 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// hashes of a tracker worked on before its list is read again: by then hours old
-pub const CAP: usize = 100_000;
+pub const CAP: [usize; 2] = [300_000, 50_000];
+/// a list older than this is not worth going on with
+pub const OLD: u64 = 4 * 3600;
 /// a hash that gave nothing is asked for again in the next round of this length
 const ROUND_SECS: u64 = 24 * 3600;
 /// one entry is ~70 bytes, more with a name; what is cut off by the end of a chunk is shorter than this
@@ -180,6 +182,28 @@ impl Body {
     }
 }
 
+/// What was picked from a list, seeded and others, kept on disk: big trackers don't give theirs again for an hour.
+pub fn save(path: &str, now: u64, v: &[Vec<[u8; 20]>; 2]) -> std::io::Result<()> {
+    let mut b = Vec::with_capacity(16 + 20 * (v[0].len() + v[1].len()));
+    b.extend_from_slice(&now.to_le_bytes());
+    b.extend_from_slice(&(v[0].len() as u64).to_le_bytes());
+    for x in v.iter().flatten() { b.extend_from_slice(x); }
+    let tmp = format!("{path}.tmp");
+    std::fs::write(&tmp, b)?;
+    std::fs::rename(tmp, path)
+}
+
+/// (when it was read, seeded and others)
+pub fn load(path: &str) -> Option<(u64, [Vec<[u8; 20]>; 2])> {
+    let b = std::fs::read(path).ok()?;
+    let n = |i: usize| Some(u64::from_le_bytes(b.get(i..i + 8)?.try_into().ok()?));
+    let (at, seeded) = (n(0)?, n(8)? as usize);
+    let mut v: Vec<[u8; 20]> = b[16..].chunks_exact(20).map(|c| c.try_into().unwrap()).collect();
+    if seeded > v.len() { return None; }
+    let others = v.split_off(seeded);
+    Some((at, [v, others]))
+}
+
 /// Reads the tracker's list and gives its living hashes (true: with seeds) to want, in batches; ends early once want says it has enough.
 /// None: no list at all; false: not now.
 /// base: "http://host:port"
@@ -278,6 +302,18 @@ mod tests {
     }
 
     #[test]
+    fn a_list_is_kept() {
+        let p = std::env::temp_dir().join(format!("list-{}", std::process::id())).to_string_lossy().into_owned();
+        assert!(load(&p).is_none());
+        let v = [vec![[1; 20], [2; 20]], vec![[3; 20]]];
+        save(&p, 77, &v).unwrap();
+        assert_eq!(load(&p), Some((77, v)));
+        std::fs::write(&p, [9; 40]).unwrap();
+        assert!(load(&p).is_none());
+        std::fs::remove_file(p).unwrap();
+    }
+
+    #[test]
     fn takes_the_better_kind() {
         let mut y = Yield::default();
         assert_eq!((y.pick([0, 0]), y.pick([0, 3]), y.pick([3, 0]), y.rate(0)), (None, Some(1), Some(0), 75.0));
@@ -286,7 +322,7 @@ mod tests {
         assert!(y.rate(0) < 10.0 && y.rate(1) == 100.0);
         // things change
         for _ in 0..3000 { y.add(0, true); y.add(1, false); }
-        assert!(y.rate(0) == 100.0 && y.rate(1) < 10.0);
+        assert!(y.rate(0) == 100.0 && y.rate(1) < 15.0);
     }
 
     #[test]

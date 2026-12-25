@@ -928,10 +928,12 @@ async fn list_run(c: Arc<Lists>, a: String, tls: bool, by_http: bool, fixed: boo
     let mut fails = 0;
     let mut y = lists::Yield::default();
     // the address is taken while waiting too: another name of it must not be asked meanwhile
+    let path = c.reg.list_path(&a);
+    let mut saved = lists::load(&path).filter(|(at, _)| now_s() < at + lists::OLD);
     if from > now_s() { if let Some((_, ip)) = trkreg::client(&a, !fixed).await { let mut on = c.on.lock().unwrap(); if !on.values().any(|i| *i == ip) { on.insert(a.clone(), ip); c.reg.take(ip); } } }
-    tokio::time::sleep(Duration::from_secs(from.saturating_sub(now_s()))).await;
+    if saved.is_none() { tokio::time::sleep(Duration::from_secs(from.saturating_sub(now_s()))).await; }
     loop {
-        let t0 = Instant::now();
+        let mut t0 = Instant::now();
         let (mut v, mut leeched): (Vec<[u8; 20]>, Vec<[u8; 20]>) = (vec![], vec![]);
         let http = trkreg::client(&a, !fixed).await;
         // another name of a tracker that is in work already
@@ -942,16 +944,23 @@ async fn list_run(c: Arc<Lists>, a: String, tls: bool, by_http: bool, fixed: boo
             c.reg.take(*ip);
         }
         let r = match &http {
+            // what the last run left
+            Some(_) if saved.is_some() => {
+                let (at, l) = saved.take().unwrap();
+                [v, leeched] = l;
+                t0 = t0.checked_sub(Duration::from_secs(now_s().saturating_sub(at))).unwrap_or(t0);
+                Some(true)
+            }
             Some((http, to)) => {
                 c.reg.read_now(&a, now_s());
                 lists::read(http, &base, *to, &c.ls, |b| {
                     let s = c.st.lock().unwrap();
                     for (ih, seeded) in b {
-                        if (if *seeded { v.len() } else { leeched.len() }) >= lists::CAP || busy(ent(&s, ih)) || c.tried.has(ih) { continue; }
+                        if (if *seeded { v.len() >= lists::CAP[0] } else { leeched.len() >= lists::CAP[1] }) || busy(ent(&s, ih)) || c.tried.has(ih) { continue; }
                         if *seeded { v.push(*ih) } else { leeched.push(*ih) }
                     }
-                    v.len() < lists::CAP || leeched.len() < lists::CAP
-                }).await
+                    v.len() < lists::CAP[0] || leeched.len() < lists::CAP[1]
+                }).await.inspect(|ok| if *ok { let _ = lists::save(&path, now_s(), &[v.clone(), leeched.clone()]); })
             }
             None => None,
         };
@@ -968,8 +977,11 @@ async fn list_run(c: Arc<Lists>, a: String, tls: bool, by_http: bool, fixed: boo
         eprintln!("list of {a}: {} seeded and {} others to ask for, {:.0} s", v.len(), leeched.len(), t0.elapsed().as_secs_f64());
         let http = http.unwrap().0;
         let mut left = [v, leeched];
-        // by then the list is old: read it again
-        while t0.elapsed() < Duration::from_secs(4 * 3600) {
+        // not more than once an hour, the lists are big
+        let again = Duration::from_secs(c.reg.pause(&a).max(3600));
+        while t0.elapsed() < Duration::from_secs(lists::OLD) {
+            // those with leechers only are worth little: better read the list again for new seeded ones
+            if left[0].is_empty() && t0.elapsed() > again { break; }
             let Some(kind) = y.pick([left[0].len(), left[1].len()]) else { break };
             let ih = &left[kind].pop().unwrap();
             row.left.store((left[0].len() + left[1].len()) as u64, Relaxed);

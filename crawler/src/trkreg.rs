@@ -128,6 +128,9 @@ impl Reg {
         true
     }
 
+    /// where to keep what was picked from its list
+    pub fn list_path(&self, a: &str) -> String { std::path::Path::new(&self.path).with_file_name(format!("list.{}.bin", a.replace(':', "_"))).to_string_lossy().into_owned() }
+
     pub fn pause(&self, a: &str) -> u64 { self.m.lock().unwrap().get(a).map_or(0, |r| r.pause) }
 
     /// It said: too often. Seconds to wait now.

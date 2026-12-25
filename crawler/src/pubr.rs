@@ -450,6 +450,8 @@ pub fn run(c: Cfg) {
     let mut last_snap: Option<Instant> = None;
     let mut st = load_state(&c);
     log(&format!("start: offset {}, {} segments", st["offset"], st["segments"].as_array().unwrap().len()));
+    // the state may have been changed while stopped (exp/10-rebuild): readers get it now, not after the first new segment
+    if !st["segments"].as_array().unwrap().is_empty() { if let Err(e) = put_manifest(&c, &r2, &st, &dicts) { log(&format!("manifest: {e}")); } }
     let mut behind = false;
     loop {
         if !behind { std::thread::sleep(Duration::from_secs(c.seg_secs)); }

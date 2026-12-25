@@ -169,14 +169,22 @@ pub async fn check(a: &str, tls: bool, peer_id: [u8; 20], strict: bool) -> Kind 
     Kind::NoList
 }
 
-/// The public lists of trackers, read whole into the registry.
-pub async fn fetch(reg: &Reg, sources: &str) {
-    let Ok(c) = reqwest::Client::builder().timeout(Duration::from_secs(60)).user_agent("dht-crawler").build() else { return };
+/// The public lists of trackers, read whole into the registry; true if all of them answered.
+pub async fn fetch(reg: &Reg, sources: &str) -> bool {
+    let Ok(c) = reqwest::Client::builder().timeout(Duration::from_secs(60)).user_agent("dht-crawler").build() else { return false };
+    let mut all = true;
     for u in sources.split(',').filter(|u| !u.is_empty()) {
         let mut t = vec![];
-        if let Ok(mut r) = c.get(u).send().await { if r.status().is_success() { while let Ok(Some(b)) = r.chunk().await { t.extend_from_slice(&b); if t.len() > 3 << 20 { break; } } } }
+        // GitHub drops a request now and then, a copy of its files is on a CDN
+        let cdn = u.strip_prefix("https://raw.githubusercontent.com/").map(|p| { let f: Vec<&str> = p.splitn(4, '/').collect(); format!("https://cdn.jsdelivr.net/gh/{}/{}@{}/{}", f[0], f.get(1).unwrap_or(&""), f.get(2).unwrap_or(&""), f.get(3).unwrap_or(&"")) });
+        for u in [Some(u.to_string()), cdn].into_iter().flatten() {
+            if !t.is_empty() { break; }
+            if let Ok(mut r) = c.get(u).send().await { if r.status().is_success() { while let Ok(Some(b)) = r.chunk().await { t.extend_from_slice(&b); if t.len() > 3 << 20 { break; } } } }
+        }
+        all &= !t.is_empty();
         eprintln!("trackers: {} new of {} bytes from {u}", reg.add(&String::from_utf8_lossy(&t), 5000), t.len());
     }
+    all
 }
 
 #[cfg(test)]

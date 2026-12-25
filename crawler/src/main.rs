@@ -1005,9 +1005,9 @@ async fn list_run(c: Arc<Lists>, a: String, tls: bool, by_http: bool, fixed: boo
 
 /// Keeps the list of trackers: reads the public lists once a day, checks what is due, puts to work what gives a list.
 async fn trackers_run(c: Arc<Lists>, sources: String) {
-    let (slots, mut fetched) = (Arc::new(Semaphore::new(12)), None::<Instant>);
+    let (slots, mut fetch_at) = (Arc::new(Semaphore::new(12)), Instant::now());
     loop {
-        if fetched.is_none_or(|t| t.elapsed() > Duration::from_secs(86400)) { trkreg::fetch(&c.reg, &sources).await; fetched = Some(Instant::now()); }
+        if Instant::now() >= fetch_at { fetch_at = Instant::now() + Duration::from_secs(if trkreg::fetch(&c.reg, &sources).await { 86400 } else { 3600 }); }
         let due = c.reg.due(now_s(), 50);
         if due.is_empty() { tokio::time::sleep(Duration::from_secs(60)).await; }
         for (a, r) in due {

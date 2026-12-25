@@ -215,23 +215,29 @@ impl<T> Areas<T> {
 
 /// Addresses met in the last 6-12 hours (two Bloom filters taking turns, 64 MB together): a node must not be asked again
 /// before its interval is over, and there are far more of them than a hash set can hold. About 1 in 200 is taken for
-/// a known one at 20 million addresses.
-pub struct Seen { cur: Vec<u64>, old: Vec<u64>, turn_at: u64, n: usize, count: u32 }
+/// a known one at 20 million addresses. The addresses are split into 8 parts that forget 45 minutes apart: when all were
+/// forgotten at once, there was half an hour of plenty and then five hours with hardly a node left to ask.
+pub struct Seen { cur: Vec<u64>, old: Vec<u64>, turn_at: [u64; PARTS], n: usize, count: u32 }
 
 const SEEN_BITS: u64 = 1 << 28;
+const PARTS: usize = 8;
+const PART_BITS: u64 = SEEN_BITS / PARTS as u64;
+const PART_WORDS: usize = (PART_BITS / 64) as usize;
 /// seconds
 const SEEN_TURN: u64 = 6 * 3600;
 
 impl Seen {
-    pub fn new() -> Seen { Seen { cur: vec![0; (SEEN_BITS / 64) as usize], old: vec![0; (SEEN_BITS / 64) as usize], turn_at: unix() + SEEN_TURN, n: 0, count: 0 } }
+    pub fn new() -> Seen {
+        let v = vec![0; PARTS * PART_WORDS];
+        Seen { cur: v.clone(), old: v, turn_at: std::array::from_fn(|p| unix() + SEEN_TURN / PARTS as u64 * (p as u64 + 1)), n: 0, count: 0 }
+    }
 
     /// Kept across restarts: otherwise the first 45 minutes go to nodes that have nothing new to show yet.
     pub fn save(&self, path: &str) -> std::io::Result<()> {
         use std::io::Write;
         let tmp = format!("{path}.tmp");
         let mut f = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&tmp)?);
-        f.write_all(&self.turn_at.to_le_bytes())?;
-        for w in self.cur.iter().chain(&self.old) { f.write_all(&w.to_le_bytes())?; }
+        for w in self.turn_at.iter().chain(&self.cur).chain(&self.old) { f.write_all(&w.to_le_bytes())?; }
         f.into_inner().map_err(|e| e.into_error())?;
         std::fs::rename(tmp, path)
     }
@@ -239,11 +245,12 @@ impl Seen {
     /// true: read back; no file, another size or one too old: nothing changes.
     pub fn load(&mut self, path: &str) -> bool {
         let Ok(b) = std::fs::read(path) else { return false };
-        let (n, now) = (self.cur.len(), unix());
-        if b.len() != 8 + 16 * n { return false; }
-        let t = u64::from_le_bytes(b[..8].try_into().unwrap());
-        if t + SEEN_TURN < now || t > now + SEEN_TURN { return false; }
-        for (w, c) in self.cur.iter_mut().chain(self.old.iter_mut()).zip(b[8..].chunks_exact(8)) { *w = u64::from_le_bytes(c.try_into().unwrap()); }
+        let now = unix();
+        if b.len() != 8 * PARTS + 16 * self.cur.len() { return false; }
+        let mut w = b.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap()));
+        let t: [u64; PARTS] = std::array::from_fn(|_| w.next().unwrap());
+        if t.iter().any(|t| t + SEEN_TURN < now || *t > now + SEEN_TURN) { return false; }
+        for (x, w) in self.cur.iter_mut().chain(self.old.iter_mut()).zip(w) { *x = w; }
         self.turn_at = t;
         true
     }
@@ -252,10 +259,11 @@ impl Seen {
     pub fn insert(&mut self, a: SocketAddr) -> bool {
         use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
         self.count = self.count.wrapping_add(1);
-        if self.count % 1024 == 0 && unix() >= self.turn_at { self.turn(); }
+        if self.count % 1024 == 0 { let now = unix(); for p in 0..PARTS { if now >= self.turn_at[p] { self.turn(p); } } }
         // the same hash in every run: the filter is read back after a restart
         let h = BuildHasherDefault::<DefaultHasher>::default().hash_one(a);
-        let at = |i: u64| { let b = (h & 0xffff_ffff).wrapping_add(i.wrapping_mul(h >> 32 | 1)) % SEEN_BITS; ((b / 64) as usize, 1u64 << (b % 64)) };
+        let part = (h >> 61) * PART_BITS;
+        let at = |i: u64| { let b = part + (h & 0xffff_ffff).wrapping_add(i.wrapping_mul(h >> 32 | 1)) % PART_BITS; ((b / 64) as usize, 1u64 << (b % 64)) };
         let has = |v: &Vec<u64>| (0..4).all(|i| { let (w, m) = at(i); v[w] & m != 0 });
         // met in the turn before: not renewed, or a node mentioned often would never be asked again
         if has(&self.cur) || has(&self.old) { return false; }
@@ -264,10 +272,11 @@ impl Seen {
         true
     }
 
-    fn turn(&mut self) {
-        std::mem::swap(&mut self.cur, &mut self.old);
-        self.cur.fill(0);
-        self.turn_at = unix() + SEEN_TURN;
+    fn turn(&mut self, p: usize) {
+        let r = p * PART_WORDS..(p + 1) * PART_WORDS;
+        self.old[r.clone()].copy_from_slice(&self.cur[r.clone()]);
+        self.cur[r].fill(0);
+        self.turn_at[p] = unix() + SEEN_TURN;
     }
 
     /// addresses met since the start
@@ -346,6 +355,18 @@ mod tests {
     }
 
     #[test]
+    fn addresses_are_forgotten_in_parts() {
+        let mut s = Seen::new();
+        for i in 0..80_000 { s.insert(a(i)); }
+        s.turn(3); s.turn(3);
+        let n = (0..80_000).filter(|i| s.insert(a(*i))).count();
+        assert!((9_500..10_500).contains(&n), "{n}");
+        // evenly spread over the next 6 hours
+        let s = Seen::new();
+        assert_eq!((s.turn_at[0] + 45 * 60 * 7, s.turn_at[7] - s.turn_at[6]), (s.turn_at[7], 45 * 60));
+    }
+
+    #[test]
     fn the_schedule_survives_a_restart() {
         let p = std::env::temp_dir().join(format!("bdx-nodes-{}", std::process::id()));
         let p = p.to_str().unwrap();
@@ -373,7 +394,7 @@ mod tests {
         assert!(n > 199_900, "{n}");
         assert_eq!((0..200_000).filter(|i| s.insert(a(*i))).count(), 0);
         // one turn later they are still known, after two they are not
-        s.turn();
+        for p in 0..PARTS { s.turn(p); }
         assert!(!s.insert(a(1)));
         let p = std::env::temp_dir().join(format!("bdx-seen-{}", std::process::id()));
         let p = p.to_str().unwrap();
@@ -382,7 +403,7 @@ mod tests {
         assert!(b.load(p) && !b.insert(a(1)) && b.insert(a(300_000)));
         std::fs::remove_file(p).unwrap();
         assert!(!Seen::new().load(p));
-        s.turn();
+        for p in 0..PARTS { s.turn(p); }
         assert!(s.insert(a(1)) && !s.insert(a(1)));
     }
 

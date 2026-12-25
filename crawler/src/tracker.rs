@@ -16,8 +16,11 @@ pub const BATCH: usize = 70;
 const TIMEOUT: Duration = Duration::from_secs(4);
 /// a connection id is good for a minute
 const CID_AGE: Duration = Duration::from_secs(50);
-/// requests lost in a row before the tracker is taken for gone and left alone for GONE
+/// Requests lost in a row before it is left alone for AGAIN and must answer a connect first. Dozens are on their way at a time, so
+/// a second without answers is enough: a pause of GONE for that cost a third of the time of a tracker that was well (2026-12-25).
 const LOST_MAX: u64 = 20;
+/// connects in a row without an answer: it is gone, left alone for GONE
+const DEAD_MAX: u64 = 4;
 const GONE: Duration = Duration::from_secs(300);
 
 #[derive(Default)]
@@ -27,14 +30,20 @@ pub struct Stats { pub asked: AtomicU64, pub seeded: AtomicU64, pub leeched: Ato
 const AGAIN: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
-struct Conn { addr: Option<SocketAddr>, cid: Option<([u8; 8], Instant)>, lost: u64 }
+struct Conn { addr: Option<SocketAddr>, cid: Option<([u8; 8], Instant)>, lost: u64, dead: u64 }
 impl Conn {
-    /// n more requests lost; how long to leave the tracker alone
-    fn lose(&mut self, n: u64, gone: Duration) -> Option<Duration> {
-        self.lost += n;
-        if self.lost < LOST_MAX { return None; }
-        *self = Conn::default();
-        Some(gone)
+    /// a request lost; true: leave the tracker alone for a while (the name is looked up anew after that)
+    fn lose(&mut self) -> bool {
+        self.lost += 1;
+        if self.lost < LOST_MAX { return false; }
+        *self = Conn { dead: self.dead, ..Conn::default() };
+        true
+    }
+    /// a connect lost; true: it is gone
+    fn no_connect(&mut self) -> bool {
+        let dead = self.dead + 1;
+        *self = Conn { dead: if dead < DEAD_MAX { dead } else { 0 }, ..Conn::default() };
+        dead >= DEAD_MAX
     }
 }
 
@@ -107,7 +116,7 @@ impl Tracker {
     /// Waits until it may be asked. For those who would otherwise spend hashes on a tracker that is gone.
     pub async fn ready(&self) { while let Some(d) = self.down() { tokio::time::sleep(d).await; } }
 
-    fn leave(&self, d: Duration) { *self.until.lock().unwrap() = Some(Instant::now() + d); }
+    fn leave(&self, d: Duration) { let mut u = self.until.lock().unwrap(); *u = (*u).max(Some(Instant::now() + d)); }
 
     /// Address and a fresh connection id. None at once while the tracker is gone: a wait in here, with the lock held and
     /// cut short by the caller's timeout, started anew each time and stopped the others' announces too (2026-12-25).
@@ -120,8 +129,8 @@ impl Tracker {
         let a = tokio::net::lookup_host(&self.host).await.ok().and_then(|mut v| v.find(|a| a.is_ipv4() && (!self.strict || crate::public(a.ip()))));
         let r = match a { Some(a) => self.ask(a, &0x0417_2710_1980u64.to_be_bytes(), 0, &[]).await, None => None };
         match r.filter(|b| b.len() >= 16 && be(b, 0) == 0) {
-            Some(b) => { let id = b[8..16].try_into().unwrap(); (c.addr, c.cid) = (a, Some((id, Instant::now()))); Some((a?, id)) }
-            None => { c.cid = None; self.stats.lost.fetch_add(1, Relaxed); self.leave(c.lose(5, self.gone).unwrap_or(AGAIN.min(self.gone))); None }
+            Some(b) => { let id = b[8..16].try_into().unwrap(); *c = Conn { addr: a, cid: Some((id, Instant::now())), ..Conn::default() }; Some((a?, id)) }
+            None => { self.stats.lost.fetch_add(1, Relaxed); self.leave(if c.no_connect() { self.gone } else { AGAIN.min(self.gone) }); None }
         }
     }
 
@@ -129,7 +138,7 @@ impl Tracker {
         let (a, id) = self.connect().await?;
         let r = self.ask(a, &id, action, body).await;
         let mut c = self.conn.lock().await;
-        if r.is_some() { c.lost = 0; } else { self.stats.lost.fetch_add(1, Relaxed); if let Some(d) = c.lose(1, self.gone) { self.leave(d); } }
+        if r.is_some() { c.lost = 0; } else { self.stats.lost.fetch_add(1, Relaxed); if c.lose() { self.leave(AGAIN.min(self.gone)); } }
         r
     }
 
@@ -234,6 +243,17 @@ mod tests {
         t.ready().await;
         assert!(t0.elapsed() < Duration::from_secs(4));
         assert!(t.peers(&[1; 20]).await.is_some());
+    }
+
+    #[test]
+    fn gone_only_after_connects_without_an_answer() {
+        let mut c = Conn { cid: Some(([1; 8], Instant::now())), ..Conn::default() };
+        assert_eq!((0..LOST_MAX * 2).filter(|_| c.lose()).count(), 2);
+        assert!(c.cid.is_none() && c.dead == 0);
+        // requests that were on their way in between don't put it off
+        let v: Vec<bool> = (0..DEAD_MAX * 2).map(|_| { c.lose(); c.no_connect() }).collect();
+        assert_eq!(v.iter().filter(|x| **x).count(), 2);
+        assert!(v[DEAD_MAX as usize - 1]);
     }
 
     #[tokio::test]

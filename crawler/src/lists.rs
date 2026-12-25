@@ -110,10 +110,15 @@ impl Tried {
 /// None: no list at all.
 /// base: "http://host:port"
 pub async fn read(http: &reqwest::Client, base: &str, stats: &Stats, mut want: impl FnMut(&[([u8; 20], bool)]) -> bool) -> Option<()> {
-    let mut r = http.get(format!("{base}/scrape")).send().await.ok().filter(|r| r.status().is_success())?;
+    let mut r = http.get(format!("{base}/scrape")).version(reqwest::Version::HTTP_10).send().await.ok().filter(|r| r.status().is_success())?;
     let (mut p, mut n) = (Parser::default(), 0u64);
     // a list cut short is still good
-    while let Ok(Ok(Some(b))) = tokio::time::timeout(Duration::from_secs(30), r.chunk()).await {
+    loop {
+        let b = match tokio::time::timeout(Duration::from_secs(30), r.chunk()).await {
+            Ok(Ok(Some(b))) => b,
+            Ok(Ok(None)) => break,
+            e => { eprintln!("list of {base}: cut short after {n}: {e:?}"); break; }
+        };
         let mut v = vec![];
         p.push(&b, |ih, s, l| { n += 1; if s + l > 0 { v.push((ih, s > 0)); } });
         stats.alive.fetch_add(v.len() as u64, Relaxed);

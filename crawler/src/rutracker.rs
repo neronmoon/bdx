@@ -13,12 +13,17 @@ const API: &str = "https://api.rutracker.cc/v1/static/";
 pub const ANN: &str = "http://bt.t-ru.org/ann?magnet";
 pub const ANN_OPT: crate::source::HttpOpt = crate::source::HttpOpt { port: 1, decoy: true };
 
+/// from the end of a pass over all forums to the next one
+pub const PASS: Duration = Duration::from_secs(86400);
+
 #[derive(Default)]
 pub struct Stats { pub forums: AtomicU64, pub topics: AtomicU64, pub wanted: AtomicU64, pub errors: AtomicU64 }
 
 pub struct Rt { pub http: reqwest::Client, done_path: String,
     /// asked for in the forums being worked on (<done_path>.tried): a restart does not ask for them again
     tried: Mutex<(HashSet<[u8; 20]>, std::fs::File)>,
+    /// what is left of the pause between passes
+    pub rest: Duration,
     pub stats: Stats }
 
 fn hex20(s: &str) -> Option<[u8; 20]> {
@@ -43,11 +48,17 @@ impl Rt {
         let http = reqwest::Client::builder().timeout(Duration::from_secs(20)).user_agent("dht-crawler").build().map_err(std::io::Error::other)?;
         let path = format!("{done_path}.tried");
         let old = std::fs::read(&path).unwrap_or_default();
+        // nothing asked for and no forum done: a pass has just ended, when this file was emptied
+        let ended = std::fs::metadata(&path).ok().filter(|m| m.len() == 0 && !std::path::Path::new(&done_path).exists()).and_then(|m| m.modified().ok()?.elapsed().ok());
+        let rest = ended.map_or(Duration::ZERO, |d| PASS.saturating_sub(d));
+        let new = !std::path::Path::new(&path).exists();
         let f = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
+        // no pass has ended yet
+        if new { let _ = f.set_modified(std::time::UNIX_EPOCH); }
         // a record cut by a kill
-        f.set_len((old.len() / 20 * 20) as u64)?;
+        if old.len() % 20 > 0 { f.set_len((old.len() / 20 * 20) as u64)?; }
         let set = old.chunks_exact(20).map(|c| c.try_into().unwrap()).collect();
-        Ok(Rt { http, done_path, tried: Mutex::new((set, f)), stats: Stats::default() })
+        Ok(Rt { http, done_path, tried: Mutex::new((set, f)), rest, stats: Stats::default() })
     }
 
     /// Marks a hash as asked for; false if it was already.
@@ -109,11 +120,17 @@ mod tests {
         let f = format!("{p}.tried");
         let _ = std::fs::remove_file(&f);
         let r = Rt::new(p.clone()).unwrap();
+        assert!(r.rest.is_zero() && Rt::new(p.clone()).unwrap().rest.is_zero());
         assert!(r.first_try(&[1; 20]) && !r.first_try(&[1; 20]));
         std::fs::OpenOptions::new().append(true).open(&f).unwrap().set_len(33).unwrap();
         let r = Rt::new(p.clone()).unwrap();
         assert!(!r.first_try(&[1; 20]) && r.first_try(&[2; 20]));
         r.next_forums();
+        // the pass is over: the pause goes on after a restart, and another one doesn't make it longer
+        for _ in 0..2 { let r = Rt::new(p.clone()).unwrap().rest; assert!(r < PASS && r > PASS - Duration::from_secs(60)); }
+        std::fs::write(&p, "5\n").unwrap();
+        assert!(Rt::new(p.clone()).unwrap().rest.is_zero());
+        let _ = std::fs::remove_file(&p);
         assert!(Rt::new(p).unwrap().first_try(&[1; 20]));
         let _ = std::fs::remove_file(&f);
     }

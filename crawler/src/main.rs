@@ -561,6 +561,12 @@ fn heap_mb() -> (usize, usize) {
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 fn heap_mb() -> (usize, usize) { (0, 0) }
 
+/// Gives what the allocator keeps after frees back to the system.
+fn trim_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    { extern "C" { fn malloc_trim(pad: usize) -> i32; } unsafe { malloc_trim(0); } }
+}
+
 fn now_s() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() }
 
 fn xor(a: &[u8; 20], b: &[u8; 20]) -> [u8; 20] {
@@ -1075,6 +1081,7 @@ async fn forums_load(feed: &source::Feed, t: &rutracker::Rt, ids: &[String], gap
 /// Goes through RuTracker for what we have no metadata of.
 async fn rutracker_run(feed: source::Feed, t: Arc<rutracker::Rt>, peer_id: [u8; 20]) {
     let ann = [Arc::new(source::Announcer::http(t.http.clone(), rutracker::ANN.into(), peer_id, source::opt_of(rutracker::ANN)))];
+    if !t.rest.is_zero() { eprintln!("rutracker: all was seen, again in {} min", t.rest.as_secs() / 60); tokio::time::sleep(t.rest).await; }
     let (mut passes, mut wait) = (0, Duration::from_secs(10));
     loop {
         let Some((fresh, left)) = t.forums().await else {
@@ -1085,7 +1092,7 @@ async fn rutracker_run(feed: source::Feed, t: Arc<rutracker::Rt>, peer_id: [u8; 
         };
         wait = Duration::from_secs(10);
         // everything was seen in this run: again in a day
-        if fresh && passes > 0 { tokio::time::sleep(Duration::from_secs(86400)).await; }
+        if fresh && passes > 0 { tokio::time::sleep(rutracker::PASS).await; }
         passes += 1;
         // many forums at once: most of a forum is held by a few peers, and they don't take a connection for every topic at once
         let mut parts = left.chunks(150);
@@ -2269,6 +2276,7 @@ async fn main() {
             let mut last_in = 0u64;
             let mut last_rot = Instant::now();
             let mut mem_min = 0;
+            let (mut trims, mut trim_ms, mut last_trim) = (0u64, 0u64, Instant::now());
             let (meta_path, live_path) = (meta_path.clone(), live_path.clone());
             loop {
                 tokio::time::sleep(Duration::from_secs(10)).await;
@@ -2284,6 +2292,16 @@ async fn main() {
                 let (s, r, i, g, m) = (stats.sent.load(Relaxed), stats.resp.load(Relaxed), stats.new_ih.load(Relaxed),
                     stats.gp_sent.load(Relaxed), stats.meta_ok.load(Relaxed));
                 let rfq: usize;
+                // the freed memory first: up to 200 MB of it counted as used, and what is shed below only became more of it,
+                // so past the limit everything was shed every 10 s
+                let rss = rss_mb();
+                if rss > mem_mb || rss * 100 > mem_mb * 93 && last_trim.elapsed() > Duration::from_secs(60) {
+                    let t = Instant::now();
+                    tokio::task::spawn_blocking(trim_heap).await.ok();
+                    last_trim = Instant::now();
+                    trims += 1;
+                    trim_ms = trim_ms.max(t.elapsed().as_millis() as u64);
+                }
                 let (seen, gq, b51, nids, nlk, nq) = {
                     let mut x = st.lock().unwrap();
                     let cut = Instant::now() - Duration::from_secs(20);
@@ -2338,9 +2356,9 @@ async fn main() {
                         eprintln!("sampling, untried hashes: {}", x.requery.report());
                         eprintln!("mix: lookups {:.1}% of packets, disk queue {:.0}% of the fillers, fresh waiting {}", x.share * 100.0, x.filler.disk() * 100.0, x.hot[1..].iter().map(|q| q.len()).sum::<usize>());
                         let (used, free) = heap_mb();
-                        eprintln!("mem: rss={} heap={used} free={free} track={} junk_ports={} junk_hosts={} | queue={} requery={} seen={} fn={} resp={} ids={} good={} pending={} gp_out={} timers={} dead={} good_tr={}",
+                        eprintln!("mem: rss={} heap={used} free={free} track={} junk_ports={} junk_hosts={} | queue={} requery={} seen={} fn={} resp={} ids={} good={} pending={} gp_out={} timers={} dead={} good_tr={} shed={} trims={trims} longest_ms={trim_ms}",
                             rss_mb(), x.tr.bytes() >> 20, junk::bad_ports(), junk::bad_hosts(), x.queue.len(), x.requery.len(), x.seen.len(), x.fn_tried.len(), x.responded.len(), x.ids.len(), x.good.len(),
-                            x.pending.len(), x.gp_out.len(), x.timers.len(), ctx.dead.lock().unwrap().len(), ctx.good_tr.lock().unwrap().len());
+                            x.pending.len(), x.gp_out.len(), x.timers.len(), ctx.dead.lock().unwrap().len(), ctx.good_tr.lock().unwrap().len(), stats.mem_shed.load(Relaxed));
                     }
                     if x.bep51.len() > SEEN_CAP / 4 { x.bep51.clear(); }
                     x.lkq.sync();

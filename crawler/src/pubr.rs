@@ -283,26 +283,49 @@ fn pick_fold(segs: &[Value], max: u64) -> Option<(usize, usize)> {
     None
 }
 
-/// Builds one segment from the archives of several (raw/<id>.jsonl.gz) and uploads it.
+/// Is the build of this directory running? It may have been started by the crawler before the last restart.
+fn build_runs(dir: &str) -> bool {
+    let Some(pid) = std::fs::read_to_string(format!("{dir}/pid")).ok().and_then(|p| p.trim().parse::<u32>().ok()) else { return false };
+    // a dead child not waited for has an empty command line; a number used again has another one
+    std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|c| String::from_utf8_lossy(&c).contains(dir))
+}
+
+fn built(dir: &str) -> bool { std::fs::read(format!("{dir}/out/root.json")).is_ok_and(|b| serde_json::from_slice::<Value>(&b).is_ok()) }
+
+/// Builds one segment from the archives of several (raw/<id>.jsonl.gz) and uploads it. Half an hour of work on the server,
+/// so it outlives a restart: the build runs outside of the crawler's service, in a directory named after its inputs, and
+/// the next crawler, which picks the same inputs, waits for it or takes what is ready.
 fn fold(c: &Cfg, r2: &R2, segs: &[Value]) -> Result<Value, String> {
-    let name = format!("fold{}", now());
-    let dir = format!("{}/work/{name}.raw", c.dir);
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let r = (|| {
+    let ids: Vec<&str> = segs.iter().map(|s| s["id"].as_str().unwrap_or("")).collect();
+    let name = format!("fold{}", &sha_hex(ids.join(",").as_bytes())[..16]);
+    let all = format!("{}/fold", c.dir);
+    let dir = format!("{all}/{name}");
+    for d in std::fs::read_dir(&all).into_iter().flatten().flatten().filter(|d| d.file_name().to_string_lossy() != name) {
+        let d = d.path().to_string_lossy().into_owned();
+        if build_runs(&d) { if let Some(p) = std::fs::read_to_string(format!("{d}/pid")).ok().and_then(|p| p.trim().parse::<i32>().ok()) { unsafe { libc::kill(p, libc::SIGTERM); } } }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    if build_runs(&dir) { log(&format!("{name}: its build outlived the restart")); }
+    while build_runs(&dir) { std::thread::sleep(Duration::from_secs(2)); }
+    if !built(&dir) {
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(format!("{dir}/raw")).map_err(|e| e.to_string())?;
         let mut dumps = vec![];
-        for s in segs {
-            let id = s["id"].as_str().ok_or("no id")?;
+        for id in &ids {
             let b = match r2.get(&c.bucket, &format!("raw/{id}.jsonl.gz"))? { (200, b) => b, (st, _) => return Err(format!("raw/{id}: HTTP {st}")) };
-            let p = format!("{dir}/{id}.jsonl.gz");
+            let p = format!("{dir}/raw/{id}.jsonl.gz");
             std::fs::write(&p, b).map_err(|e| e.to_string())?;
             dumps.push(p);
         }
         // in the background: the new segments of the crawler go first
-        publish_dump(c, r2, &name, 9, &dumps.join(","), 10, 2)
-    })();
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::remove_dir_all(format!("{}/work/{name}", c.dir));
-    let _ = std::fs::remove_dir_all(format!("{}/work/{name}.tmp", c.dir));
+        let mut ch = build_cmd(c, &format!("{dir}/out"), 9, &dumps.join(","), 10, true)?.spawn().map_err(|e| e.to_string())?;
+        std::fs::write(format!("{dir}/pid"), ch.id().to_string()).map_err(|e| e.to_string())?;
+        let st = ch.wait().map_err(|e| e.to_string())?;
+        if !st.success() { let _ = std::fs::remove_dir_all(&dir); return Err(format!("build-seg {name}: {st}")); }
+    }
+    // a failed upload is tried again from here
+    let r = upload_seg(c, r2, &name, 9, &format!("{dir}/out"), 2, Instant::now());
+    if r.is_ok() { let _ = std::fs::remove_dir_all(&dir); }
     let mut seg = r?;
     let (got, want) = (seg["ntorrents"].as_u64().unwrap_or(0), segs.iter().map(|s| s["ntorrents"].as_u64().unwrap_or(0)).sum::<u64>());
     if got * 100 < want * 98 { return Err(format!("{got} torrents from {want}")); }
@@ -322,26 +345,43 @@ fn put_fold(segs: &mut Vec<Value>, seg: Value) -> Option<Vec<Value>> {
     Some(segs.splice(i..i + ids.len(), [seg]).collect())
 }
 
+/// build-seg of the dump files (joined by commas) into out. apart: in a scope of its own, so that stopping the crawler's
+/// service leaves it alone (only root may make one).
+fn build_cmd(c: &Cfg, out: &str, level: u64, dump: &str, nice: i32, apart: bool) -> Result<std::process::Command, String> {
+    std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let nice = nice.to_string();
+    // nice 19 starves the build next to a busy crawler (CFS weight 15 vs 1024: ~1.5% of the core);
+    // nice 5 (weight 335) gives it ~25% when both want the CPU
+    let mut cmd = if apart && unsafe { libc::geteuid() } == 0 && std::path::Path::new("/run/systemd/system").exists() {
+        let mut x = std::process::Command::new("systemd-run");
+        x.args(["--scope", "--quiet", "--collect", "-p", "MemoryMax=600M", "nice"]);
+        x
+    } else { std::process::Command::new("nice") };
+    cmd.args(["-n", &nice]).arg(exe)
+        .args(["build-seg", "--dump", dump, "--out", out, "--dicts", &c.dicts, "--dict-ref", &c.dict_key, "--ext", "32", "--shard-mb", "32",
+            // a small segment lives until the fold that takes it in: -40% CPU for +5% size; without folds it stays, so it's packed well
+            "--zlevel", if c.fold_max > 0 && level < 9 { "3" } else { "6" }]);
+    Ok(cmd)
+}
+
 /// Builds the segment of the dump files (joined by commas) and uploads it; returns its manifest entry without the log range.
 fn publish_dump(c: &Cfg, r2: &R2, id: &str, level: u64, dump: &str, nice: i32, par: usize) -> Result<Value, String> {
     let t = Instant::now();
     let work = format!("{}/work/{id}", c.dir);
     let _ = std::fs::remove_dir_all(&work);
-    std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    // nice 19 starves the build next to a busy crawler (CFS weight 15 vs 1024: ~1.5% of the core);
-    // nice 5 (weight 335) gives it ~25% when both want the CPU
-    let st = std::process::Command::new("nice").args(["-n", &nice.to_string()]).arg(exe)
-        .args(["build-seg", "--dump", dump, "--out", &work, "--dicts", &c.dicts, "--dict-ref", &c.dict_key, "--ext", "32", "--shard-mb", "32",
-            // a small segment lives until the fold that takes it in: -40% CPU for +5% size; without folds it stays, so it's packed well
-            "--zlevel", if c.fold_max > 0 && level < 9 { "3" } else { "6" }])
-        .status().map_err(|e| e.to_string())?;
+    let st = build_cmd(c, &work, level, dump, nice, false)?.status().map_err(|e| e.to_string())?;
     if !st.success() { return Err(format!("build-seg {id}: {st}")); }
+    upload_seg(c, r2, id, level, &work, par, t)
+}
+
+/// Uploads the segment built in work and removes it there; t: when its build began.
+fn upload_seg(c: &Cfg, r2: &R2, id: &str, level: u64, work: &str, par: usize, t: Instant) -> Result<Value, String> {
     let built = t.elapsed().as_secs_f64();
     let root: Value = serde_json::from_slice(&std::fs::read(format!("{work}/root.json")).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     // data files first (in parallel), root.json last: a segment is visible only once complete
-    let mut names: Vec<String> = std::fs::read_dir(&work).map_err(|e| e.to_string())?.filter_map(|e| e.ok())
-        .map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n != "root.json").collect();
+    let mut names: Vec<String> = std::fs::read_dir(work).map_err(|e| e.to_string())?.filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n != "root.json" && n != "files.json").collect(); // files.json: from an upload that failed
     names.sort();
     let mut id = id.to_string();
     let mut btih = Value::Null;
@@ -360,7 +400,7 @@ fn publish_dump(c: &Cfg, r2: &R2, id: &str, level: u64, dump: &str, nice: i32, p
             let mut tn = all.clone();
             tn.push("files.json".into());
             tn.sort();
-            let (t, ih) = crate::torrent::make(&work, &id, &tn, 1 << 18, &c.dist.webseeds(""), false).map_err(|e| e.to_string())?;
+            let (t, ih) = crate::torrent::make(work, &id, &tn, 1 << 18, &c.dist.webseeds(""), false).map_err(|e| e.to_string())?;
             r2.put(&c.bucket, &format!("{}/t/{}.torrent", c.prefix, hexs(&ih)), t, "application/x-bittorrent", IMMUTABLE)?;
             btih = json!(hexs(&ih));
         }
@@ -369,7 +409,7 @@ fn publish_dump(c: &Cfg, r2: &R2, id: &str, level: u64, dump: &str, nice: i32, p
     let mut bytes = 0u64;
     let errs: Vec<String> = std::thread::scope(|s| {
         let chunks: Vec<Vec<String>> = (0..par).map(|i| names.iter().skip(i).step_by(par).cloned().collect()).collect();
-        let hs: Vec<_> = chunks.into_iter().map(|ch| { let work = &work; s.spawn(move || {
+        let hs: Vec<_> = chunks.into_iter().map(|ch| { s.spawn(move || {
             let mut e = vec![];
             for n in ch {
                 let body = std::fs::read(format!("{work}/{n}")).unwrap_or_default();
@@ -382,7 +422,7 @@ fn publish_dump(c: &Cfg, r2: &R2, id: &str, level: u64, dump: &str, nice: i32, p
     if !errs.is_empty() { return Err(errs.join("; ")); }
     for n in names.iter().chain(std::iter::once(&"root.json".to_string())) { bytes += std::fs::metadata(format!("{work}/{n}")).map(|m| m.len()).unwrap_or(0); }
     r2.put(&c.bucket, &format!("{}/{id}/root.json", c.prefix), std::fs::read(format!("{work}/root.json")).unwrap(), "application/json", IMMUTABLE)?;
-    let _ = std::fs::remove_dir_all(&work);
+    let _ = std::fs::remove_dir_all(work);
     log(&format!("{id} L{level}: {} torrents, {} docs, {:.1} MB, build {built:.1}s, total {:.1}s",
         root["ntorrents"], root["ndocs"], bytes as f64 / 1e6, t.elapsed().as_secs_f64()));
     let mut seg = json!({"id": id, "level": level, "ndocs": root["ndocs"], "ntorrents": root["ntorrents"], "bytes": bytes});

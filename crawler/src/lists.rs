@@ -46,8 +46,8 @@ impl Yield {
         if self.judged[kind] >= 1000.0 { self.judged[kind] /= 2.0; self.meta[kind] /= 2.0; }
     }
 
-    /// share that gave metadata; a guess until enough is known
-    fn share(&self, kind: usize) -> f64 { (self.meta[kind] + 7.5) / (self.judged[kind] + 50.0) }
+    /// share that gave metadata; a guess until enough is known: without seeders it is mostly the lower one
+    fn share(&self, kind: usize) -> f64 { (self.meta[kind] + [7.5, 2.0][kind]) / (self.judged[kind] + 50.0) }
 
     /// Kind to take next, given how many are left of each: the better one, now and then the other, to notice a change.
     /// One that is far worse has a low rate, and its turns would take most of the time: it gets few.

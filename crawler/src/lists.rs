@@ -22,7 +22,7 @@ const ENTRY_MAX: usize = 1024;
 #[derive(Default)]
 pub struct Stats { pub lists: AtomicU64, pub seen: AtomicU64, pub alive: AtomicU64, pub wanted: AtomicU64, pub nopeers: AtomicU64, pub errors: AtomicU64 }
 
-/// One tracker's list in work; rate: announces a second, by how many of its hashes give metadata.
+/// One source of hashes with peers in work, whatever it is; rate: announces a second, by how many of its hashes give metadata.
 #[derive(Default)]
 pub struct Row { pub name: String, pub asked: AtomicU64, pub peers: AtomicU64, pub judged: [AtomicU64; 2], pub meta: [AtomicU64; 2], pub rate: AtomicU64, pub left: AtomicU64, pub gone: std::sync::atomic::AtomicBool }
 
@@ -60,6 +60,34 @@ impl Yield {
     /// Announces a second worth spending on hashes of this kind.
     /// A hash that gives metadata one time in seven is worth far more than a DHT lookup (one in forty), and most job slots are free.
     pub fn rate(&self, kind: usize) -> f64 { (500.0 * self.share(kind)).clamp(3.0, 100.0) }
+}
+
+/// Keeps the score of a source: two minutes after a hash was asked for it looks whether there is metadata.
+pub struct Judge { pub row: std::sync::Arc<Row>, m: Mutex<(Yield, std::collections::VecDeque<(std::time::Instant, [u8; 20], usize)>)> }
+
+const JUDGE_AFTER: Duration = Duration::from_secs(120);
+
+impl Judge {
+    pub fn new(name: String) -> Judge { Judge { row: std::sync::Arc::new(Row { name, ..Default::default() }), m: Default::default() } }
+
+    /// A hash is being asked for now; done: whether there is metadata of one. Must not be called with anything locked that done() locks.
+    pub fn asked(&self, ih: [u8; 20], kind: usize, done: impl Fn(&[u8; 20]) -> bool) { self.asked_at(std::time::Instant::now(), ih, kind, done) }
+
+    fn asked_at(&self, now: std::time::Instant, ih: [u8; 20], kind: usize, done: impl Fn(&[u8; 20]) -> bool) {
+        let mut m = self.m.lock().unwrap();
+        self.row.asked.fetch_add(1, Relaxed);
+        while m.1.front().is_some_and(|x| now.duration_since(x.0) > JUDGE_AFTER) {
+            let (_, ih, kind) = m.1.pop_front().unwrap();
+            let ok = done(&ih);
+            m.0.add(kind, ok);
+            self.row.judged[kind].fetch_add(1, Relaxed);
+            self.row.meta[kind].fetch_add(ok as u64, Relaxed);
+        }
+        m.1.push_back((now, ih, kind));
+    }
+
+    pub fn pick(&self, left: [usize; 2]) -> Option<usize> { self.m.lock().unwrap().0.pick(left) }
+    pub fn rate(&self, kind: usize) -> f64 { self.m.lock().unwrap().0.rate(kind) }
 }
 
 /// Reads a full scrape piece by piece: "20:<hash>d8:completei1e10:downloadedi2e10:incompletei3ee".
@@ -299,6 +327,16 @@ mod tests {
             assert_eq!(read(&http, &base, to, &Stats::default(), |v| { n += v.len(); true }).await, want);
             if want == Some(true) { assert!((145..=150).contains(&n), "{n}"); } else { assert_eq!(n, 0); }
         }
+    }
+
+    #[test]
+    fn judges_after_a_while() {
+        let (j, t) = (Judge::new("a".into()), std::time::Instant::now());
+        for (at, i) in [(0, 1), (1, 2), (60, 3)] { j.asked_at(t + Duration::from_secs(at), [i; 20], 0, |_| true); }
+        assert_eq!((j.row.asked.load(Relaxed), j.row.judged[0].load(Relaxed)), (3, 0));
+        // the first two are due by now, one of them has metadata
+        j.asked_at(t + Duration::from_secs(150), [4; 20], 1, |ih| ih[0] == 1);
+        assert_eq!((j.row.judged[0].load(Relaxed), j.row.meta[0].load(Relaxed), j.row.judged[1].load(Relaxed)), (2, 1, 0));
     }
 
     #[test]

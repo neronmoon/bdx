@@ -31,7 +31,11 @@ pub fn parse_peers(b: &[u8]) -> Option<Vec<SocketAddr>> {
 }
 
 /// The HTTP trackers known to need something special.
-pub fn opt_of(url: &str) -> HttpOpt { if url.starts_with(rutracker::ANN) { rutracker::ANN_OPT } else { HttpOpt::default() } }
+pub fn opt_of(url: &str) -> HttpOpt {
+    // it has several names: bt, bt2, bt3, bt4
+    let rt = split_url(url).is_some_and(|(_, host, _)| host.rsplit_once(':').map_or(host.as_str(), |x| x.0).ends_with(".t-ru.org"));
+    if rt { rutracker::ANN_OPT } else { HttpOpt::default() }
+}
 
 fn announce_url(url: &str, peer_id: &[u8; 20], ih: &[u8; 20], port: u16) -> String {
     let pct = |b: &[u8]| b.iter().map(|x| format!("%{x:02X}")).collect::<String>();
@@ -181,6 +185,8 @@ mod tests {
     fn splits_addresses() {
         assert_eq!(split_url("http://a.example/ann?x"), Some(("http", "a.example:80".into(), "/ann?x")));
         assert_eq!(split_url("https://a.example"), Some(("https", "a.example:443".into(), "")));
+        assert_eq!(opt_of("http://bt2.t-ru.org/ann?magnet").port, rutracker::ANN_OPT.port);
+        assert_eq!(opt_of("http://bt.t-ru.org.example/ann").port, HttpOpt::default().port);
         for bad in ["ftp://a", "udp://:80", "udp://a:0", "udp://a:99999", "http://", "http://[::1]:80/"] { assert!(split_url(bad).is_none(), "{bad}"); }
         assert!(announce_url("http://a/ann?magnet", &[1; 20], &[2; 20], 1).starts_with("http://a/ann?magnet&info_hash=%02%02"));
         assert!(announce_url("http://a/announce", &[1; 20], &[2; 20], 0).contains("/announce?info_hash=%02") );

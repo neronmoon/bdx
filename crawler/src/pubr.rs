@@ -305,6 +305,9 @@ fn fold(c: &Cfg, r2: &R2, segs: &[Value]) -> Result<Value, String> {
         if build_runs(&d) { if let Some(p) = std::fs::read_to_string(format!("{d}/pid")).ok().and_then(|p| p.trim().parse::<i32>().ok()) { unsafe { libc::kill(p, libc::SIGTERM); } } }
         let _ = std::fs::remove_dir_all(&d);
     }
+    // uploaded, but the crawler stopped before it was in the list
+    let kept = format!("{dir}/seg.json");
+    if let Some(seg) = std::fs::read(&kept).ok().and_then(|b| serde_json::from_slice(&b).ok()) { log(&format!("{name}: uploaded before the restart")); return Ok(seg); }
     if build_runs(&dir) { log(&format!("{name}: its build outlived the restart")); }
     while build_runs(&dir) { std::thread::sleep(Duration::from_secs(2)); }
     if !built(&dir) {
@@ -325,15 +328,18 @@ fn fold(c: &Cfg, r2: &R2, segs: &[Value]) -> Result<Value, String> {
     }
     // a failed upload is tried again from here
     let r = upload_seg(c, r2, &name, 9, &format!("{dir}/out"), 2, Instant::now());
-    if r.is_ok() { let _ = std::fs::remove_dir_all(&dir); }
     let mut seg = r?;
     let (got, want) = (seg["ntorrents"].as_u64().unwrap_or(0), segs.iter().map(|s| s["ntorrents"].as_u64().unwrap_or(0)).sum::<u64>());
-    if got * 100 < want * 98 { return Err(format!("{got} torrents from {want}")); }
+    if got * 100 < want * 98 { let _ = std::fs::remove_dir_all(&dir); return Err(format!("{got} torrents from {want}")); }
     let (f, l) = (&segs[0], &segs[segs.len() - 1]);
     for (k, v) in [("a", &f["a"]), ("b", &l["b"]), ("t0", &f["t0"]), ("t1", &l["t1"])] { seg[k] = v.clone(); }
     seg["raw"] = json!(true);
     // its torrents are in these archives
     seg["raws"] = json!(segs.iter().map(|s| s["id"].clone()).collect::<Vec<_>>());
+    // run() may take minutes to come for it; the directory goes when it's in the saved list
+    let tmp = format!("{kept}.new");
+    std::fs::write(&tmp, seg.to_string()).and_then(|_| std::fs::rename(&tmp, &kept)).map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_dir_all(format!("{dir}/raw"));
     Ok(seg)
 }
 
@@ -582,6 +588,7 @@ pub fn run(c: Cfg) {
                         if let Err(e) = put_manifest(&c, &r2, &st, &dicts) { log(&format!("manifest: {e}")); }
                         log(&format!("folded {k} segments into {id}, {} now", st["segments"].as_array().unwrap().len()));
                     } else { log(&format!("fold {id}: its inputs changed meanwhile, left out")); }
+                    let _ = std::fs::remove_dir_all(format!("{}/fold", c.dir));
                 }
                 Err(e) => { log(&format!("fold failed: {e}")); fold_after = Instant::now() + Duration::from_secs(900); }
             }

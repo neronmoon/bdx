@@ -1901,7 +1901,7 @@ async fn main() {
         queue: VecDeque::new(), lkq: store::DiskPq::open(&qdir, "lookup", MEM_LK, ok_lk), gp_out: VecDeque::new(), requery: nodes::Nodes::default(), node_queue: args.num("--node-queue", NODE_QUEUE), pending: HashMap::new(),
         lookups: HashMap::new(), timers: BinaryHeap::new(), ids: BTreeMap::new(),
         next_tid: 0, seen: nodes::Seen::new(), fn_tried: HashSet::new(), responded: HashSet::new(), good: vec![],
-        bep51: HashSet::new(), tr: store::Track::new(1 << 20),
+        bep51: HashSet::new(), tr: store::Track::new(1 << 18),
         retry: (0..RETRY_SECS.len()).map(|i| store::DiskFifo::open(&qdir.join(format!("retry{i}")), MEM_RETRY, store::Order::Fifo, ok_retry)).collect(),
         out: hashlog::append(&out_path, hashlog::IH).expect("open out"),
         near, launch: launch_tx,

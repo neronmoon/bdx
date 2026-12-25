@@ -396,8 +396,6 @@ struct State {
     cls_next: Option<u8>,
     /// taken off the disk queue for the trackers (take_disk): kinds that bring next to nothing when looked up in the DHT
     aside: VecDeque<Aside>,
-    /// scrapes at a second or third tracker: hashes, of them with seeders
-    sift_more: [u64; 2],
     /// take_waiting: records read, of these still valid
     waited: (u64, u64),
     /// sift: batches, ms spent waiting for a free slot, taking hashes, in the scrape, in the announces
@@ -752,29 +750,10 @@ fn pop_early(st: &mut State) -> Option<([u8; 20], SocketAddr, Ent)> {
 /// against 2.7 of the other retries (exp/13), so the trackers check them, which costs no lookup.
 fn for_trackers(e: &Ent) -> bool { e.tries == 0 || e.dem > 0 }
 const ASIDE_CAP: usize = 5000;
-/// A hash for the trackers. asked: a bit for each that saw no seeder; the next one is asked then, as of 31 hashes with a seeder
-/// 14 were known to one tracker of three only (exp/18). since: when it got here. shown: a node has just shown it and the lookup
-/// failed; only these go to a second tracker.
-struct Aside { ih: [u8; 20], origin: Option<SocketAddr>, asked: u8, since: Instant, shown: bool }
-impl Aside { fn new(ih: [u8; 20], origin: Option<SocketAddr>, shown: bool) -> Aside { Aside { ih, origin, asked: 0, since: Instant::now(), shown } } }
-/// a tracker that is gone for now must not hold up what the others have seen
-const ASIDE_MAX: Duration = Duration::from_secs(60);
-
-/// Bits of the trackers that answer now.
-fn trackers_up(all: &[Arc<tracker::Tracker>]) -> u8 { all.iter().enumerate().take(8).filter(|(_, t)| t.down().is_none()).fold(0, |m, (i, _)| m | 1 << i) }
-
-/// Up to n of them that the tracker with this bit wasn't asked about. up: trackers_up(); there is no waiting for the others.
-fn take_aside(st: &mut State, n: usize, bit: u8, up: u8) -> Vec<Aside> {
-    let mut v = vec![];
-    for _ in 0..st.aside.len() {
-        if v.len() >= n { break; }
-        let a = st.aside.pop_front().unwrap();
-        if a.asked & bit == 0 { v.push(a); }
-        else if up & !a.asked == 0 || a.since.elapsed() > ASIDE_MAX { no_seeder(st, &a.ih, a.origin, a.shown); }
-        else { st.aside.push_back(a); }
-    }
-    v
-}
+/// A hash for the trackers. shown: a node has just shown it and the lookup failed.
+/// One tracker is asked, though of 31 hashes with a seeder 14 were known to one of three only: a second one found seeders half as
+/// often as the first and took the turns of the long queue, 167 hashes a second instead of 707 (exp/18).
+struct Aside { ih: [u8; 20], origin: Option<SocketAddr>, shown: bool }
 /// A failed hash that nodes keep showing was only ever looked up in the DHT, where it had failed: every new failure put it
 /// off for a day, so its turn at the trackers never came, though they had its seeders (exp/18). Now the trackers are asked right after
 /// a failure, once in this to twice this.
@@ -808,8 +787,8 @@ fn take_waiting(st: &mut State, n: usize) -> Vec<([u8; 20], Option<SocketAddr>)>
 }
 
 /// Takes up to n waiting hashes off the disk queue, best first; they are in work (S_LOOKUP) from here on.
-fn take_disk(st: &mut State, stats: &Stats, n: usize, bit: u8, up: u8) -> Vec<Aside> {
-    let mut v = take_aside(st, n, bit, up);
+fn take_disk(st: &mut State, stats: &Stats, n: usize) -> Vec<Aside> {
+    let mut v: Vec<_> = (0..n).map_while(|_| st.aside.pop_front()).collect();
     // stale copies are cheap to skip, but not without end under the lock
     for _ in 0..20 * n {
         if v.len() >= n { break; }
@@ -821,7 +800,7 @@ fn take_disk(st: &mut State, stats: &Stats, n: usize, bit: u8, up: u8) -> Vec<As
         let ok = matches!(e.st, S_QUEUED | S_NONE);
         if ok { e.st = S_LOOKUP; } else { stats.lk_stale.fetch_add(1, Relaxed); }
         put(st, &ih, e);
-        if ok { v.push(Aside::new(ih, origin, false)); }
+        if ok { v.push(Aside { ih, origin, shown: false }); }
     }
     v
 }
@@ -856,7 +835,6 @@ async fn peers_of(trk: &[Arc<tracker::Tracker>], ih: [u8; 20]) -> Vec<SocketAddr
 
 /// all: every tracker; they know different peers, so a hash with seeders is asked for at all of them.
 async fn sift(j: Arc<lists::Judge>, t: Arc<tracker::Tracker>, all: Arc<Vec<Arc<tracker::Tracker>>>, st: Arc<Mutex<State>>, stats: Arc<Stats>, rate: f64, from_tracker: String) {
-    let bit = 1u8 << all.iter().position(|x| Arc::ptr_eq(x, &t)).unwrap_or(7).min(7);
     let mut tick = tokio::time::interval(Duration::from_secs_f64(1.0 / rate));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let busy = Arc::new(Semaphore::new(48));
@@ -869,10 +847,9 @@ async fn sift(j: Arc<lists::Judge>, t: Arc<tracker::Tracker>, all: Arc<Vec<Arc<t
         let t1 = Instant::now();
         let (v, first) = {
             let mut s = st.lock().unwrap();
-            let mut v = take_disk(&mut s, &stats, tracker::BATCH, bit, trackers_up(&all));
+            let mut v = take_disk(&mut s, &stats, tracker::BATCH);
             let first = v.len();
-            // the long queue: one tracker a day for each
-            v.extend(take_waiting(&mut s, tracker::BATCH - first).into_iter().map(|(ih, o)| Aside { asked: !bit, ..Aside::new(ih, o, false) }));
+            v.extend(take_waiting(&mut s, tracker::BATCH - first).into_iter().map(|(ih, origin)| Aside { ih, origin, shown: false }));
             for (i, x) in [1, (t1 - t0).as_millis() as u64, t1.elapsed().as_millis() as u64].into_iter().enumerate() { s.sift_ms[i] += x; }
             (v, first)
         };
@@ -885,15 +862,11 @@ async fn sift(j: Arc<lists::Judge>, t: Arc<tracker::Tracker>, all: Arc<Vec<Arc<t
             let _permit = permit;
             let mut seeded = vec![];
             {
-                let up = trackers_up(&all);
                 let mut s = st.lock().unwrap();
                 match r {
-                    Some(r) => for (i, (a, (seeds, leech))) in v.into_iter().zip(r).enumerate() {
-                        let (ih, o, shown) = (a.ih, a.origin, a.shown);
-                        if i < first && a.asked > 0 { s.sift_more[0] += 1; s.sift_more[1] += (seeds > 0) as u64; }
+                    Some(r) => for (i, (Aside { ih, origin: o, shown }, (seeds, leech))) in v.into_iter().zip(r).enumerate() {
                         // only leechers: 2 % of them give metadata, not worth an announce for a hash that failed before
                         if seeds > 0 || leech > 0 && mode != "0" && i < first && ent(&s, &ih).is_some_and(|e| e.tries == 0) { seeded.push((ih, o, seeds > 0)); }
-                        else if shown && up & !(a.asked | bit) != 0 && s.aside.len() < ASIDE_CAP { s.aside.push_back(Aside { asked: a.asked | bit, ..a }); }
                         else { no_seeder(&mut s, &ih, o, shown); }
                     },
                     // no answer: back where they were
@@ -1160,7 +1133,7 @@ fn fail(st: &mut State, stats: &Stats, ih: [u8; 20]) {
         e.st = S_LOOKUP;
         put(st, &ih, e);
         let o = st.org.remove(&ih);
-        st.aside.push_back(Aside::new(ih, o, true));
+        st.aside.push_back(Aside { ih, origin: o, shown: true });
         return;
     }
     // a tracker sees seeders: the peers it names differ from time to time, and every new try gets a quarter of these (exp/13)
@@ -1949,7 +1922,7 @@ async fn main() {
         lk_mode: match args.get("--lk-mode", "2").as_str() { "ab" => LK_AB, m => m.parse::<u8>().ok().filter(|m| *m < 4).expect("--lk-mode 0..3 or ab") }, arms: Default::default(),
         cls: HashMap::new(), yld: Default::default(),
         lk_enough: args.num("--lk-enough", "3"), junk: args.get("--junk", "1") == "1", known: None,
-        hot: vec![VecDeque::new(); HOT_PRIO], hot_on: args.get("--hot", "1") == "1", cls_next: None, aside: VecDeque::new(), sift_more: [0; 2], waited: (0, 0), sift_ms: [0; 5], sifting: false, org: HashMap::new(), recent: nodes::Recent::new(nodes::RECENT_TURN), sifted: nodes::Recent::new(SIFTED_TURN), early: VecDeque::new(),
+        hot: vec![VecDeque::new(); HOT_PRIO], hot_on: args.get("--hot", "1") == "1", cls_next: None, aside: VecDeque::new(), waited: (0, 0), sift_ms: [0; 5], sifting: false, org: HashMap::new(), recent: nodes::Recent::new(nodes::RECENT_TURN), sifted: nodes::Recent::new(SIFTED_TURN), early: VecDeque::new(),
         fresh_n: 0, starts: 0, fills: 0, filler: Filler::default(), share: gp_max,
     }));
     // --filter URL: the collector's Bloom filter of infohashes it has (refetched every --filter-secs)
@@ -2368,7 +2341,7 @@ async fn main() {
                             format!("{} lk={l} pk={p} peers={q} jobs={j} meta={m} ({:.1}/1000pk)", CLASS_NAMES[c], 1000.0 * m as f64 / p.max(1) as f64) }).collect();
                         eprintln!("yield: {} | sampled={} new={}", y.join(" | "), stats.samples.load(Relaxed), stats.new_ih.load(Relaxed));
                         for t in &trk { eprintln!("tracker {}", t.report()); }
-                        if !trk.is_empty() { eprintln!("waiting hashes for the trackers: read={} valid={} aside={} asked at another one={} of them seeded={} | batches, ms for a slot, to take, to scrape, to announce: {:?}", x.waited.0, x.waited.1, x.aside.len(), x.sift_more[0], x.sift_more[1], x.sift_ms); }
+                        if !trk.is_empty() { eprintln!("waiting hashes for the trackers: read={} valid={} aside={} | batches, ms for a slot, to take, to scrape, to announce: {:?}", x.waited.0, x.waited.1, x.aside.len(), x.sift_ms); }
                         if let Some(t) = &rt { eprintln!("rutracker: {}", t.report()); }
                         if let Some(c) = &lt { eprintln!("lists: {}\ntrackers: {}", c.ls.report(), c.reg.report()); }
                         for r in rows.lock().unwrap().iter() { eprintln!("list tracker {}", r.report()); }
@@ -2555,7 +2528,7 @@ async fn main() {
                                                     if !matches!(e.st, S_QUEUED | S_NONE) { put(s, &ih, e); stats.lk_stale.fetch_add(1, Relaxed); return true; }
                                                     e.st = S_LOOKUP;
                                                     put(s, &ih, e);
-                                                    if s.sifting && s.aside.len() < ASIDE_CAP && for_trackers(&e) { s.aside.push_back(Aside::new(ih, origin, false)); return true; }
+                                                    if s.sifting && s.aside.len() < ASIDE_CAP && for_trackers(&e) { s.aside.push_back(Aside { ih, origin, shown: false }); return true; }
                                                     // the refresh cycle is looking it up right now: its result counts
                                                     if s.lookups.contains_key(&ih) { return true; }
                                                     if e.tries > 0 && e.dem == 0 && origin.is_some() { s.cls_next = Some(9); }

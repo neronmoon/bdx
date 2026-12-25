@@ -922,7 +922,7 @@ async fn list_run(c: Arc<Lists>, a: String, tls: bool, by_http: bool, fixed: boo
     let row = Arc::new(lists::Row { name: a.clone(), ..Default::default() });
     c.rows.lock().unwrap().push(row.clone());
     let base = trkreg::base(&a, tls);
-    let slots = Arc::new(Semaphore::new(64));
+    let slots = Arc::new(Semaphore::new(128));
     // asked for, to see two minutes later what became of them
     let mut asked: VecDeque<(Instant, [u8; 20], usize)> = VecDeque::new();
     let mut fails = 0;

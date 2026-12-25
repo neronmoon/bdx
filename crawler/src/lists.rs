@@ -56,7 +56,8 @@ impl Yield {
     }
 
     /// Announces a second worth spending on hashes of this kind.
-    pub fn rate(&self, kind: usize) -> f64 { (100.0 * self.share(kind)).clamp(3.0, 80.0) }
+    /// A hash that gives metadata one time in seven is worth far more than a DHT lookup (one in forty), and most job slots are free.
+    pub fn rate(&self, kind: usize) -> f64 { (500.0 * self.share(kind)).clamp(3.0, 100.0) }
 }
 
 /// Reads a full scrape piece by piece: "20:<hash>d8:completei1e10:downloadedi2e10:incompletei3ee".
@@ -279,13 +280,13 @@ mod tests {
     #[test]
     fn takes_the_better_kind() {
         let mut y = Yield::default();
-        assert_eq!((y.pick([0, 0]), y.pick([0, 3]), y.pick([3, 0]), y.rate(0)), (None, Some(1), Some(0), 15.0));
+        assert_eq!((y.pick([0, 0]), y.pick([0, 3]), y.pick([3, 0]), y.rate(0)), (None, Some(1), Some(0), 75.0));
         for i in 0..5000 { y.add(0, false); y.add(1, i % 2 == 0); }
         assert_eq!((0..60).filter(|_| y.pick([9, 9]) == Some(1)).count(), 50);
-        assert!(y.rate(0) == 3.0 && (45.0..55.0).contains(&y.rate(1)));
+        assert!(y.rate(0) < 10.0 && y.rate(1) == 100.0);
         // things change
         for _ in 0..3000 { y.add(0, true); y.add(1, false); }
-        assert!(y.rate(0) == 80.0 && y.rate(1) == 3.0);
+        assert!(y.rate(0) == 100.0 && y.rate(1) < 10.0);
     }
 
     #[test]

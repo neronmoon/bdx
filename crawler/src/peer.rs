@@ -117,12 +117,16 @@ pub struct Ctx {
     /// addresses that refused or ignored both transports recently: not dialed again for DEAD_TTL
     pub dead: std::sync::Mutex<std::collections::HashMap<SocketAddr, std::time::Instant>>,
     /// transport that worked for an address: dial only that one (1 token instead of 2)
+    /// gave us metadata in this run: a failure means busy, not gone (a few peers hold whole forums of a tracker)
+    pub proven: std::sync::Mutex<std::collections::HashSet<SocketAddr>>,
     pub good_tr: std::sync::Mutex<std::collections::HashMap<SocketAddr, Tr>>,
     /// told about every address that newly accepted a connection (the crawler pulls that peer's other swarms forward)
     pub good_tx: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<SocketAddr>>>,
 }
 
 const DEAD_TTL: Duration = Duration::from_secs(20 * 60);
+/// the same for a peer that gave us metadata
+const BUSY_TTL: Duration = Duration::from_secs(45);
 const DEAD_CAP: usize = 300_000;
 const GOOD_CAP: usize = 300_000;
 
@@ -154,19 +158,21 @@ impl Ctx {
     fn net(&self, ih: &[u8; 20], col: usize) { self.stats.net[Self::arm(ih)][col].fetch_add(1, Relaxed); }
 
     pub fn is_dead(&self, a: &SocketAddr) -> bool {
-        self.dead.lock().unwrap().get(a).is_some_and(|t| t.elapsed() < DEAD_TTL)
+        self.dead.lock().unwrap().get(a).is_some_and(|until| std::time::Instant::now() < *until)
     }
 
     fn mark_dead(&self, a: SocketAddr) {
         // it accepted a connection before: busy rather than gone. One peer can be the only holder of hundreds of
         // torrents, so it takes a second failure in a row
         if self.good_tr.lock().unwrap().remove(&a).is_some() { return; }
+        let ttl = if self.proven.lock().unwrap().contains(&a) { BUSY_TTL } else { DEAD_TTL };
+        let now = std::time::Instant::now();
         let mut d = self.dead.lock().unwrap();
         if d.len() >= DEAD_CAP {
-            d.retain(|_, t| t.elapsed() < DEAD_TTL);
+            d.retain(|_, until| now < *until);
             if d.len() >= DEAD_CAP { d.clear(); }
         }
-        d.insert(a, std::time::Instant::now());
+        d.insert(a, now + ttl);
     }
 
     fn mark_good(&self, a: SocketAddr, tr: Tr) {
@@ -476,6 +482,7 @@ pub async fn job_ex(ctx: Arc<Ctx>, ih: [u8; 20], peers: Vec<SocketAddr>, total: 
             if used_mse { ctx.stats.ok_mse.fetch_add(1, Relaxed); }
             if a.is_ipv6() { ctx.stats.ok_v6.fetch_add(1, Relaxed); }
             js.abort_all();
+            { let mut p = ctx.proven.lock().unwrap(); if p.len() >= GOOD_CAP { p.clear(); } p.insert(a); }
             return Some((info, a));
         }
         if pex {

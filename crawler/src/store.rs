@@ -170,6 +170,19 @@ fn scan_file(path: &Path, from: u64, valid: Valid, mut f: impl FnMut(u64, &[u8])
 pub struct Gc { pub total: u64, pub kept: u64, pub garbage: u64 }
 impl std::ops::AddAssign for Gc { fn add_assign(&mut self, o: Gc) { self.total += o.total; self.kept += o.kept; self.garbage += o.garbage; } }
 
+const FREE_STEP: u64 = 32 << 20;
+
+/// Gives the first n bytes of a file back to the disk; offsets and length stay as they are.
+#[cfg(target_os = "linux")]
+fn free_head(path: &Path, n: u64) -> bool {
+    use std::os::fd::AsRawFd;
+    let Ok(f) = OpenOptions::new().write(true).open(path) else { return false };
+    // whole blocks only
+    unsafe { libc::fallocate(f.as_raw_fd(), libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE, 0, (n / 4096 * 4096) as _) == 0 }
+}
+#[cfg(not(target_os = "linux"))]
+fn free_head(_: &Path, _: u64) -> bool { true }
+
 pub struct DiskFifo {
     valid: Valid,
     mem: VecDeque<Vec<u8>>,
@@ -178,6 +191,8 @@ pub struct DiskFifo {
     path: PathBuf,
     w: Option<BufWriter<File>>,
     rpos: u64,
+    /// the file is freed up to here (Fifo): a queue that never runs empty would grow for good
+    freed: u64,
     wlen: u64,
     on_disk: usize,
     /// Fresh order: file offsets where spilled chunks start (oldest first). Refill takes the newest chunk and
@@ -189,7 +204,7 @@ pub struct DiskFifo {
 
 impl DiskFifo {
     pub fn open(path: &Path, mem_cap: usize, order: Order, valid: Valid) -> DiskFifo {
-        let mut q = DiskFifo { valid, mem: VecDeque::new(), mem_cap, order, path: path.to_path_buf(), w: None, rpos: 0, wlen: 0, on_disk: 0, chunks: vec![], chunk_n: usize::MAX };
+        let mut q = DiskFifo { valid, mem: VecDeque::new(), mem_cap, order, path: path.to_path_buf(), w: None, rpos: 0, freed: 0, wlen: 0, on_disk: 0, chunks: vec![], chunk_n: usize::MAX };
         q.wlen = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
         if let Ok(c) = std::fs::read_to_string(q.side("cur")) {
             let v: Vec<u64> = c.split_whitespace().filter_map(|x| x.parse().ok()).collect();
@@ -378,8 +393,13 @@ impl DiskFifo {
             self.w = None;
             let _ = OpenOptions::new().write(true).truncate(true).create(true).open(&self.path);
             self.rpos = 0; self.wlen = 0; self.on_disk = 0; self.chunks.clear(); self.chunk_n = usize::MAX;
+            self.freed = 0;
             // at once: an old cursor over a restarted file points into the middle of a record after a kill
             self.sync();
+        } else if self.order == Order::Fifo && self.rpos >= self.freed + FREE_STEP {
+            // the cursor first: what is before it is gone
+            self.sync();
+            if free_head(&self.path, self.rpos) { self.freed = self.rpos; }
         }
     }
 
@@ -472,6 +492,24 @@ mod tests {
         let got: Vec<u32> = std::iter::from_fn(|| q.pop()).map(|b| u32::from_le_bytes(b[..4].try_into().unwrap())).collect();
         assert_eq!(got, (0..10).collect::<Vec<_>>());
         assert_eq!(q.len(), 0);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn fifo_gives_back_what_was_read() {
+        use std::os::unix::fs::MetadataExt;
+        let p = dir("free").join("q");
+        let mut q = DiskFifo::open(&p, 1000, Order::Fifo, |b| b.len() == 1024);
+        let item = |i: u32| { let mut v = vec![7u8; 1024]; v[..4].copy_from_slice(&i.to_le_bytes()); v };
+        for i in 0..80_000 { q.push(item(i)); }
+        for i in 0..60_000 { assert_eq!(q.pop().unwrap(), item(i)); }
+        let m = std::fs::metadata(&p).unwrap();
+        assert!(m.len() > 77 << 20 && m.blocks() * 512 < 52 << 20, "{} bytes, {} on disk", m.len(), m.blocks() * 512);
+        // a restart goes on behind the hole
+        q.save();
+        let mut q = DiskFifo::open(&p, 1000, Order::Fifo, |b| b.len() == 1024);
+        for i in 60_000..80_000 { assert_eq!(q.pop().unwrap(), item(i)); }
+        assert!(q.pop().is_none());
     }
 
     #[test]

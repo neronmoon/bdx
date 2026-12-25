@@ -392,6 +392,10 @@ struct State {
     cls_next: Option<u8>,
     /// taken off the disk queue for the trackers (take_disk): kinds that bring next to nothing when looked up in the DHT
     aside: VecDeque<([u8; 20], Option<SocketAddr>)>,
+    /// take_waiting: records read, of these still valid
+    waited: (u64, u64),
+    /// sift: batches, ms spent waiting for a free slot, taking hashes, in the scrape, in the announces
+    sift_ms: [u64; 5],
     /// public trackers are in use
     sifting: bool,
     /// hashes being looked up or fetched -> the node that showed them, kept for the retry
@@ -735,6 +739,33 @@ fn pop_early(st: &mut State) -> Option<([u8; 20], SocketAddr, Ent)> {
 fn for_trackers(e: &Ent) -> bool { e.tries == 0 || e.dem > 0 }
 const ASIDE_CAP: usize = 5000;
 
+/// Hashes whose retry isn't due yet, longest waiting first: a scrape costs next to nothing, and a third of those with
+/// seeders give metadata at the first try (exp/13). None that was looked at within EARLY_SECS.
+const EARLY_SECS: u64 = 6 * 3600;
+fn take_waiting(st: &mut State, n: usize) -> Vec<([u8; 20], Option<SocketAddr>)> {
+    let lvl = RETRY_SECS.len() - 1;
+    let last = now_s() + RETRY_SECS[lvl] - EARLY_SECS;
+    let mut v = vec![];
+    // the head of the queue is mostly stale copies (looked up since for another reason): skip them, but don't hold the lock for long
+    let t = Instant::now();
+    while v.len() < n {
+        if st.waited.0 % 64 == 0 && t.elapsed() > Duration::from_millis(4) { break; }
+        match st.retry[lvl].peek() { Some(it) if it.len() >= 29 && u64::from_le_bytes(it[..8].try_into().unwrap()) > last => break, Some(_) => {} None => break }
+        let it = st.retry[lvl].pop().unwrap();
+        st.waited.0 += 1;
+        if it.len() < 29 { continue; }
+        let ih: [u8; 20] = it[8..28].try_into().unwrap();
+        // another number of tries: a stale copy
+        let Some(mut e) = ent(st, &ih).filter(|e| e.st == S_RETRY && e.tries == it[28].min(15)) else { continue };
+        e.st = S_LOOKUP;
+        put(st, &ih, e);
+        let mut i = 29;
+        st.waited.1 += 1;
+        v.push((ih, get_addr(&it, &mut i)));
+    }
+    v
+}
+
 /// Takes up to n waiting hashes off the disk queue, best first; they are in work (S_LOOKUP) from here on.
 fn take_disk(st: &mut State, stats: &Stats, n: usize) -> Vec<([u8; 20], Option<SocketAddr>)> {
     let mut v: Vec<_> = (0..n).map_while(|_| st.aside.pop_front()).collect();
@@ -770,31 +801,59 @@ fn no_seeder(st: &mut State, ih: &[u8; 20], origin: Option<SocketAddr>) {
 
 /// Sifts the disk queue through a public tracker, rate scrapes a second, and looks up what has seeders.
 /// ab: every second one gets its peers from the tracker instead of the DHT; 1: all of them; 0: none.
-async fn sift(t: Arc<tracker::Tracker>, st: Arc<Mutex<State>>, stats: Arc<Stats>, rate: f64, from_tracker: String) {
+/// Peers of a hash from several trackers at once, each peer once.
+async fn peers_of(trk: &[Arc<tracker::Tracker>], ih: [u8; 20]) -> Vec<SocketAddr> {
+    let mut js = tokio::task::JoinSet::new();
+    for t in trk { let t = t.clone(); // one that is gone for now must not hold up the others
+        js.spawn(async move { tokio::time::timeout(Duration::from_secs(9), t.peers(&ih)).await.ok().flatten().unwrap_or_default() }); }
+    let (mut v, mut seen) = (vec![], HashSet::new());
+    while let Some(p) = js.join_next().await { v.extend(p.unwrap_or_default().into_iter().filter(|a| seen.insert(*a))); }
+    v
+}
+
+/// all: every tracker; they know different peers, so a hash with seeders is asked for at all of them.
+async fn sift(t: Arc<tracker::Tracker>, all: Arc<Vec<Arc<tracker::Tracker>>>, st: Arc<Mutex<State>>, stats: Arc<Stats>, rate: f64, from_tracker: String) {
     let mut tick = tokio::time::interval(Duration::from_secs_f64(1.0 / rate));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let busy = Arc::new(Semaphore::new(48));
     loop {
         tick.tick().await;
+        let t0 = Instant::now();
         let permit = busy.clone().acquire_owned().await.unwrap();
-        let v = take_disk(&mut st.lock().unwrap(), &stats, tracker::BATCH);
+        let t1 = Instant::now();
+        let (v, first) = {
+            let mut s = st.lock().unwrap();
+            let mut v = take_disk(&mut s, &stats, tracker::BATCH);
+            let first = v.len();
+            v.extend(take_waiting(&mut s, tracker::BATCH - first));
+            for (i, x) in [1, (t1 - t0).as_millis() as u64, t1.elapsed().as_millis() as u64].into_iter().enumerate() { s.sift_ms[i] += x; }
+            (v, first)
+        };
         if v.is_empty() { tokio::time::sleep(Duration::from_secs(1)).await; continue; }
-        let (t, st, stats, mode) = (t.clone(), st.clone(), stats.clone(), from_tracker.clone());
+        let (t, all, st, stats, mode) = (t.clone(), all.clone(), st.clone(), stats.clone(), from_tracker.clone());
         tokio::spawn(async move {
+            let t0 = Instant::now();
             let r = t.scrape(&v.iter().map(|x| x.0).collect::<Vec<_>>()).await;
+            let t1 = Instant::now();
             let _permit = permit;
             let mut seeded = vec![];
             {
                 let mut s = st.lock().unwrap();
                 match r {
-                    Some(r) => for ((ih, o), (seeds, leech)) in v.into_iter().zip(r) { if seeds > 0 || leech > 0 && mode != "0" { seeded.push((ih, o, seeds > 0)); } else { no_seeder(&mut s, &ih, o); } },
+                    Some(r) => for (i, ((ih, o), (seeds, leech))) in v.into_iter().zip(r).enumerate() {
+                        // only leechers: 2 % of them give metadata, not worth an announce for a hash that failed before
+                        if seeds > 0 || leech > 0 && mode != "0" && i < first { seeded.push((ih, o, seeds > 0)); } else { no_seeder(&mut s, &ih, o); } },
                     // no answer: back where they were
                     None => for (ih, o) in v { if let Some(mut e) = ent(&s, &ih).filter(|e| e.st == S_LOOKUP) { let p = prio(&e); enqueue(&mut s, &mut e, &ih, p, o); put(&mut s, &ih, e); } },
                 }
             }
+            st.lock().unwrap().sift_ms[3] += (t1 - t0).as_millis() as u64;
             for (ih, o, seeds) in seeded {
-                let peers = if mode == "1" || !seeds || mode == "ab" && ih[17] & 1 == 1 { t.peers(&ih).await.unwrap_or_default() } else { vec![] };
+                let t0 = Instant::now();
+                let peers = if mode == "1" || !seeds || mode == "ab" && ih[17] & 1 == 1 { peers_of(if seeds { &all } else { std::slice::from_ref(&t) }, ih).await } else { vec![] };
+                let ms = t0.elapsed().as_millis() as u64;
                 let mut s = st.lock().unwrap();
+                s.sift_ms[4] += ms;
                 let Some(mut e) = ent(&s, &ih).filter(|e| e.st == S_LOOKUP) else { continue };
                 if peers.is_empty() && !seeds {
                     no_seeder(&mut s, &ih, o);
@@ -843,7 +902,7 @@ async fn rutracker_run(t: Arc<rutracker::Rt>, st: Arc<Mutex<State>>, stats: Arc<
         if fresh && passes > 0 { tokio::time::sleep(Duration::from_secs(86400)).await; }
         passes += 1;
         // many forums at once: most of a forum is held by a few peers, and they don't take a connection for every topic at once
-        for ids in left.chunks(40) {
+        for ids in left.chunks(150) {
             let (mut lists, mut ok) = (vec![], vec![]);
             for id in ids {
                 let Some(mut v) = t.forum(id).await else { t.stats.errors.fetch_add(1, Relaxed); tokio::time::sleep(Duration::from_secs(5)).await; continue };
@@ -887,7 +946,9 @@ async fn rutracker_run(t: Arc<rutracker::Rt>, st: Arc<Mutex<State>>, stats: Arc<
 fn fail(st: &mut State, stats: &Stats, ih: [u8; 20]) {
     let mut e = ent(st, &ih).unwrap_or_default();
     if e.st == S_DONE || e.st == S_RETRY { st.org.remove(&ih); return; }
-    let lvl = (e.tries as usize).min(RETRY_SECS.len() - 1);
+    // a tracker sees seeders: the peers it names differ from time to time, and every new try gets a quarter of these (exp/13)
+    let seeded = st.cls.get(&ih).is_some_and(|c| matches!(c, 10 | 11 | 13));
+    let lvl = if seeded { 1 } else { (e.tries as usize).min(RETRY_SECS.len() - 1) };
     e.tries = e.tries.saturating_add(1);
     e.st = S_RETRY;
     let mut v = (now_s() + RETRY_SECS[lvl]).to_le_bytes().to_vec();
@@ -1341,7 +1402,7 @@ async fn make_ctx(a: &Args, allow_local: bool) -> Arc<peer::Ctx> {
         },
         stats: peer::PeerStats::default(),
         dead: Mutex::new(HashMap::new()),
-        good_tr: Mutex::new(HashMap::new()),
+        good_tr: Mutex::new(HashMap::new()), proven: Mutex::new(HashSet::new()),
         good_tx: Mutex::new(None),
         dial_rate: a.num("--dial-rate", "0"),
         hs_to: Duration::from_millis(a.num("--hs-ms", "6000")),
@@ -1659,7 +1720,7 @@ async fn main() {
         lk_mode: match args.get("--lk-mode", "2").as_str() { "ab" => LK_AB, m => m.parse::<u8>().ok().filter(|m| *m < 4).expect("--lk-mode 0..3 or ab") }, arms: Default::default(),
         cls: HashMap::new(), yld: Default::default(),
         lk_enough: args.num("--lk-enough", "3"), junk: args.get("--junk", "1") == "1", known: None,
-        hot: vec![VecDeque::new(); HOT_PRIO], hot_on: args.get("--hot", "1") == "1", cls_next: None, aside: VecDeque::new(), sifting: false, org: HashMap::new(), recent: nodes::Recent::new(), early: VecDeque::new(),
+        hot: vec![VecDeque::new(); HOT_PRIO], hot_on: args.get("--hot", "1") == "1", cls_next: None, aside: VecDeque::new(), waited: (0, 0), sift_ms: [0; 5], sifting: false, org: HashMap::new(), recent: nodes::Recent::new(), early: VecDeque::new(),
         fresh_n: 0, starts: 0, fills: 0, filler: Filler::default(), share: gp_max,
     }));
     // --filter URL: the collector's Bloom filter of infohashes it has (refetched every --filter-secs)
@@ -1956,9 +2017,12 @@ async fn main() {
     let mut trk = vec![];
     for a in args.get("--trackers", "").split(',').filter(|x| !x.is_empty()) {
         let t = tracker::Tracker::start(a.to_string(), ctx.peer_id).await.expect("tracker socket");
-        st.lock().unwrap().sifting = true;
-        tokio::spawn(sift(t.clone(), st.clone(), stats.clone(), args.num::<f64>("--trk-rate", "3").clamp(0.1, 100.0), args.get("--trk-peers", "1")));
         trk.push(t);
+    }
+    st.lock().unwrap().sifting = !trk.is_empty();
+    let all = Arc::new(trk.clone());
+    for t in &trk {
+        tokio::spawn(sift(t.clone(), all.clone(), st.clone(), stats.clone(), args.num::<f64>("--trk-rate", "3").clamp(0.1, 100.0), args.get("--trk-peers", "1")));
     }
     // --rutracker N: N announces a second for the topics of RuTracker we have no metadata of (0: off)
     let rt = match args.num::<f64>("--rutracker", "0") {
@@ -2026,6 +2090,7 @@ async fn main() {
                             format!("{} lk={l} pk={p} peers={q} jobs={j} meta={m} ({:.1}/1000pk)", CLASS_NAMES[c], 1000.0 * m as f64 / p.max(1) as f64) }).collect();
                         eprintln!("yield: {} | sampled={} new={}", y.join(" | "), stats.samples.load(Relaxed), stats.new_ih.load(Relaxed));
                         for t in &trk { eprintln!("tracker {}", t.report()); }
+                        if !trk.is_empty() { eprintln!("waiting hashes for the trackers: read={} valid={} aside={} | batches, ms for a slot, to take, to scrape, to announce: {:?}", x.waited.0, x.waited.1, x.aside.len(), x.sift_ms); }
                         if let Some(t) = &rt { eprintln!("rutracker: {}", t.report()); }
                         if x.lk_mode == LK_AB {
                             let v: Vec<String> = (0..4).map(|i| { let ([l, p, w, n, m], d) = (x.arms[i], ctx.stats.arm_dials[i].load(Relaxed)); let k = |a: u64, b: u64| a as f64 / b.max(1) as f64;

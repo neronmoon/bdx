@@ -31,6 +31,9 @@ pub struct Tracker {
     conn: tokio::sync::Mutex<Conn>,
     wait: Mutex<HashMap<[u8; 4], oneshot::Sender<Vec<u8>>>>,
     peer_id: [u8; 20],
+    /// the name must not lead into a private network
+    strict: bool,
+    stop: tokio::sync::Notify,
     pub stats: Stats,
 }
 
@@ -48,14 +51,15 @@ fn parse_announce(b: &[u8]) -> Option<Vec<SocketAddr>> {
 }
 
 impl Tracker {
-    pub async fn start(host: String, peer_id: [u8; 20]) -> std::io::Result<Arc<Tracker>> {
+    pub async fn start(host: String, peer_id: [u8; 20], strict: bool) -> std::io::Result<Arc<Tracker>> {
         let t = Arc::new(Tracker { sock: UdpSocket::bind("0.0.0.0:0").await?, host, conn: tokio::sync::Mutex::new(Conn { addr: None, cid: None, lost: 0 }),
-            wait: Default::default(), peer_id, stats: Stats::default() });
+            wait: Default::default(), peer_id, strict, stop: Default::default(), stats: Stats::default() });
         let u = t.clone();
         tokio::spawn(async move {
             let mut b = vec![0u8; 4096];
             loop {
-                let Ok((n, _)) = u.sock.recv_from(&mut b).await else { tokio::time::sleep(Duration::from_millis(100)).await; continue };
+                let r = tokio::select! { r = u.sock.recv_from(&mut b) => r, _ = u.stop.notified() => return };
+                let Ok((n, _)) = r else { tokio::time::sleep(Duration::from_millis(100)).await; continue };
                 if n < 8 { continue; }
                 // the transaction id is random: a stray packet finds no one waiting
                 if let Some(tx) = u.wait.lock().unwrap().remove(&b[4..8]) { let _ = tx.send(b[..n].to_vec()); }
@@ -63,6 +67,9 @@ impl Tracker {
         });
         Ok(t)
     }
+
+    /// No more answers are taken in: lets go of the socket.
+    pub fn stop(&self) { self.stop.notify_one(); }
 
     async fn ask(&self, to: SocketAddr, head: &[u8; 8], action: u32, body: &[u8]) -> Option<Vec<u8>> {
         let tid: [u8; 4] = rand::random();
@@ -80,7 +87,7 @@ impl Tracker {
         let mut c = self.conn.lock().await;
         if c.lost >= LOST_MAX { tokio::time::sleep(GONE).await; (c.addr, c.cid, c.lost) = (None, None, 0); }
         if let (Some(a), Some((id, t))) = (c.addr, c.cid) { if t.elapsed() < CID_AGE { return Some((a, id)); } }
-        let a = tokio::net::lookup_host(&self.host).await.ok().and_then(|mut v| v.find(|a| a.is_ipv4()));
+        let a = tokio::net::lookup_host(&self.host).await.ok().and_then(|mut v| v.find(|a| a.is_ipv4() && (!self.strict || crate::public(a.ip()))));
         let r = match a { Some(a) => self.ask(a, &0x0417_2710_1980u64.to_be_bytes(), 0, &[]).await, None => None };
         match r.filter(|b| b.len() >= 16 && be(b, 0) == 0) {
             Some(b) => { let id = b[8..16].try_into().unwrap(); (c.addr, c.cid) = (a, Some((id, Instant::now()))); Some((a?, id)) }
@@ -136,8 +143,6 @@ impl Tracker {
         Some(v)
     }
 
-    pub fn host(&self) -> &str { &self.host }
-
     pub fn report(&self) -> String {
         let g = |a: &AtomicU64| a.load(Relaxed);
         let s = &self.stats;
@@ -180,7 +185,7 @@ mod tests {
     #[tokio::test]
     async fn asks_a_tracker() {
         let (a, stopped) = fake().await;
-        let t = Tracker::start(a, [3; 20]).await.unwrap();
+        let t = Tracker::start(a, [3; 20], false).await.unwrap();
         assert_eq!(t.scrape(&[[1; 20], [2; 20], [0; 20]]).await, Some(vec![(5, 0), (0, 1), (0, 0)]));
         // our own address (port 0) is left out
         assert_eq!(t.peers(&[1; 20]).await, Some(vec!["8.8.8.8:256".parse().unwrap()]));

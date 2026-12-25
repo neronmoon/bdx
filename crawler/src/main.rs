@@ -65,6 +65,7 @@ mod segidx;
 mod pubr;
 mod rutracker;
 mod tracker;
+mod trkreg;
 mod trap;
 mod utp;
 mod wt;
@@ -905,43 +906,125 @@ fn launch_known(st: &Mutex<State>, stats: &Stats, ih: [u8; 20], peers: Vec<Socke
     let _ = s.launch.send((ih, peers));
 }
 
-/// Goes through the whole list of a public tracker, rate announces a second, and launches jobs for the living hashes
-/// we have no metadata of, with the tracker's peers.
-/// base: its HTTP side, where the list is; by_http: there is no UDP side to announce to.
-async fn list_run(t: Arc<tracker::Tracker>, base: String, by_http: bool, peer_id: [u8; 20], http: reqwest::Client, tried: Arc<lists::Tried>, ls: Arc<lists::Stats>, st: Arc<Mutex<State>>, stats: Arc<Stats>, rate: f64) {
-    let mut tick = tokio::time::interval(Duration::from_secs_f64(1.0 / rate));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+/// What the tasks that work through trackers' lists share.
+struct Lists { peer_id: [u8; 20], tried: lists::Tried, ls: lists::Stats, st: Arc<Mutex<State>>, stats: Arc<Stats>, reg: trkreg::Reg, rows: Mutex<Vec<Arc<lists::Row>>>, on: Mutex<HashMap<String, SocketAddr>> }
+
+/// a tracker whose list was just looked at to check it: opentracker refuses to give it again for 5 min
+const LIST_AGAIN: u64 = 400;
+/// reads of a list that failed in a row (over ~10 h) before the tracker goes back to the ones to be checked
+const LIST_FAILS: u32 = 6;
+
+/// Goes through the whole list of a public tracker and launches jobs for the living hashes we have no metadata of,
+/// with the tracker's peers. by_http: there is no UDP side to announce to; fixed: given by hand, never dropped;
+/// rate: announces a second (None: by what the hashes give).
+async fn list_run(c: Arc<Lists>, a: String, tls: bool, by_http: bool, fixed: bool, rate: Option<f64>, from: u64) {
+    let Ok(t) = tracker::Tracker::start(a.clone(), c.peer_id, !fixed).await else { return };
+    let row = Arc::new(lists::Row { name: a.clone(), ..Default::default() });
+    c.rows.lock().unwrap().push(row.clone());
+    let base = trkreg::base(&a, tls);
     let slots = Arc::new(Semaphore::new(64));
+    // asked for, to see two minutes later what became of them
+    let mut asked: VecDeque<(Instant, [u8; 20], usize)> = VecDeque::new();
+    let mut fails = 0;
+    let mut y = lists::Yield::default();
+    tokio::time::sleep(Duration::from_secs(from.saturating_sub(now_s()))).await;
     loop {
         let t0 = Instant::now();
-        // the seeded ones first: they give metadata several times as often
         let (mut v, mut leeched): (Vec<[u8; 20]>, Vec<[u8; 20]>) = (vec![], vec![]);
-        let r = lists::read(&http, &base, &ls, |b| {
-            let s = st.lock().unwrap();
-            for (ih, seeded) in b {
-                if !seeded && leeched.len() >= lists::CAP || busy(ent(&s, ih)) || tried.has(ih) { continue; }
-                if *seeded { v.push(*ih) } else { leeched.push(*ih) }
+        let http = trkreg::client(&a, !fixed).await;
+        // another name of a tracker that is in work already
+        if let Some((_, ip)) = &http {
+            let mut on = c.on.lock().unwrap();
+            if !fixed && on.iter().any(|(n, i)| n != &a && i == ip) { drop(on); c.reg.checked(&a, trkreg::Kind::NoList, now_s()); break; }
+            on.insert(a.clone(), *ip);
+        }
+        let r = match &http {
+            Some((http, to)) => {
+                c.reg.read_now(&a, now_s());
+                lists::read(http, &base, *to, &c.ls, |b| {
+                    let s = c.st.lock().unwrap();
+                    for (ih, seeded) in b {
+                        if (if *seeded { v.len() } else { leeched.len() }) >= lists::CAP || busy(ent(&s, ih)) || c.tried.has(ih) { continue; }
+                        if *seeded { v.push(*ih) } else { leeched.push(*ih) }
+                    }
+                    v.len() < lists::CAP || leeched.len() < lists::CAP
+                }).await
             }
-            v.len() < lists::CAP
-        }).await;
-        leeched.truncate(lists::CAP.saturating_sub(v.len()));
-        let seeded = v.len();
-        v.append(&mut leeched);
-        if r.is_none() { ls.errors.fetch_add(1, Relaxed); eprintln!("list of {}: none, again in 10 min", t.host()); tokio::time::sleep(Duration::from_secs(600)).await; continue; }
-        else { eprintln!("list of {}: {} to ask for, {seeded} seeded, {:.0} s", t.host(), v.len(), t0.elapsed().as_secs_f64()); }
-        for ih in v {
-            if busy(ent(&st.lock().unwrap(), &ih)) || !tried.first(&ih, now_s()) { continue; }
-            ls.wanted.fetch_add(1, Relaxed);
-            tick.tick().await;
+            None => None,
+        };
+        if r != Some(true) {
+            c.ls.errors.fetch_add(1, Relaxed);
+            if r.is_none() { fails += 1; } else { c.reg.shy(&a); }
+            if fails >= LIST_FAILS && !fixed { c.reg.checked(&a, trkreg::Kind::Dead, now_s()); break; }
+            let wait = if r.is_none() { 600u64 << (fails - 1).min(5) } else { trkreg::pause(true) };
+            eprintln!("list of {a}: {}, again in {} min", if r.is_none() { "none" } else { "not now" }, wait / 60);
+            tokio::time::sleep(Duration::from_secs(wait)).await;
+            continue;
+        }
+        fails = 0;
+        eprintln!("list of {a}: {} seeded and {} others to ask for, {:.0} s", v.len(), leeched.len(), t0.elapsed().as_secs_f64());
+        let http = http.unwrap().0;
+        let mut left = [v, leeched];
+        // by then the list is old: read it again
+        while t0.elapsed() < Duration::from_secs(4 * 3600) {
+            let Some(kind) = y.pick([left[0].len(), left[1].len()]) else { break };
+            let ih = &left[kind].pop().unwrap();
+            row.left.store((left[0].len() + left[1].len()) as u64, Relaxed);
+            if busy(ent(&c.st.lock().unwrap(), ih)) || !c.tried.first(ih, now_s()) { continue; }
+            c.ls.wanted.fetch_add(1, Relaxed);
+            row.asked.fetch_add(1, Relaxed);
+            while asked.front().is_some_and(|x| x.0.elapsed() > Duration::from_secs(120)) {
+                let (_, ih, kind) = asked.pop_front().unwrap();
+                let ok = ent(&c.st.lock().unwrap(), &ih).is_some_and(|e| e.st == S_DONE);
+                y.add(kind, ok);
+                row.judged[kind].fetch_add(1, Relaxed);
+                row.meta[kind].fetch_add(ok as u64, Relaxed);
+            }
+            asked.push_back((Instant::now(), *ih, kind));
+            let n = rate.unwrap_or(y.rate(kind));
+            row.rate.store(n as u64, Relaxed);
+            tokio::time::sleep(Duration::from_secs_f64(1.0 / n)).await;
             let permit = slots.clone().acquire_owned().await.unwrap();
-            let (t, base, http, ls, st, stats) = (t.clone(), base.clone(), http.clone(), ls.clone(), st.clone(), stats.clone());
+            let (t, base, http, c, row, ih) = (t.clone(), base.clone(), http.clone(), c.clone(), row.clone(), *ih);
             tokio::spawn(async move {
                 let _permit = permit;
-                match if by_http { lists::http_peers(&http, &base, &peer_id, &ih).await } else { t.peers(&ih).await } { Some(p) if !p.is_empty() => launch_known(&st, &stats, ih, p, 14), _ => { ls.nopeers.fetch_add(1, Relaxed); } }
+                match if by_http { lists::http_peers(&http, &base, &c.peer_id, &ih).await } else { t.peers(&ih).await } {
+                    Some(p) if !p.is_empty() => { row.peers.fetch_add(1, Relaxed); launch_known(&c.st, &c.stats, ih, p, 14) }
+                    _ => { c.ls.nopeers.fetch_add(1, Relaxed); }
+                }
             });
         }
+        row.left.store(0, Relaxed);
         // the list is big: not more than once an hour
         tokio::time::sleep(Duration::from_secs(3600).saturating_sub(t0.elapsed())).await;
+    }
+    t.stop();
+    row.gone.store(true, Relaxed);
+    c.on.lock().unwrap().remove(&a);
+}
+
+/// Keeps the list of trackers: reads the public lists once a day, checks what is due, puts to work what gives a list.
+async fn trackers_run(c: Arc<Lists>, sources: String) {
+    let (slots, mut fetched) = (Arc::new(Semaphore::new(12)), None::<Instant>);
+    loop {
+        if fetched.is_none_or(|t| t.elapsed() > Duration::from_secs(86400)) { trkreg::fetch(&c.reg, &sources).await; fetched = Some(Instant::now()); }
+        let due = c.reg.due(now_s(), 50);
+        if due.is_empty() { tokio::time::sleep(Duration::from_secs(60)).await; }
+        for (a, r) in due {
+            let permit = slots.clone().acquire_owned().await.unwrap();
+            let c = c.clone();
+            tokio::spawn(async move {
+                let kind = trkreg::check(&a, r.tls, c.peer_id, true).await;
+                drop(permit);
+                c.reg.checked(&a, kind, now_s());
+                if !kind.works() { return; }
+                c.reg.read_now(&a, now_s());
+                eprintln!("trackers: {a} gives its list, peers by {kind:?}");
+                tokio::spawn(list_run(c, a, r.tls, kind == trkreg::Kind::Http, false, None, now_s() + LIST_AGAIN));
+            });
+        }
+        c.rows.lock().unwrap().retain(|r| !r.gone.load(Relaxed));
+        c.reg.save();
     }
 }
 
@@ -2076,7 +2159,7 @@ async fn main() {
     // and --trk-rate scrapes a second
     let mut trk = vec![];
     for a in args.get("--trackers", "").split(',').filter(|x| !x.is_empty()) {
-        let t = tracker::Tracker::start(a.to_string(), ctx.peer_id).await.expect("tracker socket");
+        let t = tracker::Tracker::start(a.to_string(), ctx.peer_id, false).await.expect("tracker socket");
         trk.push(t);
     }
     st.lock().unwrap().sifting = !trk.is_empty();
@@ -2094,26 +2177,33 @@ async fn main() {
         _ => None,
     };
 
-    // --lists HOST:PORT,...: trackers that give their whole list (http://HOST:PORT or https://: no UDP announces there); --list-rate announces a second to each
-    let lst = Arc::new(lists::Stats::default());
-    let mut lt = vec![];
-    let hosts = args.get("--lists", "");
-    if !hosts.is_empty() {
-        let tried = Arc::new(lists::Tried::open(qdir.join("lists.tried").to_string_lossy().into_owned(), now_s()).expect("lists.tried"));
-        let http = reqwest::Client::builder().connect_timeout(Duration::from_secs(10)).user_agent("dht-crawler").http09_responses().build().expect("http client");
+    // --lists HOST:PORT[=RATE],...: trackers that give their whole list, always kept (http://HOST:PORT or https://: no UDP
+    // announces there); --tracker-sources default|URL,...: find more of them in public lists of trackers (trkreg.rs)
+    let (hosts, sources) = (args.get("--lists", ""), args.get("--tracker-sources", ""));
+    let lt = if hosts.is_empty() && sources.is_empty() { None } else {
+        let c = Arc::new(Lists {
+            peer_id: ctx.peer_id, tried: lists::Tried::open(qdir.join("lists.tried").to_string_lossy().into_owned(), now_s()).expect("lists.tried"),
+            ls: Default::default(), st: st.clone(), stats: stats.clone(), rows: Default::default(), on: Default::default(),
+            reg: trkreg::Reg::open(qdir.join("trackers.tsv").to_string_lossy().into_owned()),
+        });
+        let mut known: HashMap<String, trkreg::Rec> = c.reg.working().into_iter().collect();
         for a in hosts.split(',').filter(|x| !x.is_empty()) {
-            let (a, rate) = a.split_once('=').map_or((a, None), |(a, r)| (a, r.parse::<f64>().ok().filter(|r| *r > 0.0)));
+            let (a, rate) = a.split_once('=').map_or((a, None), |(a, r)| (a, r.parse::<f64>().ok().map(|r| r.clamp(0.1, 100.0))));
             let (scheme, host) = a.split_once("://").unwrap_or(("", a));
-            let base = format!("{}://{host}", if scheme == "https" { scheme } else { "http" });
-            let t = tracker::Tracker::start(host.to_string(), ctx.peer_id).await.expect("tracker socket");
-            tokio::spawn(list_run(t.clone(), base, !scheme.is_empty(), ctx.peer_id, http.clone(), tried.clone(), lst.clone(), st.clone(), stats.clone(), rate.unwrap_or(args.num("--list-rate", "20")).clamp(0.1, 100.0)));
-            lt.push(t);
+            let from = known.remove(host).map_or(0, |r| r.read + trkreg::pause(r.shy));
+            c.reg.put(host, if scheme.is_empty() { trkreg::Kind::Udp } else { trkreg::Kind::Http }, scheme == "https");
+            tokio::spawn(list_run(c.clone(), host.to_string(), scheme == "https", !scheme.is_empty(), true, rate, from));
         }
-    }
+        if !sources.is_empty() {
+            for (a, r) in known { tokio::spawn(list_run(c.clone(), a, r.tls, r.kind == trkreg::Kind::Http, false, None, r.read + trkreg::pause(r.shy))); }
+            tokio::spawn(trackers_run(c.clone(), if sources == "default" { trkreg::SOURCES.into() } else { sources }));
+        }
+        Some(c)
+    };
 
     // metrics + pending cleanup
     {
-        let (trk, rt, lt, lst) = (trk.clone(), rt.clone(), lt.clone(), lst.clone());
+        let (trk, rt, lt) = (trk.clone(), rt.clone(), lt.clone());
         let (st, stats, meta_out, nodes_path, ctx, trap, metaq, due_path) = (st.clone(), stats.clone(), meta_out.clone(), nodes_path.clone(), ctx.clone(), trap.clone(), metaq.clone(), due_path.clone());
         tokio::spawn(async move {
             let t0 = Instant::now();
@@ -2169,7 +2259,7 @@ async fn main() {
                         for t in &trk { eprintln!("tracker {}", t.report()); }
                         if !trk.is_empty() { eprintln!("waiting hashes for the trackers: read={} valid={} aside={} | batches, ms for a slot, to take, to scrape, to announce: {:?}", x.waited.0, x.waited.1, x.aside.len(), x.sift_ms); }
                         if let Some(t) = &rt { eprintln!("rutracker: {}", t.report()); }
-                        if !lt.is_empty() { eprintln!("lists: {}", lst.report()); for t in &lt { eprintln!("list tracker {}", t.report()); } }
+                        if let Some(c) = &lt { eprintln!("lists: {}\ntrackers: {}", c.ls.report(), c.reg.report()); for r in c.rows.lock().unwrap().iter() { eprintln!("list tracker {}", r.report()); } }
                         if x.lk_mode == LK_AB {
                             let v: Vec<String> = (0..4).map(|i| { let ([l, p, w, n, m], d) = (x.arms[i], ctx.stats.arm_dials[i].load(Relaxed)); let k = |a: u64, b: u64| a as f64 / b.max(1) as f64;
                                 format!("{i} lk={l} pk/lk={:.1} with peers={:.0}% peers/lk={:.1} dials={d} meta={m} ({:.1}/1000pk {:.1}/1000dials {:.1}/1000lk)", k(p, l), 100.0 * k(w, l), k(n, l), 1000.0 * k(m, p), 1000.0 * k(m, d), 1000.0 * k(m, l)) }).collect();

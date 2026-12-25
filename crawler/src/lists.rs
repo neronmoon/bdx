@@ -8,9 +8,10 @@ use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Mutex;
 use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// hashes of a tracker worked on before its list is read again: by then hours old
-pub const CAP: usize = 150_000;
+pub const CAP: usize = 100_000;
 /// a hash that gave nothing is asked for again in the next round of this length
 const ROUND_SECS: u64 = 24 * 3600;
 /// one entry is ~70 bytes, more with a name; what is cut off by the end of a chunk is shorter than this
@@ -18,6 +19,45 @@ const ENTRY_MAX: usize = 1024;
 
 #[derive(Default)]
 pub struct Stats { pub lists: AtomicU64, pub seen: AtomicU64, pub alive: AtomicU64, pub wanted: AtomicU64, pub nopeers: AtomicU64, pub errors: AtomicU64 }
+
+/// One tracker's list in work; rate: announces a second, by how many of its hashes give metadata.
+#[derive(Default)]
+pub struct Row { pub name: String, pub asked: AtomicU64, pub peers: AtomicU64, pub judged: [AtomicU64; 2], pub meta: [AtomicU64; 2], pub rate: AtomicU64, pub left: AtomicU64, pub gone: std::sync::atomic::AtomicBool }
+
+impl Row {
+    pub fn report(&self) -> String {
+        let g = |a: &AtomicU64| a.load(Relaxed);
+        format!("{}: asked={} with peers={} metadata: seeded {}/{} others {}/{} rate={}/s left={}", self.name, g(&self.asked), g(&self.peers), g(&self.meta[0]), g(&self.judged[0]), g(&self.meta[1]), g(&self.judged[1]), g(&self.rate), g(&self.left))
+    }
+}
+
+/// What a tracker's hashes gave lately, those with seeders (0) and those with leechers only (1): which kind is better
+/// differs from tracker to tracker and changes as the good ones run out.
+#[derive(Default)]
+pub struct Yield { judged: [f64; 2], meta: [f64; 2], turn: u32 }
+
+impl Yield {
+    pub fn add(&mut self, kind: usize, meta: bool) {
+        self.judged[kind] += 1.0;
+        self.meta[kind] += meta as u8 as f64;
+        // old ones count less and less
+        if self.judged[kind] >= 1000.0 { self.judged[kind] /= 2.0; self.meta[kind] /= 2.0; }
+    }
+
+    /// share that gave metadata; a guess until enough is known
+    fn share(&self, kind: usize) -> f64 { (self.meta[kind] + 7.5) / (self.judged[kind] + 50.0) }
+
+    /// Kind to take next, given how many are left of each: the better one, every sixth time the other.
+    pub fn pick(&mut self, left: [usize; 2]) -> Option<usize> {
+        if left[0] == 0 || left[1] == 0 { return (0..2).find(|k| left[*k] > 0); }
+        self.turn += 1;
+        let best = (self.share(1) > self.share(0)) as usize;
+        Some(if self.turn % 6 == 0 { 1 - best } else { best })
+    }
+
+    /// Announces a second worth spending on hashes of this kind.
+    pub fn rate(&self, kind: usize) -> f64 { (100.0 * self.share(kind)).clamp(3.0, 80.0) }
+}
 
 /// Reads a full scrape piece by piece: "20:<hash>d8:completei1e10:downloadedi2e10:incompletei3ee".
 #[derive(Default)]
@@ -106,17 +146,53 @@ impl Tried {
     fn len(&self) -> usize { self.m.lock().unwrap().1.len() }
 }
 
+/// The answer to GET /scrape. Over plain HTTP it is read as it comes, headers and chunk marks and all, and the parser
+/// steps over what isn't an entry: the biggest tracker sends broken chunks, which HTTP libraries give up on.
+pub enum Body { Raw(tokio::net::TcpStream, Vec<u8>), Http(reqwest::Response) }
+
+impl Body {
+    /// HTTP status and the body
+    pub async fn get(http: &reqwest::Client, base: &str, to: std::net::SocketAddr) -> Option<(u16, Body)> {
+        let Some(host) = base.strip_prefix("http://") else {
+            let r = http.get(format!("{base}/scrape")).send().await.ok()?;
+            return Some((r.status().as_u16(), Body::Http(r)));
+        };
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let mut s = tokio::time::timeout(Duration::from_secs(10), tokio::net::TcpStream::connect(to)).await.ok()?.ok()?;
+            s.write_all(format!("GET /scrape HTTP/1.0\r\nHost: {host}\r\nUser-Agent: dht-crawler\r\n\r\n").as_bytes()).await.ok()?;
+            let mut b = vec![];
+            while b.len() < 12 { if s.read_buf(&mut b).await.ok()? == 0 { break; } }
+            // "HTTP/1.0 200"; some answer with the bare list
+            let status = if b.starts_with(b"HTTP/") { std::str::from_utf8(b.get(9..12)?).ok()?.parse().ok()? } else { 200 };
+            Some((status, Body::Raw(s, b)))
+        }).await.ok()?
+    }
+
+    pub async fn chunk(&mut self) -> Option<Vec<u8>> {
+        match self {
+            Body::Raw(s, b) => {
+                if b.is_empty() { b.reserve(1 << 16); if s.read_buf(b).await.ok()? == 0 { return None; } }
+                Some(std::mem::take(b))
+            }
+            Body::Http(r) => r.chunk().await.ok()?.map(|b| b.to_vec()),
+        }
+    }
+}
+
 /// Reads the tracker's list and gives its living hashes (true: with seeds) to want, in batches; ends early once want says it has enough.
-/// None: no list at all.
+/// None: no list at all; false: not now.
 /// base: "http://host:port"
-pub async fn read(http: &reqwest::Client, base: &str, stats: &Stats, mut want: impl FnMut(&[([u8; 20], bool)]) -> bool) -> Option<()> {
-    let mut r = http.get(format!("{base}/scrape")).version(reqwest::Version::HTTP_10).send().await.ok().filter(|r| r.status().is_success())?;
+pub async fn read(http: &reqwest::Client, base: &str, to: std::net::SocketAddr, stats: &Stats, mut want: impl FnMut(&[([u8; 20], bool)]) -> bool) -> Option<bool> {
+    let (status, mut r) = Body::get(http, base, to).await?;
+    // opentracker: asked for too often
+    if status == 402 { return Some(false); }
+    if status / 100 != 2 { return None; }
     let (mut p, mut n) = (Parser::default(), 0u64);
     // a list cut short is still good
     loop {
         let b = match tokio::time::timeout(Duration::from_secs(30), r.chunk()).await {
-            Ok(Ok(Some(b))) => b,
-            Ok(Ok(None)) => break,
+            Ok(Some(b)) => b,
+            Ok(None) => break,
             e => { eprintln!("list of {base}: cut short after {n}: {e:?}"); break; }
         };
         let mut v = vec![];
@@ -127,7 +203,7 @@ pub async fn read(http: &reqwest::Client, base: &str, stats: &Stats, mut want: i
     stats.seen.fetch_add(n, Relaxed);
     if n == 0 { return None; }
     stats.lists.fetch_add(1, Relaxed);
-    Some(())
+    Some(true)
 }
 
 /// Peers of one hash from a tracker that only speaks HTTP; like tracker.rs, with port 0 and taken back at once.
@@ -175,6 +251,41 @@ mod tests {
         let mut p = Parser::default();
         for _ in 0..100 { p.push(&[b'2'; 5000], |_, _, _| panic!()); }
         assert!(p.buf.len() < ENTRY_MAX);
+    }
+
+    #[tokio::test]
+    async fn broken_chunks_lose_only_what_they_cut() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let to = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            for head in ["HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", "", "HTTP/1.0 402 Payment Required\r\n\r\n", "HTTP/1.0 404 Not Found\r\n\r\n"] {
+                let (mut s, _) = l.accept().await.unwrap();
+                let mut q = [0u8; 500];
+                let _ = s.read(&mut q).await;
+                s.write_all(head.as_bytes()).await.unwrap();
+                let b = list(150);
+                // the second mark is not a number
+                for (i, c) in b.chunks(4000).enumerate() { s.write_all(if i == 1 { b"\r\n\r\n" } else { b"\r\nfa0\r\n" }).await.unwrap(); s.write_all(c).await.unwrap(); }
+            }
+        });
+        let (http, base) = (reqwest::Client::new(), format!("http://{to}"));
+        for want in [Some(true), Some(true), Some(false), None] {
+            let mut n = 0;
+            assert_eq!(read(&http, &base, to, &Stats::default(), |v| { n += v.len(); true }).await, want);
+            if want == Some(true) { assert!((145..=150).contains(&n), "{n}"); } else { assert_eq!(n, 0); }
+        }
+    }
+
+    #[test]
+    fn takes_the_better_kind() {
+        let mut y = Yield::default();
+        assert_eq!((y.pick([0, 0]), y.pick([0, 3]), y.pick([3, 0]), y.rate(0)), (None, Some(1), Some(0), 15.0));
+        for i in 0..5000 { y.add(0, false); y.add(1, i % 2 == 0); }
+        assert_eq!((0..60).filter(|_| y.pick([9, 9]) == Some(1)).count(), 50);
+        assert!(y.rate(0) == 3.0 && (45.0..55.0).contains(&y.rate(1)));
+        // things change
+        for _ in 0..3000 { y.add(0, true); y.add(1, false); }
+        assert!(y.rate(0) == 80.0 && y.rate(1) == 3.0);
     }
 
     #[test]

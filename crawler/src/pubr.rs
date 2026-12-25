@@ -346,7 +346,8 @@ fn put_fold(segs: &mut Vec<Value>, seg: Value) -> Option<Vec<Value>> {
 }
 
 /// build-seg of the dump files (joined by commas) into out. apart: in a scope of its own, so that stopping the crawler's
-/// service leaves it alone (only root may make one).
+/// service leaves it alone (only root may make one). There nice counts for nothing against the crawler, the weight does:
+/// 20 against 100 is a sixth of a busy core.
 fn build_cmd(c: &Cfg, out: &str, level: u64, dump: &str, nice: i32, apart: bool) -> Result<std::process::Command, String> {
     std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -355,7 +356,7 @@ fn build_cmd(c: &Cfg, out: &str, level: u64, dump: &str, nice: i32, apart: bool)
     // nice 5 (weight 335) gives it ~25% when both want the CPU
     let mut cmd = if apart && unsafe { libc::geteuid() } == 0 && std::path::Path::new("/run/systemd/system").exists() {
         let mut x = std::process::Command::new("systemd-run");
-        x.args(["--scope", "--quiet", "--collect", "-p", "MemoryMax=600M", "nice"]);
+        x.args(["--scope", "--quiet", "--collect", "-p", "MemoryMax=600M", "-p", "CPUWeight=20", "nice"]);
         x
     } else { std::process::Command::new("nice") };
     cmd.args(["-n", &nice]).arg(exe)

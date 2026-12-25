@@ -2,7 +2,7 @@
 //! interval is over. Most of what comes back is known already, so nodes are grouped by how many untried hashes they
 //! showed last time, and the group (or the queue of nodes never asked) that brings the most per packet goes first.
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
@@ -143,6 +143,76 @@ impl Nodes {
     }
 }
 
+/// Nodes never asked, by the area of the ID space they are in (the first 12 bits of the ID). Answers to a search for peers
+/// are full of nodes near the hash searched for, whose hashes are searched next: one queue in order of arrival made the
+/// crawler dig in one area for hours. The areas take turns, and each holds its part of the places.
+pub struct Areas<T> {
+    q: Vec<VecDeque<T>>,
+    /// which areas have somebody waiting
+    some: [u64; AREAS / 64],
+    /// nodes with an unknown ID: the ones saved, the bootstrap routers, those that answered with an error
+    misc: VecDeque<T>,
+    cap: usize, next: usize, turn: u32, n: usize,
+    /// nodes taken and untried hashes shown since the start, by the first hex digit
+    pub asked: [u64; 16], pub fresh: [u64; 16],
+}
+pub const AREAS: usize = 4096;
+const MISC_CAP: usize = 20_000;
+pub fn put_area(id: &mut [u8; 20], a: usize) { id[0] = (a >> 4) as u8; id[1] = (a << 4) as u8 | id[1] & 15; }
+pub fn area(id: &[u8; 20]) -> usize { (id[0] as usize) << 4 | id[1] as usize >> 4 }
+
+impl<T> Areas<T> {
+    /// cap: places in total, 0: no limit
+    pub fn new(cap: usize) -> Self {
+        Areas { q: (0..AREAS).map(|_| VecDeque::new()).collect(), some: [0; AREAS / 64], misc: VecDeque::new(),
+            cap: if cap == 0 { usize::MAX } else { (cap / AREAS).max(1) }, next: 0, turn: 0, n: 0, asked: [0; 16], fresh: [0; 16] }
+    }
+    pub fn has_room(&self, id: &[u8; 20]) -> bool { self.q[area(id)].len() < self.cap }
+    pub fn push(&mut self, id: &[u8; 20], x: T) { let a = area(id); self.q[a].push_back(x); self.some[a / 64] |= 1 << (a % 64); self.n += 1; }
+    pub fn push_misc(&mut self, x: T) { if self.misc.len() < MISC_CAP { self.misc.push_back(x); } }
+    pub fn len(&self) -> usize { self.n + self.misc.len() }
+    pub fn is_empty(&self) -> bool { self.len() == 0 }
+    /// how many areas have somebody waiting
+    pub fn filled(&self) -> usize { self.some.iter().map(|x| x.count_ones() as usize).sum() }
+
+    /// The next node and its area, if known.
+    pub fn pop(&mut self) -> Option<(T, Option<usize>)> {
+        self.turn = self.turn.wrapping_add(1);
+        if self.n == 0 || self.turn % 16 == 0 { if let Some(x) = self.misc.pop_front() { return Some((x, None)); } }
+        if self.n == 0 { return None; }
+        // the next area in turn with somebody waiting; the word it starts in is looked at twice
+        let (w0, b0) = (self.next / 64, self.next % 64);
+        let a = (0..=AREAS / 64).find_map(|i| {
+            let w = (w0 + i) % (AREAS / 64);
+            let m = if i == 0 { self.some[w] & (!0 << b0) } else { self.some[w] };
+            (m != 0).then(|| w * 64 + m.trailing_zeros() as usize)
+        })?;
+        self.next = (a + 1) % AREAS;
+        let x = self.q[a].pop_front();
+        if self.q[a].is_empty() { self.some[a / 64] &= !(1 << (a % 64)); }
+        self.n -= 1;
+        self.asked[a >> 8] += 1;
+        x.map(|x| (x, Some(a)))
+    }
+
+    /// Turns a random ID into one in a poorly filled area: the least filled of 16 areas picked at random.
+    pub fn aim(&self, mut id: [u8; 20], mut r: impl FnMut() -> usize) -> [u8; 20] {
+        let a = (0..16).map(|_| r() % AREAS).min_by_key(|a| self.q[*a].len()).unwrap();
+        put_area(&mut id, a);
+        id
+    }
+
+    /// Short of memory: keeps up to n nodes, the same number in every area.
+    pub fn shrink(&mut self, n: usize) {
+        let k = n / AREAS;
+        for (a, q) in self.q.iter_mut().enumerate() { q.truncate(k); q.shrink_to_fit(); if q.is_empty() { self.some[a / 64] &= !(1 << (a % 64)); } }
+        self.misc.truncate(n); self.misc.shrink_to_fit();
+        self.n = self.q.iter().map(|q| q.len()).sum();
+    }
+
+    pub fn report(&self) -> String { format!("{} of {AREAS} filled, {} wait, asked={:?} fresh={:?}", self.filled(), self.n, self.asked, self.fresh) }
+}
+
 /// Addresses met in the last 6-12 hours (two Bloom filters taking turns, 64 MB together): a node must not be asked again
 /// before its interval is over, and there are far more of them than a hash set can hold. About 1 in 200 is taken for
 /// a known one at 20 million addresses.
@@ -252,6 +322,27 @@ mod tests {
         assert_eq!(n.pick(t, false, 0.5), Some(0));
         // a small part of the picks looks at every group that is ready
         assert_eq!((n.pick(t, true, 0.0), n.pick(t, true, 0.049)), (Some(0), Some(NEW)));
+    }
+
+    #[test]
+    fn areas_take_turns() {
+        let id = |a: usize| { let mut i = [7u8; 20]; i[0] = (a >> 4) as u8; i[1] = (a << 4) as u8; i };
+        let mut q: Areas<usize> = Areas::new(4096 * 5);
+        assert!(q.pop().is_none());
+        // one area is flooded, three others have two nodes each
+        for _ in 0..100 { if q.has_room(&id(0x4ef)) { q.push(&id(0x4ef), 0x4ef); } }
+        for a in [0, 0x4f0, 4095] { q.push(&id(a), a); q.push(&id(a), a); }
+        q.push_misc(9999);
+        assert_eq!((q.len(), q.filled()), (12, 4));
+        let got: Vec<usize> = std::iter::from_fn(|| q.pop()).map(|(x, a)| { assert_eq!(a, (x < 9999).then_some(x)); x }).collect();
+        assert_eq!(got, [0, 0x4ef, 0x4f0, 4095, 0, 0x4ef, 0x4f0, 4095, 0x4ef, 0x4ef, 0x4ef, 9999]);
+        assert_eq!((q.len(), q.filled(), q.asked[4], q.asked[15]), (0, 0, 7, 2));
+        // targets go where nobody waits
+        for a in 0..4095 { q.push(&id(a), a); }
+        let mut n = 4080;
+        assert_eq!(area(&q.aim([1; 20], || { n += 1; n })), 4095);
+        q.shrink(4096); assert_eq!(q.len(), 4095);
+        q.shrink(100); assert!(q.is_empty() && q.pop().is_none());
     }
 
     #[test]

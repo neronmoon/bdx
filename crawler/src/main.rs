@@ -325,13 +325,13 @@ fn new_lookup(kind: Kind, origin: Option<SocketAddr>) -> Lookup {
 }
 
 struct State {
-    queue: VecDeque<(SocketAddr, Q)>,
+    /// nodes never asked
+    queue: nodes::Areas<(SocketAddr, Q)>,
     /// lookups waiting for get_peers budget, by priority; overflow on disk
     lkq: store::DiskPq,
     gp_out: VecDeque<([u8; 20], SocketAddr)>,
     /// by due time: intervals differ from 1 min to 6 h
     requery: nodes::Nodes,
-    node_queue: usize,
     pending: HashMap<u32, ([u8; 20], Instant)>,
     lookups: HashMap<[u8; 20], Lookup>,
     timers: BinaryHeap<Reverse<(Instant, [u8; 20], u8)>>,
@@ -678,7 +678,7 @@ fn sight(st: &mut State, stats: &Stats, ih: &[u8], src: &str, from: SocketAddr) 
         let q = &mut st.hot[if e.tries > 0 { 0 } else { p.min(HOT_PRIO - 1) }];
         if q.len() >= HOT_CAP { q.pop_front(); }
         q.push_back((k, from, Instant::now()));
-        if e.tries == 0 { st.fresh_n += 1; }
+        if e.tries == 0 { st.fresh_n += 1; st.queue.fresh[(k[0] >> 4) as usize] += 1; }
     } else if src == "s" && st.hot_on && e.st == S_RETRY && !st.recent.has(&k) {
         if st.early.len() >= HOT_CAP { st.early.pop_front(); }
         st.early.push_back((k, from, Instant::now()));
@@ -1438,9 +1438,9 @@ fn handle(st: &mut State, stats: &Stats, id: &[u8; 20], from: SocketAddr, msg: &
                 got_nodes.push((nid, a));
                 if st.ids.len() < IDS_CAP { st.ids.insert(nid, a); }
                 // a full queue: the node is not marked as seen, so it gets in when it shows up again
-                if (st.node_queue == 0 || st.queue.len() < st.node_queue) && st.seen.insert(a) {
+                if st.queue.has_room(&nid) && st.seen.insert(a) {
                     if a.is_ipv6() { stats.nodes6.fetch_add(1, Relaxed); }
-                    st.queue.push_back((a, Q::Sample));
+                    st.queue.push(&nid, (a, Q::Sample));
                 }
             }
             // get_peers answer: 4-byte transaction id maps back to the infohash
@@ -1511,7 +1511,7 @@ fn handle(st: &mut State, stats: &Stats, id: &[u8; 20], from: SocketAddr, msg: &
             None
         }
         b"e" => {
-            if st.fn_tried.insert(from) { st.queue.push_back((from, Q::FindNode)); }
+            if st.fn_tried.insert(from) { st.queue.push_misc((from, Q::FindNode)); }
             None
         }
         b"q" => {
@@ -1906,7 +1906,7 @@ async fn main() {
     let ctx = make_ctx(&args, false).await;
     let (launch_tx, mut launch_rx) = mpsc::unbounded_channel::<([u8; 20], Vec<SocketAddr>)>();
     let st = Arc::new(Mutex::new(State {
-        queue: VecDeque::new(), lkq: store::DiskPq::open(&qdir, "lookup", MEM_LK, ok_lk), gp_out: VecDeque::new(), requery: nodes::Nodes::default(), node_queue: args.num("--node-queue", NODE_QUEUE), pending: HashMap::new(),
+        queue: nodes::Areas::new(args.num("--node-queue", NODE_QUEUE)), lkq: store::DiskPq::open(&qdir, "lookup", MEM_LK, ok_lk), gp_out: VecDeque::new(), requery: nodes::Nodes::default(), pending: HashMap::new(),
         lookups: HashMap::new(), timers: BinaryHeap::new(), ids: BTreeMap::new(),
         next_tid: 0, seen: nodes::Seen::new(), fn_tried: HashSet::new(), responded: HashSet::new(), good: vec![],
         bep51: HashSet::new(), tr: store::Track::new(1 << 18),
@@ -2113,13 +2113,13 @@ async fn main() {
     *dhtkv::SEEDS.lock().unwrap() = saved.iter().filter(|a| a.is_ipv4()).copied().collect();
     {
         let mut s = st.lock().unwrap();
-        for a in saved { if s.seen.insert(a) { s.queue.push_back((a, Q::Sample)); } }
+        for a in saved { if s.seen.insert(a) { s.queue.push_misc((a, Q::Sample)); } }
     }
     for h in BOOTSTRAP {
         if let Ok(addrs) = tokio::net::lookup_host(h).await {
             let mut s = st.lock().unwrap();
             for a in addrs {
-                if (a.is_ipv4() || V6.load(Relaxed)) && s.seen.insert(a) { s.queue.push_back((a, Q::FindNode)); }
+                if (a.is_ipv4() || V6.load(Relaxed)) && s.seen.insert(a) { s.queue.push_misc((a, Q::FindNode)); }
             }
         }
     }
@@ -2326,7 +2326,7 @@ async fn main() {
                         // every second node: lookups need near nodes in the whole ID space
                         let mut odd = false;
                         x.ids.retain(|_, _| { odd = !odd; odd });
-                        x.queue.truncate(NODES_SAVE_MAX); x.queue.shrink_to_fit();
+                        x.queue.shrink(4 * nodes::AREAS);
                         ctx.dead.lock().unwrap().clear();
                         ctx.good_tr.lock().unwrap().clear();
                         x.fn_tried.shrink_to_fit(); x.responded.shrink_to_fit();
@@ -2362,6 +2362,7 @@ async fn main() {
                         }
                         if let Some(t) = trap.as_ref() { eprintln!("trap stats: ann_sent={} {}", stats.ann_sent.load(Relaxed), t.stats.json()); }
                         eprintln!("sampling, untried hashes: {}", x.requery.report());
+                        eprintln!("areas: {}", x.queue.report());
                         eprintln!("mix: lookups {:.1}% of packets, disk queue {:.0}% of the fillers, fresh waiting {}", x.share * 100.0, x.filler.disk() * 100.0, x.hot[1..].iter().map(|q| q.len()).sum::<usize>());
                         let (used, free) = heap_mb();
                         eprintln!("mem: rss={} heap={used} free={free} track={} junk_ports={} junk_hosts={} | queue={} requery={} seen={} fn={} resp={} ids={} good={} pending={} gp_out={} timers={} dead={} good_tr={} shed={} trims={trims} longest_ms={trim_ms}",
@@ -2551,9 +2552,12 @@ async fn main() {
                                 while b.len() < gp_n && gp(s, &mut b) {}
                                 while b.len() < n {
                                     let tid: [u8; 2] = rng.gen();
-                                    let target: [u8; 20] = rng.gen();
+                                    let mut target: [u8; 20] = s.queue.aim(rng.gen(), || rng.gen::<u32>() as usize);
                                     if let Some(g) = s.requery.pick(now, !s.queue.is_empty(), rng.gen()) {
-                                        let (a, k) = if g == nodes::NEW { s.queue.pop_front().unwrap() } else { (s.requery.pop(g).unwrap(), Q::Sample) };
+                                        let ((a, k), area) = if g == nodes::NEW { s.queue.pop().unwrap() } else { ((s.requery.pop(g).unwrap(), Q::Sample), None) };
+                                        // half of the questions are about the node's own area: it knows its neighbours best,
+                                        // about the rest of the space everybody names the same few nodes
+                                        if let (Some(x), true) = (area, rng.gen()) { nodes::put_area(&mut target, x); }
                                         if matches!(k, Q::Sample) { s.requery.sent(a, g); }
                                         b.push((a, query(k, &id, &target, &tid), false));
                                         continue;

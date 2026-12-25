@@ -49,12 +49,14 @@ impl Yield {
     /// share that gave metadata; a guess until enough is known
     fn share(&self, kind: usize) -> f64 { (self.meta[kind] + 7.5) / (self.judged[kind] + 50.0) }
 
-    /// Kind to take next, given how many are left of each: the better one, every sixth time the other.
+    /// Kind to take next, given how many are left of each: the better one, now and then the other, to notice a change.
+    /// One that is far worse has a low rate, and its turns would take most of the time: it gets few.
     pub fn pick(&mut self, left: [usize; 2]) -> Option<usize> {
         if left[0] == 0 || left[1] == 0 { return (0..2).find(|k| left[*k] > 0); }
         self.turn += 1;
         let best = (self.share(1) > self.share(0)) as usize;
-        Some(if self.turn % 6 == 0 { 1 - best } else { best })
+        let every = if 2.0 * self.share(1 - best) < self.share(best) { 40 } else { 6 };
+        Some(if self.turn % every == 0 { 1 - best } else { best })
     }
 
     /// Announces a second worth spending on hashes of this kind.
@@ -346,7 +348,11 @@ mod tests {
         let mut y = Yield::default();
         assert_eq!((y.pick([0, 0]), y.pick([0, 3]), y.pick([3, 0]), y.rate(0)), (None, Some(1), Some(0), 75.0));
         for i in 0..5000 { y.add(0, false); y.add(1, i % 2 == 0); }
-        assert_eq!((0..60).filter(|_| y.pick([9, 9]) == Some(1)).count(), 50);
+        // the far worse one only now and then
+        assert_eq!((0..80).filter(|_| y.pick([9, 9]) == Some(0)).count(), 2);
+        let mut near = Yield::default();
+        for i in 0..5000 { near.add(0, i % 3 == 0); near.add(1, i % 2 == 0); }
+        assert_eq!((0..60).filter(|_| near.pick([9, 9]) == Some(0)).count(), 10);
         assert!(y.rate(0) < 10.0 && y.rate(1) == 100.0);
         // things change
         for _ in 0..3000 { y.add(0, true); y.add(1, false); }

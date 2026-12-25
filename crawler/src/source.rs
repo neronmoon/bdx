@@ -66,8 +66,11 @@ impl Announcer {
         r
     }
 
+    fn down(&self) -> bool { match self { Announcer::Udp(t) => t.down().is_some(), Announcer::Http(h) => h.lost.load(Relaxed) >= LOST_MAX } }
+
     /// It refuses us or is down: leave it alone for a while.
     async fn back_off(&self) {
+        if let Announcer::Udp(t) = self { t.ready().await; }
         if let Announcer::Http(h) = self { if h.lost.load(Relaxed) >= LOST_MAX { tokio::time::sleep(BREAK).await; h.lost.store(0, Relaxed); } }
     }
 }
@@ -84,7 +87,8 @@ impl Feed {
     /// Asks the trackers for the peers of a hash and starts the job; comes back when it's time for the next one.
     /// kind: 0 has seeders as far as the source knows, 1 only leechers.
     pub async fn push(&self, ih: [u8; 20], kind: usize, ann: &[Arc<Announcer>]) {
-        for a in ann { a.back_off().await; }
+        // one that works is enough to go on
+        if ann.iter().all(|a| a.down()) { if let Some(a) = ann.first() { a.back_off().await; } }
         self.j.asked(ih, kind, |ih| has_meta(&self.st, ih));
         let n = self.rate.unwrap_or(self.j.rate(kind));
         self.j.row.rate.store(n as u64, Relaxed);

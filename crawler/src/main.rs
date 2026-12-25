@@ -822,6 +822,8 @@ async fn sift(j: Arc<lists::Judge>, t: Arc<tracker::Tracker>, all: Arc<Vec<Arc<t
     let busy = Arc::new(Semaphore::new(48));
     loop {
         tick.tick().await;
+        // gone for now: takes no hashes and holds no slot, the other trackers go on with the queue
+        t.ready().await;
         let t0 = Instant::now();
         let permit = busy.clone().acquire_owned().await.unwrap();
         let t1 = Instant::now();

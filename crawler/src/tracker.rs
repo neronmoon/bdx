@@ -23,7 +23,20 @@ const GONE: Duration = Duration::from_secs(300);
 #[derive(Default)]
 pub struct Stats { pub asked: AtomicU64, pub seeded: AtomicU64, pub leeched: AtomicU64, pub lost: AtomicU64, pub errors: AtomicU64, pub announces: AtomicU64, pub peers: AtomicU64 }
 
+/// no answer to a connect: the next one after this
+const AGAIN: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
 struct Conn { addr: Option<SocketAddr>, cid: Option<([u8; 8], Instant)>, lost: u64 }
+impl Conn {
+    /// n more requests lost; how long to leave the tracker alone
+    fn lose(&mut self, n: u64, gone: Duration) -> Option<Duration> {
+        self.lost += n;
+        if self.lost < LOST_MAX { return None; }
+        *self = Conn::default();
+        Some(gone)
+    }
+}
 
 pub struct Tracker {
     sock: UdpSocket,
@@ -33,6 +46,10 @@ pub struct Tracker {
     peer_id: [u8; 20],
     /// the name must not lead into a private network
     strict: bool,
+    /// not asked before this: it's gone, or a connect just failed
+    until: Mutex<Option<Instant>>,
+    /// GONE, shorter in tests
+    gone: Duration,
     stop: tokio::sync::Notify,
     pub stats: Stats,
 }
@@ -51,8 +68,10 @@ fn parse_announce(b: &[u8]) -> Option<Vec<SocketAddr>> {
 }
 
 impl Tracker {
-    pub async fn start(host: String, peer_id: [u8; 20], strict: bool) -> std::io::Result<Arc<Tracker>> {
-        let t = Arc::new(Tracker { sock: UdpSocket::bind("0.0.0.0:0").await?, host, conn: tokio::sync::Mutex::new(Conn { addr: None, cid: None, lost: 0 }),
+    pub async fn start(host: String, peer_id: [u8; 20], strict: bool) -> std::io::Result<Arc<Tracker>> { Self::start_with(host, peer_id, strict, GONE).await }
+
+    async fn start_with(host: String, peer_id: [u8; 20], strict: bool, gone: Duration) -> std::io::Result<Arc<Tracker>> {
+        let t = Arc::new(Tracker { sock: UdpSocket::bind("0.0.0.0:0").await?, host, conn: Default::default(), until: Mutex::new(None), gone,
             wait: Default::default(), peer_id, strict, stop: Default::default(), stats: Stats::default() });
         let u = t.clone();
         tokio::spawn(async move {
@@ -82,17 +101,27 @@ impl Tracker {
         r
     }
 
-    /// address and a fresh connection id; callers wait here while the tracker is gone
+    /// How long it is to be left alone; None: it may be asked.
+    pub fn down(&self) -> Option<Duration> { (*self.until.lock().unwrap())?.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) }
+
+    /// Waits until it may be asked. For those who would otherwise spend hashes on a tracker that is gone.
+    pub async fn ready(&self) { while let Some(d) = self.down() { tokio::time::sleep(d).await; } }
+
+    fn leave(&self, d: Duration) { *self.until.lock().unwrap() = Some(Instant::now() + d); }
+
+    /// Address and a fresh connection id. None at once while the tracker is gone: a wait in here, with the lock held and
+    /// cut short by the caller's timeout, started anew each time and stopped the others' announces too (2026-12-25).
     async fn connect(&self) -> Option<(SocketAddr, [u8; 8])> {
+        if self.down().is_some() { return None; }
         let mut c = self.conn.lock().await;
-        if c.lost >= LOST_MAX { tokio::time::sleep(GONE).await; (c.addr, c.cid, c.lost) = (None, None, 0); }
+        // the one who had the lock may have found it gone
+        if self.down().is_some() { return None; }
         if let (Some(a), Some((id, t))) = (c.addr, c.cid) { if t.elapsed() < CID_AGE { return Some((a, id)); } }
         let a = tokio::net::lookup_host(&self.host).await.ok().and_then(|mut v| v.find(|a| a.is_ipv4() && (!self.strict || crate::public(a.ip()))));
         let r = match a { Some(a) => self.ask(a, &0x0417_2710_1980u64.to_be_bytes(), 0, &[]).await, None => None };
         match r.filter(|b| b.len() >= 16 && be(b, 0) == 0) {
             Some(b) => { let id = b[8..16].try_into().unwrap(); (c.addr, c.cid) = (a, Some((id, Instant::now()))); Some((a?, id)) }
-            // no tracker, no hurry: wait longer each time
-            None => { c.lost += 5; c.cid = None; self.stats.lost.fetch_add(1, Relaxed); tokio::time::sleep(Duration::from_secs(5)).await; None }
+            None => { c.cid = None; self.stats.lost.fetch_add(1, Relaxed); self.leave(c.lose(5, self.gone).unwrap_or(AGAIN.min(self.gone))); None }
         }
     }
 
@@ -100,7 +129,7 @@ impl Tracker {
         let (a, id) = self.connect().await?;
         let r = self.ask(a, &id, action, body).await;
         let mut c = self.conn.lock().await;
-        if r.is_some() { c.lost = 0; } else { c.lost += 1; self.stats.lost.fetch_add(1, Relaxed); }
+        if r.is_some() { c.lost = 0; } else { self.stats.lost.fetch_add(1, Relaxed); if let Some(d) = c.lose(1, self.gone) { self.leave(d); } }
         r
     }
 
@@ -155,7 +184,12 @@ mod tests {
     use super::*;
 
     /// a tracker of its own: knows hashes starting with 1 (seeded) and 2 (one leecher)
-    async fn fake() -> (String, Arc<AtomicU64>) {
+    async fn fake() -> (String, Arc<AtomicU64>) { let (a, s, _) = fake_that_stops().await; (a, s) }
+
+    /// The last one: true = it takes requests and says nothing.
+    async fn fake_that_stops() -> (String, Arc<AtomicU64>, Arc<std::sync::atomic::AtomicBool>) {
+        let mute = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let m = mute.clone();
         let s = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let a = s.local_addr().unwrap().to_string();
         let stopped = Arc::new(AtomicU64::new(0));
@@ -164,6 +198,7 @@ mod tests {
             let mut b = [0u8; 2048];
             loop {
                 let (n, from) = s.recv_from(&mut b).await.unwrap();
+                if m.load(Relaxed) { continue; }
                 let act = be(&b, 8);
                 let mut r = [&act.to_be_bytes()[..], &b[12..16]].concat();
                 match act {
@@ -179,7 +214,26 @@ mod tests {
                 s.send_to(&r, from).await.unwrap();
             }
         });
-        (a, stopped)
+        (a, stopped, mute)
+    }
+
+    #[tokio::test]
+    async fn a_silent_tracker_holds_up_nobody() {
+        let (a, _, mute) = fake_that_stops().await;
+        let t = Tracker::start_with(a, [3; 20], false, Duration::from_secs(3)).await.unwrap();
+        assert!(t.peers(&[1; 20]).await.is_some());
+        mute.store(true, Relaxed);
+        // callers who give up early, as peers_of does, are enough to find it gone
+        let many = |n: usize| futures_util::future::join_all((0..n).map(|_| { let t = t.clone(); async move { tokio::time::timeout(Duration::from_secs(9), t.peers(&[1; 20])).await } }));
+        many(LOST_MAX as usize + 5).await;
+        assert!(t.down().is_some());
+        let t0 = Instant::now();
+        assert!(many(50).await.iter().all(|r| matches!(r, Ok(None))));
+        assert!(t0.elapsed() < Duration::from_millis(500), "{:?}", t0.elapsed());
+        mute.store(false, Relaxed);
+        t.ready().await;
+        assert!(t0.elapsed() < Duration::from_secs(4));
+        assert!(t.peers(&[1; 20]).await.is_some());
     }
 
     #[tokio::test]

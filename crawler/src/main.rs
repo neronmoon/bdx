@@ -836,7 +836,17 @@ async fn sift(j: Arc<lists::Judge>, t: Arc<tracker::Tracker>, all: Arc<Vec<Arc<t
         let (j, t, all, st, stats, mode) = (j.clone(), t.clone(), all.clone(), st.clone(), stats.clone(), from_tracker.clone());
         tokio::spawn(async move {
             let t0 = Instant::now();
-            let r = t.scrape(&v.iter().map(|x| x.0).collect::<Vec<_>>()).await;
+            let mut r = t.scrape(&v.iter().map(|x| x.0).collect::<Vec<_>>()).await;
+            // no seeders here: ask the first tracker, the biggest one. Of 9767 random hashes one tracker had seeders for 494
+            // on average, the biggest for 662, all three for 723
+            if let Some(r) = r.as_mut().filter(|_| !Arc::ptr_eq(&t, &all[0])) {
+                let miss: Vec<usize> = (0..r.len()).filter(|i| r[*i].0 == 0).collect();
+                if !miss.is_empty() {
+                    if let Some(b) = all[0].scrape(&miss.iter().map(|i| v[*i].0).collect::<Vec<_>>()).await {
+                        for (i, (s, l)) in miss.into_iter().zip(b) { r[i] = (s, l.max(r[i].1)); }
+                    }
+                }
+            }
             let t1 = Instant::now();
             let _permit = permit;
             let mut seeded = vec![];

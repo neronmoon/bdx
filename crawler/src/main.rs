@@ -406,6 +406,8 @@ struct State {
     org: HashMap<[u8; 20], SocketAddr>,
     /// failed a short while ago
     recent: nodes::Recent,
+    /// hashes the trackers were asked about after a failure
+    sifted: nodes::Recent,
     /// shown again by a node before their retry is due
     early: VecDeque<([u8; 20], SocketAddr, Instant)>,
     /// infohashes the collector already has (--filter): no lookup, no metadata
@@ -742,6 +744,10 @@ fn pop_early(st: &mut State) -> Option<([u8; 20], SocketAddr, Ent)> {
 /// against 2.7 of the other retries (exp/13), so the trackers check them, which costs no lookup.
 fn for_trackers(e: &Ent) -> bool { e.tries == 0 || e.dem > 0 }
 const ASIDE_CAP: usize = 5000;
+/// A failed hash that nodes keep showing was only ever looked up in the DHT, where it had failed: every new failure put it
+/// off for a day, so its turn at the trackers never came, though they had its seeders (exp/18). Now the trackers are asked right after
+/// a failure, once in this to twice this.
+const SIFTED_TURN: Duration = Duration::from_secs(2 * 3600);
 
 /// Hashes whose retry isn't due yet, longest waiting first: a scrape costs next to nothing, and a third of those with
 /// seeders give metadata at the first try (exp/13). None that was looked at within EARLY_SECS.
@@ -848,7 +854,7 @@ async fn sift(j: Arc<lists::Judge>, t: Arc<tracker::Tracker>, all: Arc<Vec<Arc<t
                 match r {
                     Some(r) => for (i, ((ih, o), (seeds, leech))) in v.into_iter().zip(r).enumerate() {
                         // only leechers: 2 % of them give metadata, not worth an announce for a hash that failed before
-                        if seeds > 0 || leech > 0 && mode != "0" && i < first { seeded.push((ih, o, seeds > 0)); } else { no_seeder(&mut s, &ih, o); } },
+                        if seeds > 0 || leech > 0 && mode != "0" && i < first && ent(&s, &ih).is_some_and(|e| e.tries == 0) { seeded.push((ih, o, seeds > 0)); } else { no_seeder(&mut s, &ih, o); } },
                     // no answer: back where they were
                     None => for (ih, o) in v { if let Some(mut e) = ent(&s, &ih).filter(|e| e.st == S_LOOKUP) { let p = prio(&e); enqueue(&mut s, &mut e, &ih, p, o); put(&mut s, &ih, e); } },
                 }
@@ -1106,6 +1112,15 @@ async fn rutracker_run(feed: source::Feed, t: Arc<rutracker::Rt>, peer_id: [u8; 
 fn fail(st: &mut State, stats: &Stats, ih: [u8; 20]) {
     let mut e = ent(st, &ih).unwrap_or_default();
     if e.st == S_DONE || e.st == S_RETRY { st.org.remove(&ih); return; }
+    // it failed with the peers of the DHT or of one tracker: the others may know better ones
+    if st.sifting && st.aside.len() < ASIDE_CAP && !st.cls.get(&ih).is_some_and(|c| (10..14).contains(c)) && !st.sifted.has(&ih) {
+        st.sifted.add(&ih);
+        e.st = S_LOOKUP;
+        put(st, &ih, e);
+        let o = st.org.remove(&ih);
+        st.aside.push_back((ih, o));
+        return;
+    }
     // a tracker sees seeders: the peers it names differ from time to time, and every new try gets a quarter of these (exp/13)
     let seeded = st.cls.get(&ih).is_some_and(|c| matches!(c, 10 | 11 | 13));
     let lvl = if seeded { 1 } else { (e.tries as usize).min(RETRY_SECS.len() - 1) };
@@ -1892,7 +1907,7 @@ async fn main() {
         lk_mode: match args.get("--lk-mode", "2").as_str() { "ab" => LK_AB, m => m.parse::<u8>().ok().filter(|m| *m < 4).expect("--lk-mode 0..3 or ab") }, arms: Default::default(),
         cls: HashMap::new(), yld: Default::default(),
         lk_enough: args.num("--lk-enough", "3"), junk: args.get("--junk", "1") == "1", known: None,
-        hot: vec![VecDeque::new(); HOT_PRIO], hot_on: args.get("--hot", "1") == "1", cls_next: None, aside: VecDeque::new(), waited: (0, 0), sift_ms: [0; 5], sifting: false, org: HashMap::new(), recent: nodes::Recent::new(), early: VecDeque::new(),
+        hot: vec![VecDeque::new(); HOT_PRIO], hot_on: args.get("--hot", "1") == "1", cls_next: None, aside: VecDeque::new(), waited: (0, 0), sift_ms: [0; 5], sifting: false, org: HashMap::new(), recent: nodes::Recent::new(nodes::RECENT_TURN), sifted: nodes::Recent::new(SIFTED_TURN), early: VecDeque::new(),
         fresh_n: 0, starts: 0, fills: 0, filler: Filler::default(), share: gp_max,
     }));
     // --filter URL: the collector's Bloom filter of infohashes it has (refetched every --filter-secs)

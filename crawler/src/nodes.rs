@@ -206,19 +206,20 @@ impl Seen {
 
 /// Hashes that failed in the last 20-40 minutes (two Bloom filters of 4 MB, ~3 M hashes each at 1 % false positives):
 /// a node showing one of them again changes nothing yet.
-pub struct Recent { cur: Vec<u64>, old: Vec<u64>, turned: Instant }
+pub struct Recent { cur: Vec<u64>, old: Vec<u64>, turned: Instant, turn: Duration }
 
 const RECENT_BITS: u64 = 1 << 25;
-const RECENT_TURN: Duration = Duration::from_secs(20 * 60);
+pub const RECENT_TURN: Duration = Duration::from_secs(20 * 60);
 
 impl Recent {
-    pub fn new() -> Recent { let v = vec![0; (RECENT_BITS / 64) as usize]; Recent { cur: v.clone(), old: v, turned: Instant::now() } }
+    /// remembers for one to two turns
+    pub fn new(turn: Duration) -> Recent { let v = vec![0; (RECENT_BITS / 64) as usize]; Recent { cur: v.clone(), old: v, turned: Instant::now(), turn } }
 
     /// infohashes are random, their own bytes are the hash functions
     fn bits(ih: &[u8; 20]) -> [u64; 5] { std::array::from_fn(|i| u32::from_le_bytes(ih[4 * i..4 * i + 4].try_into().unwrap()) as u64 % RECENT_BITS) }
 
     pub fn add(&mut self, ih: &[u8; 20]) {
-        if self.turned.elapsed() >= RECENT_TURN {
+        if self.turned.elapsed() >= self.turn {
             std::mem::swap(&mut self.cur, &mut self.old);
             self.cur.fill(0);
             self.turned = Instant::now();
@@ -297,7 +298,7 @@ mod tests {
     #[test]
     fn recent_failures() {
         let h = |i: u32| { let mut x = [0u8; 20]; for (k, c) in x.chunks_mut(4).enumerate() { c.copy_from_slice(&(i * 5 + k as u32).wrapping_mul(0x9E37_79B9).to_le_bytes()); } x };
-        let mut r = Recent::new();
+        let mut r = Recent::new(RECENT_TURN);
         for i in 0..1000 { r.add(&h(i)); }
         assert!((0..1000).all(|i| r.has(&h(i))) && (1000..2000).filter(|i| r.has(&h(*i))).count() < 5);
     }

@@ -398,6 +398,8 @@ struct State {
     aside: VecDeque<Aside>,
     /// take_waiting: records read, of these still valid
     waited: (u64, u64),
+    /// waiting hashes taken for spare packets (start_idle), and whether this tick has read the queue for them
+    idle: VecDeque<([u8; 20], Option<SocketAddr>)>, idle_read: bool,
     /// sift: batches, ms spent waiting for a free slot, taking hashes, in the scrape, in the announces
     sift_ms: [u64; 5],
     /// public trackers are in use
@@ -786,6 +788,18 @@ fn take_waiting(st: &mut State, n: usize) -> Vec<([u8; 20], Option<SocketAddr>)>
     v
 }
 
+/// Nothing better to do with a packet: looks up a hash whose retry isn't due yet, the way take_waiting picks them.
+/// The queue is read once a tick at most: its head is half stale copies, and the lock is held meanwhile.
+fn start_idle(st: &mut State, stats: &Stats) -> bool {
+    if st.lookups.len() >= LK_MAX || st.ids.len() < 200 { return false; }
+    if st.idle.is_empty() && !st.idle_read { st.idle_read = true; st.idle = take_waiting(st, 32).into(); }
+    let Some((ih, origin)) = st.idle.pop_front() else { return false };
+    if st.lookups.contains_key(&ih) || ent(st, &ih).is_none_or(|e| e.st != S_LOOKUP) { return true; }
+    st.cls_next = Some(CLS_IDLE);
+    start_full(st, stats, ih, origin, &[], false);
+    true
+}
+
 /// Takes up to n waiting hashes off the disk queue, best first; they are in work (S_LOOKUP) from here on.
 fn take_disk(st: &mut State, stats: &Stats, n: usize) -> Vec<Aside> {
     let mut v: Vec<_> = (0..n).map_while(|_| st.aside.pop_front()).collect();
@@ -1128,7 +1142,7 @@ fn fail(st: &mut State, stats: &Stats, ih: [u8; 20]) {
     let mut e = ent(st, &ih).unwrap_or_default();
     if e.st == S_DONE || e.st == S_RETRY { st.org.remove(&ih); return; }
     // it failed with the peers of the DHT or of one tracker: the others may know better ones
-    if st.sifting && st.aside.len() < ASIDE_CAP && !st.cls.get(&ih).is_some_and(|c| (10..14).contains(c)) && !st.sifted.has(&ih) {
+    if st.sifting && st.aside.len() < ASIDE_CAP && !st.cls.get(&ih).is_some_and(|c| (10..14).contains(c) || *c == CLS_IDLE) && !st.sifted.has(&ih) {
         st.sifted.add(&ih);
         e.st = S_LOOKUP;
         put(st, &ih, e);
@@ -1180,8 +1194,10 @@ fn due_retries(st: &mut State, stats: &Stats) {
 /// not due yet but seen again; from the disk queue: tried before and the node that showed it is known
 /// a tracker says it has seeders: peers from the DHT, peers from the tracker (its packets are not counted); only leechers;
 /// a topic of RuTracker with peers from its tracker; from the whole list of a public tracker, with its peers
-const CLASSES: usize = 15;
-const CLASS_NAMES: [&str; CLASSES] = ["new", "retry", "wanted", "relook", "hot1", "hot2", "hot4", "hot-retry", "hot-early", "retry-node", "trk-dht", "trk-peers", "trk-leech", "rutracker", "lists"];
+/// not due yet, looked up with spare packets
+const CLS_IDLE: u8 = 15;
+const CLASSES: usize = 16;
+const CLASS_NAMES: [&str; CLASSES] = ["new", "retry", "wanted", "relook", "hot1", "hot2", "hot4", "hot-retry", "hot-early", "retry-node", "trk-dht", "trk-peers", "trk-leech", "rutracker", "lists", "idle"];
 /// columns of State::yld
 const Y_LK: usize = 0;
 const Y_PK: usize = 1;
@@ -1922,7 +1938,7 @@ async fn main() {
         lk_mode: match args.get("--lk-mode", "2").as_str() { "ab" => LK_AB, m => m.parse::<u8>().ok().filter(|m| *m < 4).expect("--lk-mode 0..3 or ab") }, arms: Default::default(),
         cls: HashMap::new(), yld: Default::default(),
         lk_enough: args.num("--lk-enough", "3"), junk: args.get("--junk", "1") == "1", known: None,
-        hot: vec![VecDeque::new(); HOT_PRIO], hot_on: args.get("--hot", "1") == "1", cls_next: None, aside: VecDeque::new(), waited: (0, 0), sift_ms: [0; 5], sifting: false, org: HashMap::new(), recent: nodes::Recent::new(nodes::RECENT_TURN), sifted: nodes::Recent::new(SIFTED_TURN), early: VecDeque::new(),
+        hot: vec![VecDeque::new(); HOT_PRIO], hot_on: args.get("--hot", "1") == "1", cls_next: None, aside: VecDeque::new(), waited: (0, 0), idle: VecDeque::new(), idle_read: false, sift_ms: [0; 5], sifting: false, org: HashMap::new(), recent: nodes::Recent::new(nodes::RECENT_TURN), sifted: nodes::Recent::new(SIFTED_TURN), early: VecDeque::new(),
         fresh_n: 0, starts: 0, fills: 0, filler: Filler::default(), share: gp_max,
     }));
     // --filter URL: the collector's Bloom filter of infohashes it has (refetched every --filter-secs)
@@ -2455,6 +2471,7 @@ async fn main() {
                                 let mut guard = st.lock().unwrap();
                                 let s = &mut *guard;
                                 timers(s, &stats);
+                                s.idle_read = false;
                                 let mut rng = rand::thread_rng();
                                 let mut b = Vec::with_capacity(n);
                                 // once a second: the share, by how many lookups went without a fresh hash; every ten: the yields
@@ -2564,6 +2581,8 @@ async fn main() {
                                         continue;
                                     }
                                     if gp(s, &mut b) { continue; }
+                                    // a quarter still looks for nodes: they are where new hashes come from
+                                    if rng.gen_range(0..4) > 0 && start_idle(s, &stats) { continue; }
                                     if s.good.is_empty() { break; }
                                     let a = s.good[rng.gen_range(0..s.good.len())];
                                     b.push((a, query(Q::FindNode, &id, &target, &tid), false));
@@ -2625,6 +2644,7 @@ async fn main() {
         for ih in &cut { if s.lookups[ih].kind == Kind::Refresh || s.lookups[ih].relk { s.relk.push(ih.to_vec()); } }
         for ih in cut { if let Some(mut e) = ent(&s, &ih).filter(|e| e.st == S_LOOKUP) { let p = e.qp as usize; enqueue(&mut s, &mut e, &ih, p, None); put(&mut s, &ih, e); } }
         for Aside { ih, origin: o, .. } in std::mem::take(&mut s.aside) { if let Some(mut e) = ent(&s, &ih).filter(|e| e.st == S_LOOKUP) { let p = e.qp as usize; enqueue(&mut s, &mut e, &ih, p, o); put(&mut s, &ih, e); } }
+        for (ih, o) in std::mem::take(&mut s.idle) { if let Some(mut e) = ent(&s, &ih).filter(|e| e.st == S_LOOKUP) { let p = e.qp as usize; enqueue(&mut s, &mut e, &ih, p, o); put(&mut s, &ih, e); } }
         { let mut q = metaq.lock().unwrap(); for (_, item) in running.lock().unwrap().drain() { q.push(30, item); } }
         s.lkq.save();
         for q in s.retry.iter_mut() { q.save(); }

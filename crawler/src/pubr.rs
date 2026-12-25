@@ -332,7 +332,9 @@ fn publish_dump(c: &Cfg, r2: &R2, id: &str, level: u64, dump: &str, nice: i32, p
     // nice 19 starves the build next to a busy crawler (CFS weight 15 vs 1024: ~1.5% of the core);
     // nice 5 (weight 335) gives it ~25% when both want the CPU
     let st = std::process::Command::new("nice").args(["-n", &nice.to_string()]).arg(exe)
-        .args(["build-seg", "--dump", dump, "--out", &work, "--dicts", &c.dicts, "--dict-ref", &c.dict_key, "--ext", "32", "--shard-mb", "32"])
+        .args(["build-seg", "--dump", dump, "--out", &work, "--dicts", &c.dicts, "--dict-ref", &c.dict_key, "--ext", "32", "--shard-mb", "32",
+            // a small segment lives until the fold that takes it in: -40% CPU for +5% size; without folds it stays, so it's packed well
+            "--zlevel", if c.fold_max > 0 && level < 9 { "3" } else { "6" }])
         .status().map_err(|e| e.to_string())?;
     if !st.success() { return Err(format!("build-seg {id}: {st}")); }
     let built = t.elapsed().as_secs_f64();

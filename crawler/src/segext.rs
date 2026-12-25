@@ -11,14 +11,61 @@ pub struct Sorter { dir: String, name: String, cap: usize, buf: Vec<u8>, at: Vec
 
 struct Run { r: BufReader<File> }
 impl Run {
-    fn next(&mut self) -> Option<Vec<u8>> {
+    fn next(&mut self) -> Option<Vec<u8>> { let mut v = vec![]; self.next_into(&mut v).then_some(v) }
+    /// The next record in place of what v held; false: no more.
+    fn next_into(&mut self, v: &mut Vec<u8>) -> bool {
         let mut l = [0u8; 4];
-        self.r.read_exact(&mut l).ok()?;
-        let mut v = vec![0; u32::from_le_bytes(l) as usize];
+        if self.r.read_exact(&mut l).is_err() { return false; }
+        v.resize(u32::from_le_bytes(l) as usize, 0);
         // a record cut short: the disk is full or broken, no segment is better than a wrong one
-        self.r.read_exact(&mut v).expect("sort run");
-        Some(v)
+        self.r.read_exact(v).expect("sort run");
+        true
     }
+}
+
+/// The keys of a term, sorted, each once, in one buffer: del_keys() and pre_keys() of segidx.rs without a hash table
+/// and an allocation per key (they took a third of a build).
+#[derive(Default)]
+struct Keys { text: String, at: Vec<(u32, u32)> }
+impl Keys {
+    fn clear(&mut self) { self.text.clear(); self.at.clear(); }
+    /// w without the characters number i and j (j > i; past the end: nothing more is left out)
+    fn add(&mut self, w: &[char], i: usize, j: usize) {
+        let o = self.text.len() as u32;
+        for (n, &c) in w.iter().enumerate() { if n != i && n != j { self.text.push(c); } }
+        self.at.push((o, self.text.len() as u32));
+    }
+    fn get(&self, k: usize) -> &str { let (a, b) = self.at[k]; &self.text[a as usize..b as usize] }
+    fn len(&self) -> usize { self.at.len() }
+    /// UTF-8 sorts as the characters do
+    fn sort(&mut self) {
+        let b = self.text.as_bytes();
+        let s = |x: &(u32, u32)| &b[x.0 as usize..x.1 as usize];
+        self.at.sort_unstable_by(|x, y| s(x).cmp(s(y)));
+        self.at.dedup_by(|x, y| s(x) == s(y));
+    }
+}
+const NO: usize = usize::MAX;
+fn del_keys(w: &[char], k: &mut Keys) {
+    k.clear();
+    if !crate::segidx::has_del_keys(w) { return; }
+    k.add(w, NO, NO);
+    for i in 0..w.len() {
+        // the same letter twice in a row: leaving out either gives the same key
+        if i > 0 && w[i] == w[i - 1] { continue; }
+        k.add(w, i, NO);
+        if w.len() >= 4 { for j in i + 1..w.len() { k.add(w, i, j); } }
+    }
+    k.sort();
+}
+fn pre_keys(w: &[char], k: &mut Keys) {
+    k.clear();
+    if w.len() < 4 { return; }
+    for l in 3..=(w.len() - 1).min(crate::segidx::PRE_MAX) {
+        k.add(&w[..l], NO, NO);
+        if l >= 4 { for i in 0..l { k.add(&w[..l], i, NO); } }
+    }
+    k.sort();
 }
 
 impl Sorter {
@@ -58,7 +105,7 @@ impl Sorter {
         while let Some(mut top) = h.peek_mut() {
             f(&top.0.0);
             let i = top.0.1;
-            match runs[i].next() { Some(v) => top.0.0 = v, None => { std::collections::binary_heap::PeekMut::pop(top); } }
+            if !runs[i].next_into(&mut top.0.0) { std::collections::binary_heap::PeekMut::pop(top); }
         }
     }
 }
@@ -152,17 +199,23 @@ impl Buckets {
 
 /// aux_buckets() of segidx.rs with the keys sorted on disk in one pass.
 #[allow(clippy::too_many_arguments)]
-fn aux(terms: &Terms, top: usize, keys: fn(&[char]) -> Vec<Vec<char>>, target: f64, kind: &str, z: &mut Z, dict_name: &str, shard: usize, tmp: &str, cap: usize, out: &mut Out) -> serde_json::Value {
+fn aux(terms: &Terms, top: usize, keys: fn(&[char], &mut Keys), target: f64, kind: &str, z: &mut Z, dict_name: &str, shard: usize, tmp: &str, cap: usize, out: &mut Out) -> serde_json::Value {
     let mut est = 0usize;
-    let chars = |i: usize| -> Vec<char> { terms.term(i).chars().collect() };
-    for i in 0..terms.len() { est += keys(&chars(i)).len() * (terms.term(i).len() + 8); }
+    let (mut w, mut ks): (Vec<char>, Keys) = (vec![], Keys::default());
+    for i in 0..terms.len() {
+        w.clear(); w.extend(terms.term(i).chars());
+        keys(&w, &mut ks);
+        est += ks.len() * (terms.term(i).len() + 8);
+    }
     let est = (est as f64 * 0.6) as usize;
     let nb = ((est as f64 / target) as usize).max(1);
     let mut s = Sorter::new(tmp, kind, cap);
     for i in 0..terms.len() {
-        for (k, key) in keys(&chars(i)).into_iter().enumerate() {
-            let key: String = key.into_iter().collect();
-            let h = h64(&key);
+        w.clear(); w.extend(terms.term(i).chars());
+        keys(&w, &mut ks);
+        for k in 0..ks.len() {
+            let key = ks.get(k);
+            let h = h64(key);
             s.push(&[&((h % nb as u64) as u32).to_be_bytes(), &h.to_be_bytes(), &(i as u32).to_be_bytes(), &(k as u16).to_be_bytes(), key.as_bytes()]);
         }
     }
@@ -266,8 +319,10 @@ pub fn build(tors: impl Iterator<Item = Tor>, d: &Dicts, c: &Cfg, tmp: &str, cap
         fr.write_all(&b).expect("recs");
         let id = (at.len() - 1) as u32;
         at.push(at.last().unwrap() + b.len() as u64);
-        let mut ts = tokens(&fname);
-        ts.extend(tokens(&tname));
+        let mut ts = vec![];
+        for w in words(&fname).into_iter().chain(words(&tname)) { ts.extend(crate::segidx::translit(&w)); ts.push(w); }
+        ts.sort_unstable();
+        ts.dedup();
         for t in ts { post.push(&[t.as_bytes(), &[0], &id.to_be_bytes()]); }
     });
     fr.flush().expect("recs");
@@ -275,7 +330,7 @@ pub fn build(tors: impl Iterator<Item = Tor>, d: &Dicts, c: &Cfg, tmp: &str, cap
     let recs = Map::open(&recp);
     let _ = std::fs::remove_file(&recp);
     // terms
-    let mut zr = Z::new(c.level, &d.rec);
+    let (mut zr, mut cb) = (Z::new(c.level, &d.rec), Vec::<u8>::new());
     let mut main = Buckets::new(tmp, "main");
     let mut deep = Shards::new(&dir, "deep", c.shard);
     let mut terms = Terms::default();
@@ -284,11 +339,12 @@ pub fn build(tors: impl Iterator<Item = Tor>, d: &Dicts, c: &Cfg, tmp: &str, cap
     let cap_ids = H_INLINE + c.deep;
     let mut finish = |term: &str, ids: &[u32], df: u64| {
         let (inl, dp) = ids.split_at(ids.len().min(H_INLINE));
-        let cat = |xs: &[u32]| xs.iter().flat_map(|&i| recs.all()[at[i as usize] as usize..at[i as usize + 1] as usize].iter().copied()).collect::<Vec<u8>>();
-        let blob = zr.z(&cat(inl));
+        let all = recs.all();
+        let mut cat = |xs: &[u32]| { cb.clear(); for &i in xs { cb.extend_from_slice(&all[at[i as usize] as usize..at[i as usize + 1] as usize]); } zr.z(&cb) };
+        let blob = cat(inl);
         let (mut dfile, mut doff, mut dlen) = (0u64, 0u64, 0u64);
         if !dp.is_empty() {
-            let db = zr.z(&cat(dp));
+            let db = cat(dp);
             (dfile, doff) = deep.add(0, &db);
             dlen = db.len() as u64;
             deep_bytes += db.len();

@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 
 pub const H_INLINE: usize = 200;
-const PRE_MAX: usize = 8;
+pub const PRE_MAX: usize = 8;
 pub const PRE_TOP: usize = 16;
 pub const DEL_TOP: usize = 32;
 const DEL_MAX: usize = 16;
@@ -82,7 +82,7 @@ pub fn words(s: &str) -> Vec<String> {
     out
 }
 
-fn translit(w: &str) -> Option<String> {
+pub fn translit(w: &str) -> Option<String> {
     const CYR: [&str; 32] = ["a", "b", "v", "g", "d", "e", "zh", "z", "i", "y", "k", "l", "m", "n", "o", "p", "r", "s", "t",
         "u", "f", "h", "ts", "ch", "sh", "sch", "", "y", "", "e", "yu", "ya"];
     if !w.chars().any(|c| ('а'..='я').contains(&c)) { return None; }
@@ -230,8 +230,9 @@ fn enc_aux(key: &str, items: &[&TermInfo]) -> Vec<u8> {
     b
 }
 
+pub fn has_del_keys(tc: &[char]) -> bool { fuzzy_ok(tc) && !is_digits(tc) }
 pub fn del_keys(tc: &[char]) -> Vec<Vec<char>> {
-    if !(fuzzy_ok(tc) && !is_digits(tc)) { return vec![]; }
+    if !has_del_keys(tc) { return vec![]; }
     let mut v: Vec<Vec<char>> = deletes_upto(tc, if tc.len() >= 4 { 2 } else { 1 }).into_iter().filter(|k| k.len() >= 2).collect();
     v.sort_unstable();
     v

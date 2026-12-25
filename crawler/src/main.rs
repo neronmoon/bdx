@@ -909,8 +909,8 @@ fn launch_known(st: &Mutex<State>, stats: &Stats, ih: [u8; 20], peers: Vec<Socke
 /// What the tasks that work through trackers' lists share.
 struct Lists { peer_id: [u8; 20], tried: lists::Tried, ls: lists::Stats, st: Arc<Mutex<State>>, stats: Arc<Stats>, reg: trkreg::Reg, rows: Mutex<Vec<Arc<lists::Row>>>, on: Mutex<HashMap<String, SocketAddr>> }
 
-/// a tracker whose list was just looked at to check it: opentracker refuses to give it again for 5 min
-const LIST_AGAIN: u64 = 400;
+/// a tracker whose list was just looked at to check it: opentracker refuses to give it again for a while
+const LIST_AGAIN: u64 = 1200;
 /// reads of a list that failed in a row (over ~10 h) before the tracker goes back to the ones to be checked
 const LIST_FAILS: u32 = 6;
 
@@ -941,6 +941,7 @@ async fn list_run(c: Arc<Lists>, a: String, tls: bool, by_http: bool, fixed: boo
         let r = match &http {
             Some((http, to)) => {
                 c.reg.read_now(&a, now_s());
+                c.reg.asked_now(*to, now_s());
                 lists::read(http, &base, *to, &c.ls, |b| {
                     let s = c.st.lock().unwrap();
                     for (ih, seeded) in b {
@@ -1014,7 +1015,7 @@ async fn trackers_run(c: Arc<Lists>, sources: String) {
             let permit = slots.clone().acquire_owned().await.unwrap();
             let c = c.clone();
             tokio::spawn(async move {
-                let kind = trkreg::check(&a, r.tls, c.peer_id, true).await;
+                let kind = trkreg::check(&c.reg, &a, r.tls, c.peer_id, true, now_s()).await;
                 drop(permit);
                 c.reg.checked(&a, kind, now_s());
                 if !kind.works() { return; }

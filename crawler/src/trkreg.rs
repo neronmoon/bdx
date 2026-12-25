@@ -55,7 +55,9 @@ pub fn clean(url: &str) -> Option<(String, bool)> {
     Some((format!("{host}:{port}"), scheme == "https"))
 }
 
-pub struct Reg { path: String, m: Mutex<HashMap<String, Rec>> }
+pub struct Reg { path: String, m: Mutex<HashMap<String, Rec>>,
+    /// when each address was last asked for its list, under whatever name: some have three
+    asked: Mutex<HashMap<SocketAddr, u64>> }
 
 impl Reg {
     pub fn open(path: String) -> Reg {
@@ -65,7 +67,7 @@ impl Reg {
             let (a, tls) = clean(f.first()?)?;
             Some((a, Rec { kind: Kind::parse(f.get(1)?), tls, fails: f.get(2)?.parse().ok()?, next: f.get(3)?.parse().ok()?, read: f.get(4)?.parse().ok()?, shy: f.get(5) == Some(&"shy") }))
         }).collect();
-        Reg { path, m: Mutex::new(m) }
+        Reg { path, m: Mutex::new(m), asked: Default::default() }
     }
 
     pub fn save(&self) {
@@ -111,6 +113,16 @@ impl Reg {
     /// The list was asked for just now: a tracker may refuse to give it again for some minutes, also after a restart.
     pub fn read_now(&self, a: &str, now: u64) { if let Some(r) = self.m.lock().unwrap().get_mut(a) { r.read = now; } }
 
+    pub fn asked_now(&self, to: SocketAddr, now: u64) { self.asked.lock().unwrap().insert(to, now); }
+
+    /// May this address be asked for its list? Marks it as asked if so.
+    pub fn may_ask(&self, to: SocketAddr, now: u64) -> bool {
+        let mut m = self.asked.lock().unwrap();
+        if m.get(&to).is_some_and(|t| now < t + pause(true)) { return false; }
+        m.insert(to, now);
+        true
+    }
+
     pub fn shy(&self, a: &str) { if let Some(r) = self.m.lock().unwrap().get_mut(a) { r.shy = true; } }
 
     pub fn report(&self) -> String {
@@ -134,8 +146,9 @@ pub async fn client(a: &str, strict: bool) -> Option<(reqwest::Client, SocketAdd
 pub fn base(a: &str, tls: bool) -> String { format!("{}://{a}", if tls { "https" } else { "http" }) }
 
 /// Does it give its list, and peers for what is in it?
-pub async fn check(a: &str, tls: bool, peer_id: [u8; 20], strict: bool) -> Kind {
+pub async fn check(reg: &Reg, a: &str, tls: bool, peer_id: [u8; 20], strict: bool, now: u64) -> Kind {
     let Some((http, to)) = client(a, strict).await else { return Kind::Dead };
+    if !reg.may_ask(to, now) { return Kind::New; }
     let base = base(a, tls);
     let go = async {
         let (status, mut r) = lists::Body::get(&http, &base, to).await?;
@@ -220,6 +233,8 @@ mod tests {
         let q = Reg::open(p.clone());
         assert_eq!(q.working().iter().map(|(a, r)| (a.as_str(), r.read, r.shy)).collect::<Vec<_>>(), [("a.example.org:1", 7, true)]);
         assert_eq!(q.m.lock().unwrap()["b.example.org:2"].fails, 7);
+        let ip = "8.8.8.8:1".parse().unwrap();
+        assert_eq!([q.may_ask(ip, 5000), q.may_ask(ip, 6199), q.may_ask(ip, 6200)], [true, false, true]);
         std::fs::remove_file(p).unwrap();
     }
 

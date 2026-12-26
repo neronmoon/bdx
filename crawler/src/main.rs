@@ -819,12 +819,14 @@ fn take_disk(st: &mut State, stats: &Stats, n: usize) -> Vec<Aside> {
     v
 }
 
-/// The trackers know no seeder: ask again in a day, sooner if a node shows the hash (it isn't marked as a recent failure).
+/// The trackers know no seeder: ask again in 1 h, then 6 h, then daily, sooner if a node shows the hash (it isn't marked as a
+/// recent failure). Straight to a day, a new torrent whose first seeder came a little later was missed until the next one:
+/// 12 of 14 new downloadable ones that were lacking waited there (exp/18).
 /// shown: a node has just shown it; a new torrent isn't at the trackers yet, so its first retries come as soon as after any failure.
 fn no_seeder(st: &mut State, ih: &[u8; 20], origin: Option<SocketAddr>, shown: bool) {
     let Some(mut e) = ent(st, ih).filter(|e| e.st == S_LOOKUP) else { return };
     let last = RETRY_SECS.len() - 1;
-    let lvl = if shown { (e.tries as usize).min(last) } else { last };
+    let lvl = (e.tries as usize + !shown as usize).min(last);
     e.tries = e.tries.saturating_add(1).min(15);
     e.st = S_RETRY;
     let mut v = (now_s() + RETRY_SECS[lvl]).to_le_bytes().to_vec();

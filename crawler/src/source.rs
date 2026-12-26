@@ -106,7 +106,7 @@ impl Feed {
             let p: Vec<SocketAddr> = all.into_iter().flatten().flatten().filter(|a| seen.insert(*a)).collect();
             // all its peers have their hands full: hold the slot, which slows the source down
             let t0 = Instant::now();
-            while !p.is_empty() && p.iter().all(|a| crowd::full(&a.ip())) && t0.elapsed() < 2 * crowd::WAIT { tokio::time::sleep(crowd::POLL).await; }
+            while !p.is_empty() && p.iter().all(|a| crowd::full(a)) && t0.elapsed() < 2 * crowd::WAIT { tokio::time::sleep(crowd::POLL).await; }
             if !p.is_empty() { row.peers.fetch_add(1, Relaxed); launch_known(&st, &stats, ih, p, class); }
         });
     }

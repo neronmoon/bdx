@@ -127,6 +127,8 @@ pub struct Ctx {
 const DEAD_TTL: Duration = Duration::from_secs(20 * 60);
 /// the same for a peer that gave us metadata
 const BUSY_TTL: Duration = Duration::from_secs(45);
+/// a proven peer that hung up is dialed again by the same job after this
+const AGAIN_AFTER: Duration = Duration::from_secs(2);
 const DEAD_CAP: usize = 300_000;
 const GOOD_CAP: usize = 300_000;
 
@@ -165,14 +167,14 @@ impl Ctx {
         // it accepted a connection before: busy rather than gone. One peer can be the only holder of hundreds of
         // torrents, so it takes a second failure in a row
         if self.good_tr.lock().unwrap().remove(&a).is_some() { return; }
-        let ttl = if self.proven.lock().unwrap().contains(&a) { BUSY_TTL } else { DEAD_TTL };
+        if self.proven.lock().unwrap().contains(&a) { crate::crowd::rest(a, BUSY_TTL); return; }
         let now = std::time::Instant::now();
         let mut d = self.dead.lock().unwrap();
         if d.len() >= DEAD_CAP {
             d.retain(|_, until| now < *until);
             if d.len() >= DEAD_CAP { d.clear(); }
         }
-        d.insert(a, now + ttl);
+        d.insert(a, now + DEAD_TTL);
     }
 
     fn mark_good(&self, a: SocketAddr, tr: Tr) {
@@ -337,7 +339,8 @@ async fn attempt(ctx: Arc<Ctx>, ih: [u8; 20], a: SocketAddr, deadline: Instant, 
         }
     };
     // the peer dropped our plaintext handshake: it may require encryption
-    if g.fail == Some(Fail::Handshake) && mse == 1 {
+    // (not one that gave metadata before: it is overloaded, a second connection makes it worse)
+    if g.fail == Some(Fail::Handshake) && mse == 1 && !ctx.proven.lock().unwrap().contains(&a) {
         st.mse_try.fetch_add(1, Relaxed);
         if let Ok(Some((s2, _))) = dial(&ctx, um, a, deadline, false).await {
             if let Some(e) = crate::mse::wrap(s2, &ih, deadline).await {
@@ -415,7 +418,7 @@ pub async fn job_ex(ctx: Arc<Ctx>, ih: [u8; 20], peers: Vec<SocketAddr>, total: 
         let live: Vec<&SocketAddr> = peers.iter().filter(|p| !ctx.is_dead(p)).collect();
         if live.is_empty() { break; }
         let (good, rest): (Vec<&SocketAddr>, Vec<&SocketAddr>) = live.into_iter().partition(|p| ctx.good_first && ctx.is_good(p));
-        place = good.into_iter().chain(rest).find_map(|p| crate::crowd::enter(p.ip()));
+        place = good.into_iter().chain(rest).find_map(|p| crate::crowd::enter(p));
         if place.is_some() || since.elapsed() > crate::crowd::WAIT { break; }
         tokio::time::sleep(crate::crowd::POLL).await;
     }
@@ -467,6 +470,7 @@ pub async fn job_ex(ctx: Arc<Ctx>, ih: [u8; 20], peers: Vec<SocketAddr>, total: 
     // a holepunch probe lingers after metadata arrived: don't let the job deadline drop that result
     let wait_until = if hp_tx.is_some() && others.is_none() { deadline + ctx.opts.hp_wait + Duration::from_millis(500) } else { deadline };
     let mut js = JoinSet::new();
+    let mut again = 0;
     loop {
         while js.len() < ctx.par && Instant::now() < deadline {
             let Some(p) = cand.pop_front() else { break };
@@ -499,6 +503,14 @@ pub async fn job_ex(ctx: Arc<Ctx>, ih: [u8; 20], peers: Vec<SocketAddr>, total: 
             js.abort_all();
             { let mut p = ctx.proven.lock().unwrap(); if p.len() >= GOOD_CAP { p.clear(); } p.insert(a); }
             return Some((info, a));
+        }
+        // it hung up on us, but it has given metadata before: too many at once, by us or by others
+        if g.fail == Some(Fail::Handshake) && again < 3 && ctx.proven.lock().unwrap().contains(&a) {
+            again += 1;
+            let other = (place.as_ref().map(|h| h.0) != Some(a.ip())).then(|| crate::crowd::squeeze(a.ip()));
+            let next = attempt(ctx.clone(), ih, a, deadline, hp_tx.clone(), others.clone(), false);
+            js.spawn(async move { let _place = other; tokio::time::sleep(AGAIN_AFTER).await; next.await });
+            continue;
         }
         if pex {
             for (p, _) in g.pex {

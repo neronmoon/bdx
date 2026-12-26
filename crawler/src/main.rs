@@ -52,6 +52,7 @@ mod mmsg;
 mod nodes;
 mod bencode;
 mod bloom;
+mod crowd;
 mod dhtkv;
 mod dist;
 mod hashlog;
@@ -2384,9 +2385,9 @@ async fn main() {
                         eprintln!("new hashes by first byte: {}", x.queue.report_new());
                         eprintln!("mix: lookups {:.1}% of packets, disk queue {:.0}% of the fillers, fresh waiting {}", x.share * 100.0, x.filler.disk() * 100.0, x.hot[1..].iter().map(|q| q.len()).sum::<usize>());
                         let (used, free) = heap_mb();
-                        eprintln!("mem: rss={} heap={used} free={free} track={} junk_ports={} junk_hosts={} | queue={} requery={} seen={} fn={} resp={} ids={} good={} pending={} gp_out={} timers={} dead={} good_tr={} shed={} trims={trims} longest_ms={trim_ms}",
+                        eprintln!("mem: rss={} heap={used} free={free} track={} junk_ports={} junk_hosts={} | queue={} requery={} seen={} fn={} resp={} ids={} good={} pending={} gp_out={} timers={} dead={} good_tr={} shed={} trims={trims} longest_ms={trim_ms} full_hosts={}",
                             rss_mb(), x.tr.bytes() >> 20, junk::bad_ports(), junk::bad_hosts(), x.queue.len(), x.requery.len(), x.seen.len(), x.fn_tried.len(), x.responded.len(), x.ids.len(), x.good.len(),
-                            x.pending.len(), x.gp_out.len(), x.timers.len(), ctx.dead.lock().unwrap().len(), ctx.good_tr.lock().unwrap().len(), stats.mem_shed.load(Relaxed));
+                            x.pending.len(), x.gp_out.len(), x.timers.len(), ctx.dead.lock().unwrap().len(), ctx.good_tr.lock().unwrap().len(), stats.mem_shed.load(Relaxed), crowd::busy());
                     }
                     if x.bep51.len() > SEEN_CAP / 4 { x.bep51.clear(); }
                     x.lkq.sync();

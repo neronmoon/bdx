@@ -408,6 +408,17 @@ pub async fn job_ex(ctx: Arc<Ctx>, ih: [u8; 20], peers: Vec<SocketAddr>, total: 
     // with a connection budget, a job waits for its first dial before its clock starts: queued jobs
     // don't burn their time (or the budget, with dials past their deadline) while others connect
     let peers = if ctx.junk { crate::junk::order(peers) } else { peers };
+    // the same for a place at a host that others are at (crowd.rs)
+    let mut place = None;
+    let since = Instant::now();
+    loop {
+        let live: Vec<&SocketAddr> = peers.iter().filter(|p| !ctx.is_dead(p)).collect();
+        if live.is_empty() { break; }
+        let (good, rest): (Vec<&SocketAddr>, Vec<&SocketAddr>) = live.into_iter().partition(|p| ctx.good_first && ctx.is_good(p));
+        place = good.into_iter().chain(rest).find_map(|p| crate::crowd::enter(p.ip()));
+        if place.is_some() || since.elapsed() > crate::crowd::WAIT { break; }
+        tokio::time::sleep(crate::crowd::POLL).await;
+    }
     let mut prepaid = false;
     if ctx.dial_rate > 0.0 && peers.iter().any(|p| !ctx.is_dead(p)) {
         ctx.dial_permit(ctx.dial_cost(), None).await;
@@ -433,6 +444,8 @@ pub async fn job_ex(ctx: Arc<Ctx>, ih: [u8; 20], peers: Vec<SocketAddr>, total: 
         a.extend(b);
         cand = a;
     }
+    // the host with a place for us goes first
+    if let Some(i) = place.as_ref().and_then(|h| cand.iter().position(|p| p.ip() == h.0)) { if let Some(p) = cand.remove(i) { cand.push_front(p); } }
     if ctx.job_peers > 0 { cand.truncate(ctx.job_peers); }
     let hp_tx = if others.is_some() { Some(rtx.clone()) } else if ctx.utp.is_some() && ctx.hp_sample > 0.0 && rand::random::<f64>() < ctx.hp_sample {
         ctx.stats.hp_jobs.fetch_add(1, Relaxed);
@@ -457,7 +470,9 @@ pub async fn job_ex(ctx: Arc<Ctx>, ih: [u8; 20], peers: Vec<SocketAddr>, total: 
     loop {
         while js.len() < ctx.par && Instant::now() < deadline {
             let Some(p) = cand.pop_front() else { break };
-            js.spawn(attempt(ctx.clone(), ih, p, deadline, hp_tx.clone(), others.clone(), std::mem::take(&mut prepaid)));
+            let other = (place.as_ref().map(|h| h.0) != Some(p.ip())).then(|| crate::crowd::squeeze(p.ip()));
+            let a = attempt(ctx.clone(), ih, p, deadline, hp_tx.clone(), others.clone(), std::mem::take(&mut prepaid));
+            js.spawn(async move { let _place = other; a.await });
         }
         let done = tokio::select! {
             r = tokio::time::timeout_at(wait_until, js.join_next()) => r,

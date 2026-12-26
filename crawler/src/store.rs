@@ -29,27 +29,29 @@ impl Hasher for IdHasher {
 }
 pub type IdMap<V> = std::collections::HashMap<u64, V, BuildHasherDefault<IdHasher>>;
 
-/// 64-bit dedup key of an infohash, of which the map keeps the first 56 bits. Mixed: the DHT is asked for made-up hashes
-/// that differ from a real one, or from each other, in one byte (1200 among 49M), and any byte must change those 56 bits.
+/// 64-bit dedup key of an infohash, of which the map keeps the first 48 bits. Mixed: the DHT is asked for made-up hashes
+/// that differ from a real one, or from each other, in one byte (1200 among 49M), and any byte must change those 48 bits.
 pub fn key(ih: &[u8; 20]) -> u64 {
     let w = |i: usize| u64::from_le_bytes(ih[i..i + 8].try_into().unwrap());
     let step = |x: u64| (x ^ x >> 32).wrapping_mul(0xD6E8_FEB8_6659_FD93);
     step(step(step(w(0)) ^ w(8)) ^ w(12))
 }
 
-/// Compact map u64 -> u32 for every infohash ever seen, 9 bytes per key: sorted keys without their lowest byte (56 bits:
-/// about 0.02 pairs of 50M hashes share them) and without the first two, which are the number of the group; the values
+/// Compact map u64 -> u32 for every infohash ever seen, 8 bytes per key: sorted keys without their two lowest bytes (48 bits:
+/// about 6 pairs of 60M hashes share them, and the second of a pair counts as known) and without the first two, which are the number of the group; the values
 /// beside them. New keys wait in a small hash map, merged in when it reaches merge_at. Merged keys are updated in place.
 pub struct Track { hot: IdMap<u32>, /// where each group starts, and the end of the last one
-    start: Vec<u32>, ck: Vec<[u8; 5]>, cv: Vec<u32>, merge_at: usize }
+    start: Vec<u32>, ck: Vec<[u8; 4]>, cv: Vec<u32>, merge_at: usize }
 
 const GROUPS: usize = 1 << 16;
 /// key -> group, rest (big-endian: compares like the number)
-fn split(k: u64) -> (usize, [u8; 5]) { let b = k.to_be_bytes(); ((k >> 48) as usize, [b[2], b[3], b[4], b[5], b[6]]) }
-fn join(g: usize, r: [u8; 5]) -> u64 { u64::from_be_bytes([(g >> 8) as u8, g as u8, r[0], r[1], r[2], r[3], r[4], 0]) }
-/// The key in the hash map. The map takes its bits from both ends, so the lowest byte must not be the dropped one.
-fn hot_key(k: u64) -> u64 { k >> 8 | k & 0xff << 56 }
-fn from_hot(h: u64) -> u64 { h << 8 }
+fn split(k: u64) -> (usize, [u8; 4]) { let b = k.to_be_bytes(); ((k >> 48) as usize, [b[2], b[3], b[4], b[5]]) }
+fn join(g: usize, r: [u8; 4]) -> u64 { u64::from_be_bytes([(g >> 8) as u8, g as u8, r[0], r[1], r[2], r[3], 0, 0]) }
+/// bits of a key the map does not keep
+const DROPPED: u32 = 16;
+/// The key in the hash map. The map takes its bits from both ends, so neither end may be constant.
+fn hot_key(k: u64) -> u64 { let x = k >> DROPPED; x | x << 48 }
+fn from_hot(h: u64) -> u64 { h << DROPPED }
 
 impl Track {
     pub fn new(merge_at: usize) -> Track { Track { hot: IdMap::default(), start: vec![0; GROUPS + 1], ck: vec![], cv: vec![], merge_at } }
@@ -68,7 +70,7 @@ impl Track {
         if self.hot.len() >= self.merge_at { self.merge(); }
     }
     pub fn len(&self) -> usize { self.hot.len() + self.ck.len() }
-    pub fn bytes(&self) -> usize { self.ck.capacity() * 5 + self.cv.capacity() * 4 + self.start.capacity() * 4 + self.hot.capacity() * 17 }
+    pub fn bytes(&self) -> usize { self.ck.capacity() * 4 + self.cv.capacity() * 4 + self.start.capacity() * 4 + self.hot.capacity() * 17 }
     fn merge(&mut self) {
         let mut h: Vec<(u64, u32)> = self.hot.drain().map(|(k, v)| (from_hot(k), v)).collect();
         h.sort_unstable_by_key(|x| x.0);
@@ -79,7 +81,7 @@ impl Track {
         let (n, m) = (self.ck.len(), h.len());
         assert!(n + m <= u32::MAX as usize);
         self.ck.reserve_exact(m); self.cv.reserve_exact(m);
-        self.ck.resize(n + m, [0; 5]); self.cv.resize(n + m, 0);
+        self.ck.resize(n + m, [0; 4]); self.cv.resize(n + m, 0);
         // merge from the back, in place; below the first new key nothing moves
         let (mut i, mut j, mut w) = (n, m, n + m);
         for g in (0..GROUPS).rev() {
@@ -96,7 +98,7 @@ impl Track {
     }
     pub fn each_mut(&mut self, mut f: impl FnMut(&mut u32)) { self.cv.iter_mut().for_each(&mut f); self.hot.values_mut().for_each(f); }
 
-    /// The whole map in one file, for a quick start: magic, tag, count, keys (u64, the lowest byte 0), values, checksum (all u64/u32 LE).
+    /// The whole map in one file, for a quick start: magic, tag, count, keys (u64, the two lowest bytes 0), values, checksum (all u64/u32 LE).
     /// The tag tells what the map was built from; load() refuses another one.
     pub fn save(&mut self, path: &Path, tag: &[u64; 3]) -> std::io::Result<()> {
         self.merge();
@@ -123,19 +125,27 @@ impl Track {
         let mut head = [0u64; 5];
         for h in &mut head { *h = u(&mut r)?; sum = mix(sum, *h); }
         let (tag, n) = ([head[1], head[2], head[3]], head[4]);
-        if head[0] != SNAP_MAGIC || !ok(&tag) || n.checked_mul(12)?.checked_add(48)? != len { return None; }
+        if head[0] != SNAP_MAGIC && head[0] != SNAP_56 || !ok(&tag) || n.checked_mul(12)?.checked_add(48)? != len { return None; }
         let (mut ck, mut cv) = (Vec::with_capacity(n as usize), Vec::with_capacity(n as usize));
         let (mut start, mut prev) = (vec![0u32; GROUPS + 1], None);
-        for _ in 0..n {
+        // keys of a 56-bit file that are one key now: their places
+        let mut twice = std::collections::HashSet::new();
+        for i in 0..n {
             let x = u(&mut r)?; sum = mix(sum, x);
             if prev >= Some(x) { return None; }
+            let same = prev.is_some_and(|p| p >> DROPPED == x >> DROPPED);
             prev = Some(x);
+            if same { twice.insert(i); continue; }
             let (g, rest) = split(x);
             start[g + 1] += 1; ck.push(rest);
         }
         for g in 0..GROUPS { start[g + 1] += start[g]; }
         let mut b = [0; 4];
-        for _ in 0..n { r.read_exact(&mut b).ok()?; let x = u32::from_le_bytes(b); sum = mix(sum, x as u64); cv.push(x); }
+        for i in 0..n {
+            r.read_exact(&mut b).ok()?; let x = u32::from_le_bytes(b); sum = mix(sum, x as u64);
+            // the larger value wins, as in bulk()
+            if twice.contains(&i) { let v: &mut u32 = cv.last_mut()?; *v = x.max(*v); } else { cv.push(x); }
+        }
         if u(&mut r)? != sum { return None; }
         self.hot.clear(); self.start = start; self.ck = ck; self.cv = cv;
         Some(tag)
@@ -144,7 +154,7 @@ impl Track {
     /// Initial load: on a duplicate key the larger value wins.
     pub fn bulk(&mut self, mut kv: Vec<(u64, u32)>) {
         self.merge();
-        for x in &mut kv { x.0 &= !0xff; }
+        for x in &mut kv { x.0 = x.0 >> DROPPED << DROPPED; }
         kv.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
         kv.dedup_by_key(|x| x.0);
         kv.retain(|&(k, v)| match self.find(k) { Some(i) => { self.cv[i] = v; false } None => true });
@@ -153,7 +163,9 @@ impl Track {
 }
 
 /// To be changed with key(): a file with other keys must be refused, then the logs are read.
-const SNAP_MAGIC: u64 = u64::from_le_bytes(*b"bdxsnap3");
+const SNAP_MAGIC: u64 = u64::from_le_bytes(*b"bdxsnap4");
+/// the same file with keys of 56 bits, read once after the update
+const SNAP_56: u64 = u64::from_le_bytes(*b"bdxsnap3");
 fn mix(s: u64, x: u64) -> u64 { (s ^ x).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29) }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -510,13 +522,13 @@ mod tests {
     fn track_snapshot_is_exact_or_refused() {
         let p = dir("snap").join("state.snap");
         let mut t = Track::new(100);
-        for i in 0..1050u64 { t.set(i.wrapping_mul(0x1234_5678_9ABC_DEF1), i as u32); }
+        for i in 0..1050u64 { t.set(i.wrapping_mul(0x9E37_79B9_7F4A_7C15), i as u32); }
         t.save(&p, &[1, 2, 3]).unwrap();
         let mut l = Track::new(100);
         assert!(l.load(&p, |t| t[0] == 9).is_none() && l.len() == 0);
         assert_eq!(l.load(&p, |t| t[0] == 1), Some([1, 2, 3]));
         assert_eq!(l.len(), 1050);
-        for i in 0..1050u64 { assert_eq!(l.get(i.wrapping_mul(0x1234_5678_9ABC_DEF1)), Some(i as u32)); }
+        for i in 0..1050u64 { assert_eq!(l.get(i.wrapping_mul(0x9E37_79B9_7F4A_7C15)), Some(i as u32)); }
         // one changed byte, a cut file
         let b = std::fs::read(&p).unwrap();
         let mut c = b.clone(); c[5000] ^= 1;
@@ -528,36 +540,56 @@ mod tests {
     }
 
     #[test]
+    fn a_map_with_longer_keys_is_read() {
+        let p = dir("snap56").join("state.snap");
+        // the second and the third are one key now
+        let (ks, vs) = ([1u64 << 8, 5 << 16, 5 << 16 | 7 << 8, 9 << 48], [1u32, 2, 8, 4]);
+        let (mut b, mut sum) = (vec![], 0);
+        for x in [SNAP_56, 1, 2, 3, 4].iter().chain(&ks) { sum = mix(sum, *x); b.extend(x.to_le_bytes()); }
+        for x in vs { sum = mix(sum, x as u64); b.extend(x.to_le_bytes()); }
+        b.extend(sum.to_le_bytes());
+        std::fs::write(&p, &b).unwrap();
+        let mut t = Track::new(10);
+        assert_eq!(t.load(&p, |_| true), Some([1, 2, 3]));
+        assert_eq!((t.len(), t.get(0), t.get(5 << 16), t.get(9 << 48)), (3, Some(1), Some(8), Some(4)));
+        // and written with the short ones
+        t.save(&p, &[4, 5, 6]).unwrap();
+        let mut l = Track::new(10);
+        assert_eq!(l.load(&p, |_| true), Some([4, 5, 6]));
+        assert_eq!((l.len(), l.get(5 << 16)), (3, Some(8)));
+    }
+
+    #[test]
     fn track_is_a_map() {
         let (mut t, mut m) = (Track::new(700), std::collections::HashMap::new());
         let mut s = 7u64;
         let mut rnd = move || { s = mix(s, 0x5851_F42D_4C95_7F2D); s };
         let mut keys = vec![0, u64::MAX, 0xffff << 48, (1 << 48) - 1, 1 << 48];
         let whole: Vec<(u64, u32)> = (0..5000).map(|i| (rnd(), i)).collect();
-        t.bulk(whole.clone()); m.extend(whole.iter().map(|x| (x.0 >> 8, x.1))); keys.extend(whole.iter().map(|x| x.0));
+        t.bulk(whole.clone()); m.extend(whole.iter().map(|x| (x.0 >> 16, x.1))); keys.extend(whole.iter().map(|x| x.0));
         for i in 0..60_000u32 {
             // every third key close to a known one: the same group, often the same rest
             let k = match i % 3 { 0 => keys[rnd() as usize % keys.len()], 1 => keys[rnd() as usize % keys.len()] ^ 1 << (rnd() % 30), _ => rnd() };
-            t.set(k, i); m.insert(k >> 8, i); keys.push(k);
-            let q = keys[rnd() as usize % keys.len()] ^ (rnd() % 3) << 8;
-            assert_eq!(t.get(q), m.get(&(q >> 8)).copied());
+            t.set(k, i); m.insert(k >> 16, i); keys.push(k);
+            let q = keys[rnd() as usize % keys.len()] ^ (rnd() % 3) << 16;
+            assert_eq!(t.get(q), m.get(&(q >> 16)).copied());
         }
-        t.bulk(vec![(keys[9], 3), (keys[9] ^ 1, 8), (77 << 8, 5)]); m.insert(keys[9] >> 8, 8); m.insert(77, 5);
+        t.bulk(vec![(keys[9], 3), (keys[9] ^ 1, 8), (77 << 16, 5)]); m.insert(keys[9] >> 16, 8); m.insert(77, 5);
         assert_eq!(t.len(), m.len());
-        for (k, v) in &m { assert_eq!(t.get(k << 8 | 5), Some(*v)); }
+        for (k, v) in &m { assert_eq!(t.get(k << 16 | 5), Some(*v)); }
         // the same after a save
         let p = dir("map").join("state.snap");
         t.save(&p, &[1, 2, 3]).unwrap();
         let mut l = Track::new(700);
         l.load(&p, |_| true).unwrap();
-        assert!(l.len() == m.len() && m.iter().all(|(k, v)| l.get(k << 8) == Some(*v)));
+        assert!(l.len() == m.len() && m.iter().all(|(k, v)| l.get(k << 16) == Some(*v)));
     }
 
     #[test]
     fn hashes_that_differ_in_one_byte_have_other_keys() {
         for base in [[0u8; 20], std::array::from_fn(|i| (i * 37 + 11) as u8)] {
-            let mut seen = std::collections::HashSet::from([key(&base) >> 8]);
-            for i in 0..20 { for d in 1..=255u8 { let mut h = base; h[i] ^= d; assert!(seen.insert(key(&h) >> 8), "byte {i}"); } }
+            let mut seen = std::collections::HashSet::from([key(&base) >> 16]);
+            for i in 0..20 { for d in 1..=255u8 { let mut h = base; h[i] ^= d; assert!(seen.insert(key(&h) >> 16), "byte {i}"); } }
         }
     }
 
@@ -626,13 +658,13 @@ mod tests {
     #[test]
     fn track_merges_and_updates() {
         let mut t = Track::new(100);
-        // the lowest byte of a key isn't kept
-        for k in (0..1000u64).rev() { t.set((k * 7919 % 100_003) << 8, k as u32); }
-        for k in 0..1000u64 { assert_eq!(t.get((k * 7919 % 100_003) << 8), Some(k as u32)); }
-        t.set(7919 << 8, 42); assert_eq!(t.get(7919 << 8), Some(42));
-        assert_eq!(t.len(), 1000); assert_eq!(t.get(5 << 8), None);
-        let mut u = Track::new(1 << 20); u.bulk(vec![(3 << 8, 1), (3 << 8, 9), (1 << 8, 0)]);
-        assert_eq!(u.get(3 << 8), Some(9)); assert_eq!(u.len(), 2);
+        // the two lowest bytes of a key isn't kept
+        for k in (0..1000u64).rev() { t.set((k * 7919 % 100_003) << 16, k as u32); }
+        for k in 0..1000u64 { assert_eq!(t.get((k * 7919 % 100_003) << 16), Some(k as u32)); }
+        t.set(7919 << 16, 42); assert_eq!(t.get(7919 << 16), Some(42));
+        assert_eq!(t.len(), 1000); assert_eq!(t.get(5 << 16), None);
+        let mut u = Track::new(1 << 20); u.bulk(vec![(3 << 16, 1), (3 << 16, 9), (1 << 16, 0)]);
+        assert_eq!(u.get(3 << 16), Some(9)); assert_eq!(u.len(), 2);
     }
 
     #[test]

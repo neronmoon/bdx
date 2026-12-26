@@ -114,6 +114,8 @@ const S_LOOKUP: u8 = 2;
 const S_META: u8 = 3;
 const S_DONE: u8 = 4;
 const S_RETRY: u8 = 5;
+/// new hashes that wait for a merge into the map
+const MERGE_AT: usize = 1 << 18;
 
 /// What we know about one infohash, packed in 32 bits: which nodes showed it (a bit per IP hash,
 /// popcount ~ distinct nodes), state, failed attempts, demand (incoming get_peers seen), refresh cycle flag,
@@ -130,6 +132,15 @@ impl Ent {
 fn ent(st: &State, ih: &[u8; 20]) -> Option<Ent> { st.tr.get(store::key(ih)).map(Ent::unpack) }
 fn put(st: &mut State, ih: &[u8; 20], e: Ent) { st.tr.set(store::key(ih), e.pack()); }
 fn is_done(st: &Mutex<State>, ih: &[u8; 20]) -> bool { ent(&st.lock().unwrap(), ih).is_some_and(|e| e.st == S_DONE) }
+
+/// What the map may forget when it is full (--track-mb), the highest first: a hash waiting for its next retry, the more failed
+/// tries the sooner, and sooner by 8 tries if no node has ever shown it, only someone asked for it (13% of these have peers,
+/// 90% of the shown ones). If the DHT shows a forgotten hash again it is simply new; age says nothing: two thirds of the
+/// metadata come from hashes older than three days (exp/19). None: in work, queued or has its metadata.
+fn forget_score(v: u32) -> Option<u8> {
+    let e = Ent::unpack(v);
+    (e.st == S_RETRY && !e.cp).then(|| e.tries + if e.mask == 0 { 8 } else { 0 })
+}
 
 /// Lookup priority 0..31: distinct nodes that hold the hash (more nodes ~ more announcing peers),
 /// -2 per failed attempt. Demand (incoming get_peers) doesn't count: 13% of the hashes others ask for have peers
@@ -225,6 +236,8 @@ fn restore(st: &mut State, metaq: &mut store::DiskPq, snap: bool) {
     // work that was in flight at the stop is in the queues again; jobs are claimed below
     // (a snapshot from before the cp bit: a queued hash has its copy)
     if snap { tr.each_mut(|v| { let mut e = Ent::unpack(*v); if e.st == S_QUEUED { e.cp = true; } if matches!(e.st, S_LOOKUP | S_META) { e.st = S_NONE; } *v = e.pack(); }); }
+    // a whole queue of new keys comes in: fewer, larger merges
+    if !snap { tr.merge_at(1 << 22); }
     let mut claim = |ih: &[u8], f: &dyn Fn(&mut Ent) -> bool| -> bool {
         let k = store::key(ih.try_into().unwrap());
         let mut e = tr.get(k).map(Ent::unpack).unwrap_or_default();
@@ -241,11 +254,12 @@ fn restore(st: &mut State, metaq: &mut store::DiskPq, snap: bool) {
         gl += lkq.compact(p, |it| claim(&it[..20], &|e| { let ok = free(e, S_QUEUED); if ok { e.qp = p as u8; e.cp = true; } ok }));
     };
     look(&mut claim, 8..store::NPRIO);
-    for q in retry.iter_mut().rev() { gr += q.compact(|it| claim(&it[8..28], &|e| { let ok = free(e, S_RETRY); if ok { e.tries = it[28].min(15); } ok })); }
+    for q in retry.iter_mut().rev() { gr += q.compact(|it| claim(&it[8..28], &|e| { let ok = free(e, S_RETRY); if ok { e.tries = it[28].min(15); if let Some(o) = get_addr(it, &mut 29) { e.mask |= ip_bit(&o); } } ok })); }
     look(&mut claim, 0..8);
     let rf = |e: &mut Ent| !std::mem::replace(&mut e.rf, true);
     for q in refresh.iter_mut() { gf += q.compact(|it| claim(&it[8..28], &rf)); }
     gf += relk.compact(|it| claim(it, &rf));
+    tr.merge_at(MERGE_AT);
     for (n, g) in [("metadata", gm), ("lookup", gl), ("retry", gr), ("refresh", gf)] {
         eprintln!("dedup {n}: {} of {} items kept, {} garbage bytes", g.kept, g.total, g.garbage);
     }
@@ -1910,6 +1924,10 @@ async fn main() {
     let live_path = hashlog::bin(&args.get("--live-out", &format!("{stem}.live.bin")));
     // the liveness log keeps the last one to two times this much: a full file becomes <file>.prev
     let live_mb: u64 = args.num("--live-mb", "512");
+    // the map of known hashes takes this much memory at most, then it forgets (forget_score)
+    let track_mb: usize = args.num("--track-mb", "500");
+    // --out keeps this much of its end: the head is given back to the disk, the length and the offsets stay
+    let out_mb: u64 = args.num("--out-mb", "4000");
     let nodes_path = args.get("--nodes", "data/crawl/nodes.txt");
     let qdir = std::path::PathBuf::from(args.get("--queue-dir", &format!("{}/queue",
         std::path::Path::new(&out_path).parent().map(|p| p.to_string_lossy().to_string()).filter(|p| !p.is_empty()).unwrap_or(".".into()))));
@@ -1928,7 +1946,7 @@ async fn main() {
         queue: nodes::Areas::new(args.num("--node-queue", NODE_QUEUE)), lkq: store::DiskPq::open(&qdir, "lookup", MEM_LK, ok_lk), gp_out: VecDeque::new(), requery: nodes::Nodes::default(), pending: HashMap::new(),
         lookups: HashMap::new(), timers: BinaryHeap::new(), ids: BTreeMap::new(),
         next_tid: 0, seen: nodes::Seen::new(), fn_tried: HashSet::new(), responded: HashSet::new(), good: vec![],
-        bep51: HashSet::new(), tr: store::Track::new(1 << 18),
+        bep51: HashSet::new(), tr: store::Track::new(MERGE_AT),
         retry: (0..RETRY_SECS.len()).map(|i| store::DiskFifo::open(&qdir.join(format!("retry{i}")), MEM_RETRY, store::Order::Fifo, ok_retry)).collect(),
         out: hashlog::append(&out_path, hashlog::IH).expect("open out"),
         near, launch: launch_tx,
@@ -1977,8 +1995,7 @@ async fn main() {
     if snap.is_none() {
         let t = Instant::now();
         let mut kv: Vec<(u64, u32)> = vec![];
-        hashlog::each(&out_path, hashlog::IH, |r| kv.push((store::key(r[..20].try_into().unwrap()), 0))).expect("read --out");
-        let n_out = kv.len();
+        // --out is not read: every hash without metadata waits in a queue, the others in it are forgotten ones
         let done = Ent { st: S_DONE, ..Default::default() }.pack();
         // the live meta log, chunks rotated but not yet published (<meta>.<unix>), and published ones (<meta>.done.bin)
         let mut metas = vec![meta_path.clone()];
@@ -2005,11 +2022,11 @@ async fn main() {
             }
         }
         hashlog::each(&hashlog::done_path(&meta_path), hashlog::DONE, |r| kv.push((store::key(r.try_into().unwrap()), done))).expect("read .done.bin");
-        let n_meta = kv.len() - n_out;
+        let n_meta = kv.len();
         let mut s = st.lock().unwrap();
         s.tr.bulk(kv);
-        eprintln!("dedup: {} known infohashes ({} log lines, {} with metadata), {} MB, {:.1}s; queues: lookup {} retry {}",
-            s.tr.len(), n_out, n_meta, s.tr.bytes() >> 20, t.elapsed().as_secs_f64(), s.lkq.len(), s.retry.iter().map(|q| q.len()).sum::<usize>());
+        eprintln!("dedup: {} known infohashes with metadata ({} log lines), {} MB, {:.1}s; queues: lookup {} retry {}",
+            s.tr.len(), n_meta, s.tr.bytes() >> 20, t.elapsed().as_secs_f64(), s.lkq.len(), s.retry.iter().map(|q| q.len()).sum::<usize>());
     }
     let metaq = Arc::new(Mutex::new(store::DiskPq::open(&qdir, "meta", MEM_META, ok_job)));
     restore(&mut st.lock().unwrap(), &mut metaq.lock().unwrap(), snap.is_some());
@@ -2297,12 +2314,14 @@ async fn main() {
     {
         let (trk, rt, lt, rows) = (trk.clone(), rt.clone(), lt.clone(), rows.clone());
         let (st, stats, meta_out, nodes_path, ctx, trap, metaq, due_path) = (st.clone(), stats.clone(), meta_out.clone(), nodes_path.clone(), ctx.clone(), trap.clone(), metaq.clone(), due_path.clone());
+        let out_path = out_path.clone();
         tokio::spawn(async move {
             let t0 = Instant::now();
             let (mut ls, mut lr, mut li, mut lg, mut lm) = (0u64, 0u64, 0u64, 0u64, 0u64);
             let mut last_in = 0u64;
             let mut last_rot = Instant::now();
             let mut mem_min = 0;
+            let mut forgot = 0;
             let (mut trims, mut trim_ms, mut last_trim) = (0u64, 0u64, Instant::now());
             let (meta_path, live_path) = (meta_path.clone(), live_path.clone());
             loop {
@@ -2384,6 +2403,14 @@ async fn main() {
                         eprintln!("areas: {}", x.queue.report());
                         eprintln!("new hashes by first byte: {}", x.queue.report_new());
                         eprintln!("mix: lookups {:.1}% of packets, disk queue {:.0}% of the fillers, fresh waiting {}", x.share * 100.0, x.filler.disk() * 100.0, x.hot[1..].iter().map(|q| q.len()).sum::<usize>());
+                        if x.tr.bytes() > track_mb << 20 {
+                            let t = Instant::now();
+                            let n = x.tr.evict((track_mb << 20) / 100 * 97, forget_score);
+                            forgot += n;
+                            eprintln!("map: forgot {n} hashes in {} ms, {forgot} since the start; {} known, {} with metadata", t.elapsed().as_millis(), x.tr.len(), x.tr.done());
+                        }
+                        let len = flen(&out_path);
+                        if mem_min % 10 == 0 && len > out_mb << 20 { store::free_head(std::path::Path::new(&out_path), len - (out_mb << 20)); }
                         let (used, free) = heap_mb();
                         eprintln!("mem: rss={} heap={used} free={free} track={} junk_ports={} junk_hosts={} | queue={} requery={} seen={} fn={} resp={} ids={} good={} pending={} gp_out={} timers={} dead={} good_tr={} shed={} trims={trims} longest_ms={trim_ms} full_hosts={}",
                             rss_mb(), x.tr.bytes() >> 20, junk::bad_ports(), junk::bad_hosts(), x.queue.len(), x.requery.len(), x.seen.len(), x.fn_tried.len(), x.responded.len(), x.ids.len(), x.good.len(),

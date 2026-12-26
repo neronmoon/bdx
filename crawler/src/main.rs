@@ -95,7 +95,9 @@ const BOOTSTRAP: &[&str] = &[
 ];
 const NODES_SAVE_MAX: usize = 5000;
 const IDS_CAP: usize = 1_000_000;
-const SEEN_CAP: usize = 1_000_000;
+const SEEN_CAP: usize = 250_000;
+/// nodes known to answer, for the lookups to start from
+const GOOD_NODES: usize = 200_000;
 /// nodes waiting to be asked for samples (--node-queue): answers bring new nodes ~10x faster than they are asked
 const NODE_QUEUE: &str = "200000";
 /// BEP 51 nodes waiting for their interval to pass
@@ -1451,7 +1453,7 @@ fn handle(st: &mut State, stats: &Stats, id: &[u8; 20], from: SocketAddr, msg: &
         b"r" => {
             stats.resp.fetch_add(1, Relaxed);
             let r = msg.get(b"r")?;
-            if st.responded.insert(from) && st.good.len() < 200_000 { st.good.push(from); }
+            if st.good.len() < GOOD_NODES && st.responded.insert(from) { st.good.push(from); }
             let rid = r.get(b"id").and_then(|x| x.bytes()).and_then(|b| <[u8; 20]>::try_from(b).ok());
             if let Some(nid) = rid {
                 if st.ids.len() < IDS_CAP { st.ids.insert(nid, from); }
@@ -2370,7 +2372,8 @@ async fn main() {
                         x.fn_tried.shrink_to_fit(); x.responded.shrink_to_fit();
                     }
                     if x.fn_tried.len() > SEEN_CAP { x.fn_tried.clear(); }
-                    if x.responded.len() > SEEN_CAP { x.responded.clear(); }
+                    // only keeps `good` free of repeats
+                    if x.good.len() >= GOOD_NODES { x.responded = HashSet::new(); }
                     if t0.elapsed().as_secs() / 60 != mem_min {
                         mem_min = t0.elapsed().as_secs() / 60;
                         // for a crash; a clean stop saves it too
@@ -2416,7 +2419,7 @@ async fn main() {
                             rss_mb(), x.tr.bytes() >> 20, junk::bad_ports(), junk::bad_hosts(), x.queue.len(), x.requery.len(), x.seen.len(), x.fn_tried.len(), x.responded.len(), x.ids.len(), x.good.len(),
                             x.pending.len(), x.gp_out.len(), x.timers.len(), ctx.dead.lock().unwrap().len(), ctx.good_tr.lock().unwrap().len(), stats.mem_shed.load(Relaxed), crowd::busy());
                     }
-                    if x.bep51.len() > SEEN_CAP / 4 { x.bep51.clear(); }
+                    if x.bep51.len() > SEEN_CAP { x.bep51.clear(); }
                     x.lkq.sync();
                     for q in x.retry.iter_mut() { q.sync(); }
                     for q in x.refresh.iter_mut() { q.sync(); }

@@ -896,12 +896,15 @@ async fn sift(j: Arc<lists::Judge>, t: Arc<tracker::Tracker>, all: Arc<Vec<Arc<t
             let t1 = Instant::now();
             let _permit = permit;
             let mut seeded = vec![];
+            let spare = stats.meta_started.load(Relaxed).saturating_sub(stats.meta_done.load(Relaxed)) < AGAIN_BELOW;
             {
                 let mut s = st.lock().unwrap();
                 match r {
                     Some(r) => for (i, (Aside { ih, origin: o, shown }, (seeds, leech))) in v.into_iter().zip(r).enumerate() {
-                        // only leechers: 2 % of them give metadata, not worth an announce for a hash that failed before
-                        if seeds > 0 || leech > 0 && mode != "0" && i < first && ent(&s, &ih).is_some_and(|e| e.tries == 0) { seeded.push((ih, o, seeds > 0)); }
+                        // only leechers: about 1 % give metadata at a try, but most of what is still missing is there (exp/18);
+                        // a hash that failed before is tried again only with connections to spare
+                        let first_time = i < first && ent(&s, &ih).is_some_and(|e| e.tries == 0);
+                        if seeds > 0 || leech > 0 && mode != "0" && (first_time || spare) { seeded.push((ih, o, if seeds > 0 { 11 } else if first_time { 12 } else { CLS_AGAIN })); }
                         else { no_seeder(&mut s, &ih, o, shown); }
                     },
                     // no answer: back where they were
@@ -909,7 +912,8 @@ async fn sift(j: Arc<lists::Judge>, t: Arc<tracker::Tracker>, all: Arc<Vec<Arc<t
                 }
             }
             st.lock().unwrap().sift_ms[3] += (t1 - t0).as_millis() as u64;
-            for (ih, o, seeds) in seeded {
+            for (ih, o, k) in seeded {
+                let seeds = k == 11;
                 let t0 = Instant::now();
                 let peers = if mode == "1" || !seeds || mode == "ab" && ih[17] & 1 == 1 { peers_of(if seeds { &all } else { std::slice::from_ref(&t) }, ih).await } else { vec![] };
                 let ms = t0.elapsed().as_millis() as u64;
@@ -925,7 +929,6 @@ async fn sift(j: Arc<lists::Judge>, t: Arc<tracker::Tracker>, all: Arc<Vec<Arc<t
                     s.cls_next = Some(10);
                     start_full(&mut s, &stats, ih, o, &[], false);
                 } else {
-                    let k = if seeds { 11 } else { 12 };
                     s.cls.insert(ih, k);
                     for c in [Y_LK, Y_PEERS, Y_JOB] { s.yld[k as usize][c] += 1; }
                     if let Some(o) = o { s.org.insert(ih, o); }
@@ -1163,7 +1166,7 @@ fn fail(st: &mut State, stats: &Stats, ih: [u8; 20]) {
     let mut e = ent(st, &ih).unwrap_or_default();
     if e.st == S_DONE || e.st == S_RETRY { st.org.remove(&ih); return; }
     // it failed with the peers of the DHT or of one tracker: the others may know better ones
-    if st.sifting && st.aside.len() < ASIDE_CAP && !st.cls.get(&ih).is_some_and(|c| (10..14).contains(c) || *c == CLS_IDLE) && !st.sifted.has(&ih) {
+    if st.sifting && st.aside.len() < ASIDE_CAP && !st.cls.get(&ih).is_some_and(|c| (10..14).contains(c) || *c >= CLS_IDLE) && !st.sifted.has(&ih) {
         st.sifted.add(&ih);
         e.st = S_LOOKUP;
         put(st, &ih, e);
@@ -1217,8 +1220,11 @@ fn due_retries(st: &mut State, stats: &Stats) {
 /// a topic of RuTracker with peers from its tracker; from the whole list of a public tracker, with its peers
 /// not due yet, looked up with spare packets
 const CLS_IDLE: u8 = 15;
-const CLASSES: usize = 16;
-const CLASS_NAMES: [&str; CLASSES] = ["new", "retry", "wanted", "relook", "hot1", "hot2", "hot4", "hot-retry", "hot-early", "retry-node", "trk-dht", "trk-peers", "trk-leech", "rutracker", "lists", "idle"];
+const CLS_AGAIN: u8 = 16;
+/// jobs in flight, below which hashes with leechers only are tried again
+const AGAIN_BELOW: u64 = 1500;
+const CLASSES: usize = 17;
+const CLASS_NAMES: [&str; CLASSES] = ["new", "retry", "wanted", "relook", "hot1", "hot2", "hot4", "hot-retry", "hot-early", "retry-node", "trk-dht", "trk-peers", "trk-leech", "rutracker", "lists", "idle", "leech-again"];
 /// columns of State::yld
 const Y_LK: usize = 0;
 const Y_PK: usize = 1;

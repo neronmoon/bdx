@@ -1691,6 +1691,7 @@ fn ends_with_newline(p: &str) -> bool {
 /// Trap test: listen on --trap-port for --ih and wait for one peer to dial in and hand over metadata.
 async fn trap_probe(a: Args) {
     init_v6(&a);
+    if !a.get("--list", "").is_empty() { return trap_list(a).await; }
     let ih = unhex(&a.get("--ih", "")).expect("--ih HEX");
     let ctx = make_ctx(&a, true).await;
     let t = trap::Trap::new(a.num("--trap-port", "0"), 1000);
@@ -1703,6 +1704,48 @@ async fn trap_probe(a: Args) {
     println!("{}", json!({"TRAP": {"ok": m.is_some(), "name": m.as_ref().map(|m| m.name.clone()), "trap": t.stats.json(),
         "utp_inbound": ctx.utp.as_ref().map(|u| u.stats.inbound.load(Relaxed))}}));
     std::process::exit(if m.is_some() { 0 } else { 1 });
+}
+
+/// trap --list FILE (hashes, one a line): takes incoming peers for all of them, someone else announces. A line of
+/// counters every 10 s; what was fetched goes to --out as "ih name", --info DIR keeps the info dicts. Ends after --secs, or at once when
+/// more than --in-stop connections/s come in over half a minute.
+async fn trap_list(a: Args) {
+    let ctx = make_ctx(&a, true).await;
+    let t = trap::Trap::new(a.num("--trap-port", "0"), 100_000);
+    for l in std::fs::read_to_string(a.get("--list", "")).expect("--list FILE").lines() { if let Some(h) = unhex(l.trim()) { t.add(h); } }
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    // hash -> (handshakes, fetched)
+    let seen: Arc<Mutex<HashMap<[u8; 20], (u32, bool)>>> = Arc::default();
+    let s2 = seen.clone();
+    let done = move |h: &[u8; 20]| { let mut g = s2.lock().unwrap(); let e = g.entry(*h).or_default(); e.0 += 1; e.1 };
+    tokio::spawn(trap::run(t.clone(), ctx.utp.clone(), V6.load(Relaxed), a.num("--trap-conc", "200"), ctx.peer_id, Arc::new(trap_opts(&a)), Arc::new(done), tx));
+    let (out, dir, stop) = (a.get("--out", "trap.txt"), a.get("--info", ""), a.num::<u64>("--in-stop", "50"));
+    let end = Instant::now() + Duration::from_secs(a.num("--secs", "900"));
+    let mut tick = tokio::time::interval(Duration::from_secs(10));
+    let mut last: VecDeque<u64> = VecDeque::new();
+    loop {
+        tokio::select! {
+            Some((ih, info)) = rx.recv() => {
+                seen.lock().unwrap().entry(ih).or_default().1 = true;
+                let Some(m) = meta::parse(&info) else { continue };
+                use std::io::Write;
+                let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&out).expect("--out");
+                let _ = writeln!(f, "{} {}", hex(&ih), m.name);
+                if !dir.is_empty() { let _ = std::fs::write(format!("{dir}/{}", hex(&ih)), &info); }
+            }
+            _ = tick.tick() => {
+                let n = t.stats.in_tcp.load(Relaxed) + ctx.utp.as_ref().map_or(0, |u| u.stats.inbound.load(Relaxed));
+                last.push_back(n);
+                if last.len() > 4 { last.pop_front(); }
+                let rate = (n - last[0]) / (10 * (last.len() as u64 - 1).max(1));
+                let g = seen.lock().unwrap();
+                println!("{}", json!({"in": n, "in_s": rate, "hashes_with_handshake": g.len(), "got": g.values().filter(|x| x.1).count(), "trap": t.stats.json()}));
+                if rate > stop { println!("TOO MANY INCOMING"); break; }
+                if Instant::now() > end { break; }
+            }
+        }
+    }
+    std::process::exit(0);
 }
 
 /// One metadata job against given peers, for local tests against real clients.

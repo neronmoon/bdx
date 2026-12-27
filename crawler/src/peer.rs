@@ -304,12 +304,14 @@ async fn attempt(ctx: Arc<Ctx>, ih: [u8; 20], a: SocketAddr, deadline: Instant, 
     opts.rescue = others.map(|v| Arc::new(v.iter().copied().filter(|x| *x != a).collect()));
     let mut client = String::new();
     let t0 = Instant::now();
+    let before = crate::tried::last(&ih, &a);
     let Ok(d) = dial(&ctx, um, a, deadline, prepaid).await else { return (a, None, none(), false) };
     let t_conn = t0.elapsed().as_millis();
     crate::junk::net_note(&a, d.is_some());
     let Some((s, tr)) = d else {
         st.conn_fail.fetch_add(1, Relaxed);
         ctx.mark_dead(a);
+        crate::tried::note(&ih, &a, before, crate::tried::NO_CONN);
         crate::junk::note(&a, false);
         if ctx.trace { eprintln!("PT {t_conn} -1 {t_conn} noconn {a} {}", crate::hex(&ih)); }
         return (a, None, none(), false)
@@ -354,6 +356,13 @@ async fn attempt(ctx: Arc<Ctx>, ih: [u8; 20], a: SocketAddr, deadline: Instant, 
     }
     if ctx.trace { eprintln!("PT {t_conn} {t_hs} {} {} {a} {}", t0.elapsed().as_millis(), if g.info.is_some() { "ok".into() } else { format!("{:?}", g.fail) }, crate::hex(&ih)); }
     crate::junk::note(&a, g.info.is_some());
+    crate::tried::note(&ih, &a, before, match g.fail {
+        _ if g.info.is_some() => 0,
+        Some(Fail::Handshake) => crate::tried::HANDSHAKE,
+        Some(Fail::NoExt | Fail::NoMeta) => crate::tried::NO_META,
+        Some(Fail::Reject | Fail::Bad) => crate::tried::REFUSED,
+        _ => crate::tried::SILENT,
+    });
     if g.info.is_none() { match g.fail { Some(Fail::NoExt) => ctx.net(&ih, 7), Some(Fail::NoMeta) => ctx.net(&ih, 8), Some(Fail::Reject) => ctx.net(&ih, 9), Some(Fail::Timeout) => ctx.net(&ih, 11 + 2 * g.asked as usize + !g.closed as usize), Some(Fail::Bad) => ctx.net(&ih, 10), _ => {} } }
     if ctx.junk { crate::junk::host_note(&a, g.info.is_some(), if used_mse { false } else { hung_up || g.closed && !g.asked }, &client); }
     match g.fail {
@@ -430,6 +439,10 @@ pub async fn job_ex(ctx: Arc<Ctx>, ih: [u8; 20], peers: Vec<SocketAddr>, total: 
         prepaid = true;
     }
     let deadline = Instant::now() + total;
+    let seen = crate::tried::job(&ih, &peers);
+    // those not asked about this torrent yet go first
+    let mut peers = peers;
+    peers.sort_by_key(|a| crate::tried::last(&ih, a) != 0);
     ctx.net(&ih, 0);
     let mut cand: VecDeque<SocketAddr> = VecDeque::new();
     let mut tried: HashSet<SocketAddr> = HashSet::new();
@@ -502,6 +515,7 @@ pub async fn job_ex(ctx: Arc<Ctx>, ih: [u8; 20], peers: Vec<SocketAddr>, total: 
         };
         let Ok(Some(Ok((a, tr, g, used_mse)))) = done else { break };
         if let Some(info) = g.info {
+            crate::tried::job_ok(seen);
             ctx.net(&ih, 1);
             match tr { Some(Tr::Utp) => ctx.stats.ok_utp.fetch_add(1, Relaxed), _ => ctx.stats.ok_tcp.fetch_add(1, Relaxed) };
             if from_pex.contains(&a) { ctx.stats.ok_pex.fetch_add(1, Relaxed); }

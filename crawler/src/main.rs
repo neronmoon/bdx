@@ -57,6 +57,7 @@ mod dhtkv;
 mod dist;
 mod hashlog;
 mod torrent;
+mod tried;
 mod meta;
 mod mse;
 mod peer;
@@ -375,6 +376,8 @@ struct State {
     /// full lookup: queries in flight per lookup and packets at most
     alpha: usize,
     lk_budget: u32,
+    /// only peers not tried for this torrent before count toward lk_enough; 2: for every second hash, see the ab: line
+    lk_new: u8,
     /// swarms with peers, one FIFO per refresh class (so each is ordered by due time)
     refresh: Vec<store::DiskFifo>,
     /// full lookups asked by the refresh cycle
@@ -1533,8 +1536,11 @@ fn handle(st: &mut State, stats: &Stats, id: &[u8; 20], from: SocketAddr, msg: &
                                     None => {}
                                 }
                             }
-                            let enough = st.lk_enough > 0 && l.peers.len() >= st.lk_enough && (!st.junk || junk::useful(&l.peers) >= st.lk_enough);
-                            let early = st.lk_early && l.origin == Some(from) && !peers.is_empty() && (!st.junk || junk::useful(&l.peers) > 0);
+                            // peers that failed this torrent before fail again (tried.rs): they are not what the lookup is for
+                            let fresh_only = st.lk_new == 1 || st.lk_new == 2 && ih[19] & 1 == 1;
+                            let useful = |p: &[SocketAddr]| if !fresh_only { junk::useful(p) } else { junk::useful(&p.iter().copied().filter(|a| tried::last(&ih, a) == 0).collect::<Vec<_>>()) };
+                            let enough = st.lk_enough > 0 && l.peers.len() >= st.lk_enough && (!st.junk || useful(&l.peers) >= st.lk_enough);
+                            let early = st.lk_early && l.origin == Some(from) && !peers.is_empty() && (!st.junk || useful(&l.peers) > 0);
                             if l.kind == Kind::Full && mode == 1 && (enough || early || l.stop) {
                                 l.stop = true;
                                 if l.infl.is_empty() { finish(st, stats, ih); }
@@ -1978,7 +1984,7 @@ async fn main() {
         out: hashlog::append(&out_path, hashlog::IH).expect("open out"),
         near, launch: launch_tx,
         ann_hi: VecDeque::new(), ann_out: VecDeque::new(), trap: None, ann_empty: args.get("--ann-empty", "0") == "1",
-        alpha: args.num("--alpha", "6"), lk_budget: args.num("--lk-budget", "10"),        refresh: (0..REFRESH_SECS.len()).map(|i| store::DiskFifo::open(&qdir.join(format!("refresh{i}")), MEM_REFRESH, store::Order::Fifo, ok_refresh)).collect(),
+        alpha: args.num("--alpha", "6"), lk_budget: args.num("--lk-budget", "10"), lk_new: match args.get("--lk-new", "1").as_str() { "ab" => 2, m => (m == "1") as u8 },        refresh: (0..REFRESH_SECS.len()).map(|i| store::DiskFifo::open(&qdir.join(format!("refresh{i}")), MEM_REFRESH, store::Order::Fifo, ok_refresh)).collect(),
         relk: store::DiskFifo::open(&qdir.join("relookup"), MEM_REFRESH, store::Order::Fifo, |b| b.len() == 20),
         live: hashlog::append(&live_path, hashlog::LIVE).expect("open live"),
         rf_turn: false, rf_n: 0, rf_every: args.num::<u64>("--rf-every", "0"), rf_div: args.num::<u64>("--refresh-div", "1").max(1), lk_early: args.get("--lk-early", "1") == "1",
@@ -2415,6 +2421,7 @@ async fn main() {
                         eprintln!("yield: {} | sampled={} new={}", y.join(" | "), stats.samples.load(Relaxed), stats.new_ih.load(Relaxed));
                         if !trk.is_empty() {
                             let v: Vec<String> = x.again.chunks(4).map(|c| c.iter().map(|(j, m)| format!("{m}/{j}")).collect::<Vec<_>>().join(" ")).collect();
+                            eprintln!("tried: {}", tried::report());
                             eprintln!("leech-again, metadata/jobs by failed tries (1-3 4-7 8-14 15+), leechers 1: {} | 2-3: {} | 4-9: {} | 10+: {}", v[0], v[1], v[2], v[3]);
                         }
                         for t in &trk { eprintln!("tracker {}", t.report()); }
@@ -2422,7 +2429,7 @@ async fn main() {
                         if let Some(t) = &rt { eprintln!("rutracker: {}", t.report()); }
                         if let Some(c) = &lt { eprintln!("lists: {}\ntrackers: {}", c.ls.report(), c.reg.report()); }
                         for r in rows.lock().unwrap().iter() { eprintln!("list tracker {}", r.report()); }
-                        if x.lk_mode == LK_AB {
+                        if x.lk_mode == LK_AB || x.lk_new == 2 {
                             let v: Vec<String> = (0..4).map(|i| { let ([l, p, w, n, m], d) = (x.arms[i], ctx.stats.arm_dials[i].load(Relaxed)); let k = |a: u64, b: u64| a as f64 / b.max(1) as f64;
                                 format!("{i} lk={l} pk/lk={:.1} with peers={:.0}% peers/lk={:.1} dials={d} meta={m} ({:.1}/1000pk {:.1}/1000dials {:.1}/1000lk)", k(p, l), 100.0 * k(w, l), k(n, l), 1000.0 * k(m, p), 1000.0 * k(m, d), 1000.0 * k(m, l)) }).collect();
                             eprintln!("ab: {}", v.join(" | "));

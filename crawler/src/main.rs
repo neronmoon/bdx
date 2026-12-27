@@ -769,7 +769,8 @@ fn pop_early(st: &mut State) -> Option<([u8; 20], SocketAddr, Ent)> {
 
 /// Hashes from the disk queue that were never tried or that others asked for: 0.7 and 0.3 metadata per 1000 packets
 /// against 2.7 of the other retries (exp/13), so the trackers check them, which costs no lookup.
-fn for_trackers(e: &Ent) -> bool { e.tries == 0 || e.dem > 0 }
+/// So do retries without a node that showed the hash: 10 packets each and 0.1 metadata per 1000. A node that shows it brings it back.
+fn for_trackers(e: &Ent, origin: Option<SocketAddr>) -> bool { e.tries == 0 || e.dem > 0 || origin.is_none() }
 const ASIDE_CAP: usize = 5000;
 /// A hash for the trackers. shown: a node has just shown it and the lookup failed.
 /// One tracker is asked, though of 31 hashes with a seeder 14 were known to one of three only: a second one found seeders half as
@@ -1278,6 +1279,7 @@ fn start_full(st: &mut State, stats: &Stats, ih: [u8; 20], origin: Option<Socket
     st.yld[c as usize][Y_LK] += 1;
     let mut c = nearest(&st.ids, &ih, 2 * st.near.max(1));
     c.extend_from_slice(extra);
+    if st.junk { c.retain(|(_, a)| !junk::cut_off(a)); }
     c.sort_by_key(|(i, _)| xor(i, &ih));
     c.dedup_by_key(|(_, a)| *a);
     l.cand = c;
@@ -2614,7 +2616,7 @@ async fn main() {
                                                     if !matches!(e.st, S_QUEUED | S_NONE) { put(s, &ih, e); stats.lk_stale.fetch_add(1, Relaxed); return true; }
                                                     e.st = S_LOOKUP;
                                                     put(s, &ih, e);
-                                                    if s.sifting && s.aside.len() < ASIDE_CAP && for_trackers(&e) { s.aside.push_back(Aside { ih, origin, shown: false }); return true; }
+                                                    if s.sifting && s.aside.len() < ASIDE_CAP && for_trackers(&e, origin) { s.aside.push_back(Aside { ih, origin, shown: false }); return true; }
                                                     // the refresh cycle is looking it up right now: its result counts
                                                     if s.lookups.contains_key(&ih) { return true; }
                                                     if e.tries > 0 && e.dem == 0 && origin.is_some() { s.cls_next = Some(9); }

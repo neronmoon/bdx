@@ -394,6 +394,8 @@ struct State {
     /// which kind of lookup each hash in work came from, and what the kinds bring (the yield: line)
     cls: HashMap<[u8; 20], u8>,
     yld: [[u64; 5]; CLASSES],
+    /// jobs and metadata of the leech-again class by again_class
+    again: [(u64, u64); 16],
     /// finish a full lookup once this many peers are known (0: ask all the closest nodes)
     lk_enough: usize,
     /// made-up peers don't count toward lk_enough (junk.rs)
@@ -904,7 +906,10 @@ async fn sift(j: Arc<lists::Judge>, t: Arc<tracker::Tracker>, all: Arc<Vec<Arc<t
                         // only leechers: about 1 % give metadata at a try, but most of what is still missing is there (exp/18);
                         // a hash that failed before is tried again only with connections to spare
                         let first_time = i < first && ent(&s, &ih).is_some_and(|e| e.tries == 0);
-                        if seeds > 0 || leech > 0 && mode != "0" && (first_time || spare) { seeded.push((ih, o, if seeds > 0 { 11 } else if first_time { 12 } else { CLS_AGAIN })); }
+                        if seeds > 0 || leech > 0 && mode != "0" && (first_time || spare) {
+                            let k = if seeds > 0 { 11 } else if first_time { 12 } else { again_class(leech, ent(&s, &ih).map_or(0, |e| e.tries)) };
+                            seeded.push((ih, o, k));
+                        }
                         else { no_seeder(&mut s, &ih, o, shown); }
                     },
                     // no answer: back where they were
@@ -930,7 +935,8 @@ async fn sift(j: Arc<lists::Judge>, t: Arc<tracker::Tracker>, all: Arc<Vec<Arc<t
                     start_full(&mut s, &stats, ih, o, &[], false);
                 } else {
                     s.cls.insert(ih, k);
-                    for c in [Y_LK, Y_PEERS, Y_JOB] { s.yld[k as usize][c] += 1; }
+                    for c in [Y_LK, Y_PEERS, Y_JOB] { s.yld[k.min(CLS_AGAIN) as usize][c] += 1; }
+                    if k >= CLS_AGAIN { s.again[(k - CLS_AGAIN) as usize].0 += 1; }
                     if let Some(o) = o { s.org.insert(ih, o); }
                     e.st = S_META;
                     put(&mut s, &ih, e);
@@ -1221,6 +1227,12 @@ fn due_retries(st: &mut State, stats: &Stats) {
 /// not due yet, looked up with spare packets
 const CLS_IDLE: u8 = 15;
 const CLS_AGAIN: u8 = 16;
+/// CLS_AGAIN + 4 * leechers (1, 2-3, 4-9, more) + failed tries before (up to 3, 7, 14, more): which of them are worth it
+fn again_class(leech: u32, tries: u8) -> u8 {
+    let l = match leech { 0..=1 => 0, 2..=3 => 1, 4..=9 => 2, _ => 3 };
+    let t = match tries { 0..=3 => 0, 4..=7 => 1, 8..=14 => 2, _ => 3 };
+    CLS_AGAIN + 4 * l + t
+}
 /// jobs in flight, below which hashes with leechers only are tried again
 const AGAIN_BELOW: u64 = 1500;
 const CLASSES: usize = 17;
@@ -1371,7 +1383,7 @@ fn finish(st: &mut State, stats: &Stats, ih: [u8; 20]) {
         let a = &mut st.arms[(ih[19] & 3) as usize];
         for (x, n) in a.iter_mut().zip([1, l.pk as u64, (np > 0) as u64, np as u64]) { *x += n; }
         if let Some(&c) = st.cls.get(&ih) {
-            let y = &mut st.yld[c as usize];
+            let y = &mut st.yld[c.min(CLS_AGAIN) as usize];
             y[Y_PK] += l.pk as u64;
             if np > 0 { y[Y_PEERS] += 1; }
             if np > 0 && matches!(e.st, S_LOOKUP | S_RETRY | S_NONE | S_QUEUED) { y[Y_JOB] += 1; } else { st.cls.remove(&ih); }
@@ -1967,7 +1979,7 @@ async fn main() {
         live: hashlog::append(&live_path, hashlog::LIVE).expect("open live"),
         rf_turn: false, rf_n: 0, rf_every: args.num::<u64>("--rf-every", "0"), rf_div: args.num::<u64>("--refresh-div", "1").max(1), lk_early: args.get("--lk-early", "1") == "1",
         lk_mode: match args.get("--lk-mode", "2").as_str() { "ab" => LK_AB, m => m.parse::<u8>().ok().filter(|m| *m < 4).expect("--lk-mode 0..3 or ab") }, arms: Default::default(),
-        cls: HashMap::new(), yld: Default::default(),
+        cls: HashMap::new(), yld: Default::default(), again: Default::default(),
         lk_enough: args.num("--lk-enough", "3"), junk: args.get("--junk", "1") == "1", known: None,
         hot: vec![VecDeque::new(); HOT_PRIO], hot_on: args.get("--hot", "1") == "1", cls_next: None, aside: VecDeque::new(), waited: (0, 0), idle: VecDeque::new(), idle_read: false, sift_ms: [0; 5], sifting: false, org: HashMap::new(), recent: nodes::Recent::new(nodes::RECENT_TURN), sifted: nodes::Recent::new(SIFTED_TURN), early: VecDeque::new(),
         fresh_n: 0, starts: 0, fills: 0, filler: Filler::default(), share: gp_max,
@@ -2085,7 +2097,7 @@ async fn main() {
                 e.st = S_DONE;
                 put(&mut s, &ih, e);
                 s.org.remove(&ih);
-                if let Some(c) = s.cls.remove(&ih) { s.yld[c as usize][Y_META] += 1; s.arms[(ih[19] & 3) as usize][4] += 1; }
+                if let Some(c) = s.cls.remove(&ih) { if c >= CLS_AGAIN { s.again[(c - CLS_AGAIN) as usize].1 += 1; } s.yld[c.min(CLS_AGAIN) as usize][Y_META] += 1; s.arms[(ih[19] & 3) as usize][4] += 1; }
             }
             stats.meta_ok.fetch_add(1, Relaxed);
             stats.files.fetch_add(m.files.len() as u64, Relaxed);
@@ -2397,6 +2409,10 @@ async fn main() {
                         let y: Vec<String> = (0..CLASSES).map(|c| { let [l, p, q, j, m] = x.yld[c];
                             format!("{} lk={l} pk={p} peers={q} jobs={j} meta={m} ({:.1}/1000pk)", CLASS_NAMES[c], 1000.0 * m as f64 / p.max(1) as f64) }).collect();
                         eprintln!("yield: {} | sampled={} new={}", y.join(" | "), stats.samples.load(Relaxed), stats.new_ih.load(Relaxed));
+                        if !trk.is_empty() {
+                            let v: Vec<String> = x.again.chunks(4).map(|c| c.iter().map(|(j, m)| format!("{m}/{j}")).collect::<Vec<_>>().join(" ")).collect();
+                            eprintln!("leech-again, metadata/jobs by failed tries (1-3 4-7 8-14 15+), leechers 1: {} | 2-3: {} | 4-9: {} | 10+: {}", v[0], v[1], v[2], v[3]);
+                        }
                         for t in &trk { eprintln!("tracker {}", t.report()); }
                         if !trk.is_empty() { eprintln!("waiting hashes for the trackers: read={} valid={} aside={} | batches, ms for a slot, to take, to scrape, to announce: {:?}", x.waited.0, x.waited.1, x.aside.len(), x.sift_ms); }
                         if let Some(t) = &rt { eprintln!("rutracker: {}", t.report()); }

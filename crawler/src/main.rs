@@ -843,7 +843,9 @@ fn take_disk(st: &mut State, stats: &Stats, n: usize) -> Vec<Aside> {
 fn no_seeder(st: &mut State, ih: &[u8; 20], origin: Option<SocketAddr>, shown: bool) {
     let Some(mut e) = ent(st, ih).filter(|e| e.st == S_LOOKUP) else { return };
     let last = RETRY_SECS.len() - 1;
-    let lvl = (e.tries as usize + !shown as usize).min(last);
+    // a hash that some node holds goes through all the steps: skipping one, some were left for a day in their second hour
+    let t = e.tries as usize;
+    let lvl = if shown { t } else if e.mask != 0 { t.max(1) } else { t + 1 }.min(last);
     e.tries = e.tries.saturating_add(1).min(15);
     e.st = S_RETRY;
     let mut v = (now_s() + RETRY_SECS[lvl]).to_le_bytes().to_vec();
@@ -2032,6 +2034,14 @@ async fn main() {
     }
     let metaq = Arc::new(Mutex::new(store::DiskPq::open(&qdir, "meta", MEM_META, ok_job)));
     restore(&mut st.lock().unwrap(), &mut metaq.lock().unwrap(), snap.is_some());
+    // the queues still hold hashes the map had forgotten: a full pass brings them all back
+    {
+        let mut s = st.lock().unwrap();
+        if s.tr.bytes() > track_mb << 20 {
+            let n = s.tr.evict((track_mb << 20) / 100 * 97, forget_score);
+            eprintln!("map: forgot {n} hashes at the start, {} known, {} with metadata", s.tr.len(), s.tr.done());
+        }
+    }
     // --dedup-only 1: clean the queues and exit
     if only {
         let mut s = st.lock().unwrap();

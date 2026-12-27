@@ -89,7 +89,7 @@ impl Part {
             }
         }
     }
-    /// Only with vals. The memory stays reserved for the keys to come.
+    /// Only with vals. The memory stays reserved.
     fn retain(&mut self, mut keep: impl FnMut(u64, u32) -> bool) {
         let (mut w, mut from) = (0, 0);
         for g in 0..GROUPS {
@@ -157,7 +157,10 @@ impl Track {
             if out { acc[s] -= n[s]; }
             !out
         });
-        before - self.open.ck.len()
+        // after a full start there may be far too many: the memory goes back, except for what comes until the next time
+        let n = self.open.ck.len();
+        self.open.ck.shrink_to(n + n / 20); self.open.cv.shrink_to(n + n / 20);
+        before - n
     }
 
     /// All merged keys in order.
@@ -637,6 +640,7 @@ mod tests {
         let keep = t.bytes() - 15_000 * 8;
         assert_eq!(t.evict(keep, score), 15_000);
         assert!(t.bytes() <= keep && t.evict(keep, score) == 0);
+        assert!(t.open.ck.capacity() <= t.open.ck.len() * 21 / 20 + 1);
         let left = |v: u64| (0..110_000).filter(|i| i % 11 == v && t.get(k(*i)).is_some()).count();
         assert_eq!([0, 7, 8, 9, 10].map(left), [10_000, 10_000, 5_000, 0, 10_000]);
         let low = (0..110_000u64).filter(|i| i % 11 == 8 && k(*i) >> 63 == 0 && t.get(k(*i)).is_some()).count();

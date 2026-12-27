@@ -6,7 +6,7 @@ use crate::meta::{self, Fail, HpEv, Io, Opts};
 use crate::utp::Utp;
 use std::collections::{HashSet, VecDeque};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpStream;
@@ -291,7 +291,7 @@ async fn dial_inner(ctx: &Ctx, um: u8, a: SocketAddr, by: Instant, prepaid: bool
     })
 }
 
-async fn attempt(ctx: Arc<Ctx>, ih: [u8; 20], a: SocketAddr, deadline: Instant, hp: Option<mpsc::UnboundedSender<HpEv>>, others: Option<Arc<Vec<SocketAddr>>>, prepaid: bool) -> (SocketAddr, Option<Tr>, meta::Got, bool) {
+async fn attempt(ctx: Arc<Ctx>, ih: [u8; 20], a: SocketAddr, deadline: Instant, hp: Option<mpsc::UnboundedSender<HpEv>>, others: Option<Arc<Vec<SocketAddr>>>, prepaid: bool, long: Arc<AtomicBool>) -> (SocketAddr, Option<Tr>, meta::Got, bool) {
     let st = &ctx.stats;
     st.attempts.fetch_add(1, Relaxed);
     st.arm_dials[(ih[19] & 3) as usize].fetch_add(1, Relaxed);
@@ -300,6 +300,7 @@ async fn attempt(ctx: Arc<Ctx>, ih: [u8; 20], a: SocketAddr, deadline: Instant, 
     let none = || meta::Got::none(None);
     let mut opts = ctx.talk(&ih);
     if ctx.allow_local { opts.no_meta = std::env::var("BDX_NO_META_PORT").is_ok_and(|p| p.parse() == Ok(a.port())); }
+    opts.long = Some(long);
     opts.rescue = others.map(|v| Arc::new(v.iter().copied().filter(|x| *x != a).collect()));
     let mut client = String::new();
     let t0 = Instant::now();
@@ -469,17 +470,22 @@ pub async fn job_ex(ctx: Arc<Ctx>, ih: [u8; 20], peers: Vec<SocketAddr>, total: 
     } else { None };
     // a holepunch probe lingers after metadata arrived: don't let the job deadline drop that result
     let wait_until = if hp_tx.is_some() && others.is_none() { deadline + ctx.opts.hp_wait + Duration::from_millis(500) } else { deadline };
+    let long = Arc::new(AtomicBool::new(false));
     let mut js = JoinSet::new();
     let mut again = 0;
     loop {
         while js.len() < ctx.par && Instant::now() < deadline {
             let Some(p) = cand.pop_front() else { break };
             let other = (place.as_ref().map(|h| h.0) != Some(p.ip())).then(|| crate::crowd::squeeze(p.ip()));
-            let a = attempt(ctx.clone(), ih, p, deadline, hp_tx.clone(), others.clone(), std::mem::take(&mut prepaid));
+            let a = attempt(ctx.clone(), ih, p, deadline, hp_tx.clone(), others.clone(), std::mem::take(&mut prepaid), long.clone());
             js.spawn(async move { let _place = other; a.await });
         }
         let done = tokio::select! {
-            r = tokio::time::timeout_at(wait_until, js.join_next()) => r,
+            r = tokio::time::timeout_at(if long.load(Relaxed) { wait_until + meta::LONG } else { wait_until }, js.join_next()) => match r {
+                // a peer that has it turned up meanwhile
+                Err(_) if long.load(Relaxed) && Instant::now() < wait_until + meta::LONG => continue,
+                r => r,
+            },
             Some(ev) = rrx.recv() => {
                 let st = &ctx.stats.punch[Ctx::arm(&ih)];
                 match ev {
@@ -508,7 +514,7 @@ pub async fn job_ex(ctx: Arc<Ctx>, ih: [u8; 20], peers: Vec<SocketAddr>, total: 
         if g.fail == Some(Fail::Handshake) && again < 3 && ctx.proven.lock().unwrap().contains(&a) {
             again += 1;
             let other = (place.as_ref().map(|h| h.0) != Some(a.ip())).then(|| crate::crowd::squeeze(a.ip()));
-            let next = attempt(ctx.clone(), ih, a, deadline, hp_tx.clone(), others.clone(), false);
+            let next = attempt(ctx.clone(), ih, a, deadline, hp_tx.clone(), others.clone(), false, long.clone());
             js.spawn(async move { let _place = other; tokio::time::sleep(AGAIN_AFTER).await; next.await });
             continue;
         }

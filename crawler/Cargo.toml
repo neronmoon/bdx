@@ -25,6 +25,9 @@ sha2 = "0.10"
 ed25519-dalek = "2"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "blocking"] }
 
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+
 [profile.release]
 opt-level = 3
 debug = false

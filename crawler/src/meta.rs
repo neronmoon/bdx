@@ -1,5 +1,5 @@
 //! Peer wire session over any stream (TCP or uTP): BitTorrent handshake with the extension bit,
-//! BEP 10 extended handshake, BEP 9 ut_metadata (all pieces requested at once, SHA-1 checked),
+//! BEP 10 extended handshake, BEP 9 ut_metadata (hash checked),
 //! BEP 11 ut_pex (peers the remote is connected to, IPv4 and IPv6), BEP 55 ut_holepunch (rendezvous
 //! through it, both address families). session_after() serves trapped incoming connections too.
 
@@ -67,24 +67,49 @@ pub struct Opts {
     pub no_meta: bool,
     pub rescue: Option<std::sync::Arc<Vec<SocketAddr>>>,
     pub hp_wait: Duration,
+    /// set when a peer says that it has the metadata: the job waits for it (LONG)
+    pub long: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 /// Holepunch events sent back to the caller: connect (peer to dial now) or error code.
 #[allow(dead_code)]
 pub enum HpEv { Rendezvous(SocketAddr), Connect(SocketAddr), Error(SocketAddr, u32) }
 
-async fn read_msg<S: Io>(s: &mut S, deadline: Instant) -> Option<Vec<u8>> {
+enum In { Msg(Vec<u8>), Late, Closed }
+
+/// The next message; b keeps what has come of it when the time is up, so reading can go on later.
+async fn read_msg<S: Io>(s: &mut S, b: &mut Vec<u8>, deadline: Instant) -> In {
     loop {
-        let mut l = [0u8; 4];
-        tokio::time::timeout_at(deadline, s.read_exact(&mut l)).await.ok()?.ok()?;
-        let n = u32::from_be_bytes(l) as usize;
-        if n == 0 { continue; }
-        if n > (1 << 20) + 1024 { return None; }
-        let mut m = vec![0u8; n];
-        tokio::time::timeout_at(deadline, s.read_exact(&mut m)).await.ok()?.ok()?;
-        return Some(m);
+        if b.len() >= 4 {
+            let n = u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize;
+            if n > (1 << 20) + 1024 { return In::Closed; }
+            if b.len() >= 4 + n {
+                let m = b[4..4 + n].to_vec();
+                b.drain(..4 + n);
+                if n == 0 { continue; }
+                return In::Msg(m);
+            }
+        }
+        b.reserve(2048);
+        match tokio::time::timeout_at(deadline, s.read_buf(b)).await {
+            Err(_) => return In::Late,
+            Ok(Ok(0) | Err(_)) => return In::Closed,
+            Ok(Ok(_)) => {}
+        }
     }
 }
+
+/// A peer that has said it has the metadata is worth waiting for: a busy one answers after 8 s and more. This long at most
+/// after the job's time, and this long without a new piece.
+pub const LONG: Duration = Duration::from_secs(30);
+const PATIENCE: Duration = Duration::from_secs(20);
+/// Pieces asked for at once: rTorrent and others answer the first request of a volley and forget the rest. So two at first,
+/// more with every piece that comes; after a silence of STALL the first missing one again, from then on one at a time.
+const ASK_FIRST: usize = 2;
+const ASK_MOST: usize = 8;
+const STALL: Duration = Duration::from_secs(3);
+
+async fn ask<S: Io>(s: &mut S, ut: u8, i: usize) -> Option<()> { send_ext(s, ut, format!("d8:msg_typei0e5:piecei{i}ee").as_bytes()).await }
 
 async fn send_ext<S: Io>(s: &mut S, ext: u8, payload: &[u8]) -> Option<()> {
     let mut m = Vec::with_capacity(6 + payload.len());
@@ -194,12 +219,27 @@ pub async fn session_after<S: Io>(mut s: S, ih: [u8; 20], reserved: [u8; 8], dea
     let mut linger_until: Option<Instant> = None;
     let mut hp_sent = 0usize;
     let mut asked: Vec<SocketAddr> = vec![];
+    let mut buf = vec![];
+    // the metadata transfer: the peer's message id, next piece to ask for, unanswered requests, how many at once
+    let (mut ut, mut next, mut out, mut most) = (0u8, 0usize, 0usize, ASK_FIRST);
+    let (mut stall, mut rejects) = (STALL, 0);
+    let (mut asked_at, mut came_at, mut long_end) = (Instant::now(), Instant::now(), deadline);
     loop {
+        let waiting = !pieces.is_empty() && g.info.is_none() && linger_until.is_none();
         // with metadata in hand, the holepunch linger may outlive the job deadline (the job waits for it)
-        let dl = match linger_until { Some(l) if g.info.is_some() => l, Some(l) => l.min(deadline), None => deadline.min(Instant::now() + o.idle) };
-        let Some(m) = read_msg(&mut s, dl).await else {
-            if g.info.is_none() && g.fail.is_none() { g.fail = Some(Fail::Timeout); g.closed = Instant::now() + Duration::from_millis(20) < dl; }
-            return g;
+        let dl = match linger_until { Some(l) if g.info.is_some() => l, Some(l) => l.min(deadline), None if waiting => long_end.min(came_at + PATIENCE).min(asked_at + stall), None => deadline.min(Instant::now() + o.idle) };
+        let m = match read_msg(&mut s, &mut buf, dl).await {
+            In::Msg(m) => m,
+            In::Late if waiting && Instant::now() < long_end.min(came_at + PATIENCE) => {
+                (most, out, asked_at, stall) = (1, 1, Instant::now(), stall * 2);
+                let i = pieces.iter().position(|p| p.is_none()).unwrap_or(0);
+                if ask(&mut s, ut, i).await.is_none() { g.fail = Some(Fail::Timeout); g.closed = true; return g; }
+                continue;
+            }
+            r => {
+                if g.info.is_none() && g.fail.is_none() { g.fail = Some(Fail::Timeout); g.closed = matches!(r, In::Closed); }
+                return g;
+            }
         };
         if std::env::var_os("BDX_DEBUG").is_some() { eprintln!("msg id={} sub={:?} len={}", m[0], m.get(1), m.len()); }
         if m[0] != 20 || m.len() < 2 { continue; }
@@ -220,18 +260,35 @@ pub async fn session_after<S: Io>(mut s: S, ih: [u8; 20], reserved: [u8; 8], dea
                 }
                 continue;
             }
-            let n = size.div_ceil(16384);
-            pieces = vec![None; n];
-            for i in 0..n {
-                if send_ext(&mut s, their as u8, format!("d8:msg_typei0e5:piecei{i}ee").as_bytes()).await.is_none() { g.fail = Some(Fail::Bad); return g; }
+            if waiting { continue; } // its extensions once more
+            pieces = vec![None; size.div_ceil(16384)];
+            (ut, asked_at, came_at, long_end) = (their as u8, Instant::now(), Instant::now(), deadline + LONG);
+            if let Some(l) = &o.long { l.store(true, std::sync::atomic::Ordering::Relaxed); }
+            while out < most && next < pieces.len() {
+                if ask(&mut s, ut, next).await.is_none() { g.fail = Some(Fail::Timeout); g.closed = true; return g; }
+                (next, out) = (next + 1, out + 1);
             }
         } else if m[1] == OUR_UT && g.info.is_none() {
             let Some((d, used)) = decode_prefix(&m[2..]) else { continue };
             match d.get(b"msg_type").and_then(|x| x.int()) {
                 Some(1) => {
                     let i = d.get(b"piece").and_then(|x| x.int()).unwrap_or(-1);
-                    if i >= 0 && (i as usize) < pieces.len() { pieces[i as usize] = Some(m[2 + used..].to_vec()); }
+                    if i >= 0 && (i as usize) < pieces.len() && pieces[i as usize].is_none() {
+                        pieces[i as usize] = Some(m[2 + used..].to_vec());
+                        out = out.saturating_sub(1);
+                        (asked_at, came_at) = (Instant::now(), Instant::now());
+                        if rejects == 0 && stall == STALL { most = (most + 1).min(ASK_MOST); }
+                        while out < most {
+                            while next < pieces.len() && pieces[next].is_some() { next += 1; }
+                            // after a silence: whatever is missing, asked for before or not
+                            let Some(i) = (if stall == STALL && rejects == 0 { (next < pieces.len()).then_some(next) } else { pieces.iter().position(|p| p.is_none()) }) else { break };
+                            if ask(&mut s, ut, i).await.is_none() { g.fail = Some(Fail::Timeout); g.closed = true; return g; }
+                            (next, out) = (next.max(i + 1), out + 1);
+                        }
+                    }
                 }
+                // it gave some and then refused: too fast for it; the same piece again after a pause
+                Some(2) if waiting && rejects < 3 && pieces.iter().any(|p| p.is_some()) => { rejects += 1; (most, asked_at, stall) = (1, Instant::now(), STALL); }
                 Some(2) if g.fail.is_none() => {
                     g.fail = Some(Fail::Reject);
                     linger_until = Some(Instant::now() + o.pex_wait);
@@ -349,4 +406,42 @@ pub fn parse(info: &[u8]) -> Option<Meta> {
         }
     }
     Some(Meta { name, piece_len, files, roots })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A peer with n pieces: volley - how many requests it answers of those that come together; refuses the nth piece once.
+    async fn peer(mut s: tokio::io::DuplexStream, info: Vec<u8>, volley: usize, mut refuse: Option<usize>) {
+        let mut b = vec![];
+        let far = || Instant::now() + Duration::from_secs(1000);
+        let hs = format!("d1:md11:ut_metadatai7ee13:metadata_sizei{}ee", info.len());
+        send_ext(&mut s, 0, hs.as_bytes()).await.unwrap();
+        loop {
+            let mut got = vec![];
+            match read_msg(&mut s, &mut b, far()).await { In::Msg(m) => got.push(m), _ => return }
+            while let In::Msg(m) = read_msg(&mut s, &mut b, Instant::now() + Duration::from_millis(50)).await { got.push(m); }
+            for m in got.into_iter().filter(|m| m[1] == 7).take(volley) {
+                let i = decode(&m[2..]).unwrap().get(b"piece").unwrap().int().unwrap() as usize;
+                if refuse == Some(i) { refuse = None; send_ext(&mut s, OUR_UT, format!("d8:msg_typei2e5:piecei{i}ee").as_bytes()).await.unwrap(); continue; }
+                let mut p = format!("d8:msg_typei1e5:piecei{i}e10:total_sizei{}ee", info.len()).into_bytes();
+                p.extend_from_slice(&info[i * 16384..((i + 1) * 16384).min(info.len())]);
+                send_ext(&mut s, OUR_UT, &p).await.unwrap();
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn metadata_comes_from_peers_that_forget_or_refuse_requests() {
+        let info: Vec<u8> = (0..16384 * 5 + 77).map(|i| (i % 251) as u8).collect();
+        let ih: [u8; 20] = Sha1::digest(&info).into();
+        for (volley, refuse) in [(100, None), (1, None), (2, Some(3)), (100, Some(4))] {
+            let o = Opts { early: false, fast: false, idle: Duration::from_secs(6), pex_wait: Duration::ZERO, hp_targets: 0, no_meta: false, rescue: None, hp_wait: Duration::ZERO, long: None };
+            let (a, b) = tokio::io::duplex(1 << 20);
+            tokio::spawn(peer(b, info.clone(), volley, refuse));
+            let g = session_after(a, ih, [0, 0, 0, 0, 0, 0x10, 0, 0], Instant::now() + Duration::from_secs(15), &o, None).await;
+            assert!(g.info.as_ref() == Some(&info), "volley {volley}, refuses {refuse:?}: {:?}", g.fail.is_some());
+        }
+    }
 }

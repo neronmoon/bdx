@@ -1641,7 +1641,7 @@ async fn make_ctx(a: &Args, allow_local: bool) -> Arc<peer::Ctx> {
         junk: a.get("--junk", "1") == "1",
         hp_sample: a.num("--hp", "0"),
         opts: meta::Opts {
-            rescue: None, no_meta: false,
+            rescue: None, no_meta: false, long: None,
             early: a.get("--early", "0") == "1", fast: a.get("--fast", "0") == "1",
             idle: Duration::from_millis(a.num("--idle-ms", "6000")),
             pex_wait: Duration::from_millis(a.num("--pex-wait-ms", "1500")),
@@ -1668,7 +1668,7 @@ fn init_v6(a: &Args) {
 
 fn trap_opts(_a: &Args) -> meta::Opts {
     // nothing uses PEX from incoming peers: release the slot as soon as a peer has no metadata
-    meta::Opts { early: false, fast: false, rescue: None, no_meta: false, idle: Duration::from_secs(10), pex_wait: Duration::from_millis(0), hp_targets: 0, hp_wait: Duration::from_millis(0) }
+    meta::Opts { early: false, fast: false, rescue: None, no_meta: false, long: None, idle: Duration::from_secs(10), pex_wait: Duration::from_millis(0), hp_targets: 0, hp_wait: Duration::from_millis(0) }
 }
 
 /// True for an empty or missing file too.

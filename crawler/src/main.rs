@@ -1541,7 +1541,7 @@ fn handle(st: &mut State, stats: &Stats, id: &[u8; 20], from: SocketAddr, msg: &
                                 // cycle does the full lookup later (holders older than the max age)
                                 finish(st, stats, ih);
                             } else if l.kind == Kind::Full {
-                                for (nid, a) in &got_nodes { if !l.cand.iter().any(|(_, x)| x == a) { l.cand.push((*nid, *a)); } }
+                                for (nid, a) in &got_nodes { if !(st.junk && junk::cut_off(a)) && !l.cand.iter().any(|(_, x)| x == a) { l.cand.push((*nid, *a)); } }
                                 l.cand.sort_by_key(|(i, _)| xor(i, &ih));
                                 l.cand.truncate(64);
                                 step(st, stats, ih);
@@ -1976,8 +1976,7 @@ async fn main() {
         out: hashlog::append(&out_path, hashlog::IH).expect("open out"),
         near, launch: launch_tx,
         ann_hi: VecDeque::new(), ann_out: VecDeque::new(), trap: None, ann_empty: args.get("--ann-empty", "0") == "1",
-        alpha: args.num("--alpha", "6"), lk_budget: args.num("--lk-budget", "10"),
-        refresh: (0..REFRESH_SECS.len()).map(|i| store::DiskFifo::open(&qdir.join(format!("refresh{i}")), MEM_REFRESH, store::Order::Fifo, ok_refresh)).collect(),
+        alpha: args.num("--alpha", "6"), lk_budget: args.num("--lk-budget", "10"),        refresh: (0..REFRESH_SECS.len()).map(|i| store::DiskFifo::open(&qdir.join(format!("refresh{i}")), MEM_REFRESH, store::Order::Fifo, ok_refresh)).collect(),
         relk: store::DiskFifo::open(&qdir.join("relookup"), MEM_REFRESH, store::Order::Fifo, |b| b.len() == 20),
         live: hashlog::append(&live_path, hashlog::LIVE).expect("open live"),
         rf_turn: false, rf_n: 0, rf_every: args.num::<u64>("--rf-every", "0"), rf_div: args.num::<u64>("--refresh-div", "1").max(1), lk_early: args.get("--lk-early", "1") == "1",
@@ -2100,7 +2099,7 @@ async fn main() {
                 e.st = S_DONE;
                 put(&mut s, &ih, e);
                 s.org.remove(&ih);
-                if let Some(c) = s.cls.remove(&ih) { if c >= CLS_AGAIN { s.again[(c - CLS_AGAIN) as usize].1 += 1; } s.yld[c.min(CLS_AGAIN) as usize][Y_META] += 1; s.arms[(ih[19] & 3) as usize][4] += 1; }
+                if let Some(c) = s.cls.remove(&ih) { if c >= CLS_AGAIN { s.again[(c - CLS_AGAIN) as usize].1 += 1; } s.yld[c.min(CLS_AGAIN) as usize][Y_META] += 1; if c <= 10 { s.arms[(ih[19] & 3) as usize][4] += 1; } }
             }
             stats.meta_ok.fetch_add(1, Relaxed);
             stats.files.fetch_add(m.files.len() as u64, Relaxed);
@@ -2450,8 +2449,8 @@ async fn main() {
                         let len = flen(&out_path);
                         if mem_min % 10 == 0 && len > out_mb << 20 { store::free_head(std::path::Path::new(&out_path), len - (out_mb << 20)); }
                         let (used, free) = heap_mb();
-                        eprintln!("mem: rss={} heap={used} free={free} track={} junk_ports={} junk_hosts={} | queue={} requery={} seen={} fn={} resp={} ids={} good={} pending={} gp_out={} timers={} dead={} good_tr={} shed={} trims={trims} longest_ms={trim_ms} full_hosts={}",
-                            rss_mb(), x.tr.bytes() >> 20, junk::bad_ports(), junk::bad_hosts(), x.queue.len(), x.requery.len(), x.seen.len(), x.fn_tried.len(), x.responded.len(), x.ids.len(), x.good.len(),
+                        eprintln!("mem: rss={} heap={used} free={free} track={} cut_nets={:?} junk_ports={} junk_hosts={} | queue={} requery={} seen={} fn={} resp={} ids={} good={} pending={} gp_out={} timers={} dead={} good_tr={} shed={} trims={trims} longest_ms={trim_ms} full_hosts={}",
+                            rss_mb(), x.tr.bytes() >> 20, junk::cut_nets(), junk::bad_ports(), junk::bad_hosts(), x.queue.len(), x.requery.len(), x.seen.len(), x.fn_tried.len(), x.responded.len(), x.ids.len(), x.good.len(),
                             x.pending.len(), x.gp_out.len(), x.timers.len(), ctx.dead.lock().unwrap().len(), ctx.good_tr.lock().unwrap().len(), stats.mem_shed.load(Relaxed), crowd::busy());
                     }
                     if x.bep51.len() > SEEN_CAP { x.bep51.clear(); }

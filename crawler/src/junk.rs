@@ -24,6 +24,27 @@ pub fn note(a: &SocketAddr, ok: bool) {
     if ok { p.1.fetch_add(1, Relaxed); }
 }
 
+/// Networks we have no way to: dials and connections by the first 12 and the first 16 bits of an IPv4 address. The three big
+/// Chinese carriers drop everything from the server's IPv4 address (2026-12: 6000 packets there in 20 s, 4 came back; the
+/// same peers answer another address, and theirs over IPv6 answer us). Such peers must not count as found.
+static NETS: LazyLock<Vec<(AtomicU32, AtomicU32)>> = LazyLock::new(|| (0..4096 + 65536).map(|_| Default::default()).collect());
+/// dials without a single connection: elsewhere one in seven connects
+const NET_MIN: [u32; 2] = [400, 150];
+
+fn nets(a: &SocketAddr) -> Option<[usize; 2]> { match a.ip() { IpAddr::V4(v) => Some([(u32::from(v) >> 20) as usize, 4096 + (u32::from(v) >> 16) as usize]), _ => None } }
+
+pub fn net_note(a: &SocketAddr, connected: bool) {
+    for i in nets(a).into_iter().flatten() {
+        NETS[i].0.fetch_add(1, Relaxed);
+        if connected { NETS[i].1.fetch_add(1, Relaxed); }
+    }
+}
+
+fn cut(i: usize) -> bool { NETS[i].1.load(Relaxed) == 0 && NETS[i].0.load(Relaxed) >= NET_MIN[(i >= 4096) as usize] }
+pub fn cut_off(a: &SocketAddr) -> bool { nets(a).is_some_and(|n| n.into_iter().any(cut)) }
+/// how many /12 and /16
+pub fn cut_nets() -> [usize; 2] { [(0..4096).filter(|i| cut(*i)).count(), (4096..NETS.len()).filter(|i| cut(*i)).count()] }
+
 pub fn bad_port(port: u16) -> bool {
     let p = &PORTS[port as usize];
     let n = p.0.load(Relaxed);
@@ -75,7 +96,7 @@ pub fn bad_host(a: &SocketAddr) -> bool {
 
 pub fn bad_hosts() -> usize { HOSTS.lock().unwrap().values().filter(|x| x.0 >= STRIKES).count() }
 
-fn bad(a: &SocketAddr) -> bool { bad_port(a.port()) || bad_host(a) }
+fn bad(a: &SocketAddr) -> bool { bad_port(a.port()) || cut_off(a) || bad_host(a) }
 
 /// /24 of an IPv4 address, /48 of an IPv6 one; None for local addresses (tests).
 fn subnet(a: &SocketAddr) -> Option<u64> {
@@ -123,6 +144,20 @@ pub fn order(peers: Vec<SocketAddr>) -> Vec<SocketAddr> {
 mod tests {
     use super::*;
     fn p(s: &str) -> SocketAddr { s.parse().unwrap() }
+
+    #[test]
+    fn networks_that_never_answer_do_not_count() {
+        let (a, b) = (p("49.79.1.1:1000"), p("49.80.1.1:1000"));
+        for _ in 0..NET_MIN[1] { net_note(&a, false); net_note(&b, false); }
+        // the /16 is known by now; the other one connected once
+        net_note(&b, true);
+        assert!(cut_off(&a) && !cut_off(&b) && !cut_off(&p("49.78.1.1:1")) && useful(&[a, b]) == 1);
+        // one connection brings it back
+        net_note(&a, true);
+        assert!(!cut_off(&a));
+        for _ in 0..NET_MIN[0] { net_note(&p("36.150.1.1:1"), false); }
+        assert!(cut_off(&p("36.151.9.9:1")) && !cut_off(&p("36.160.1.1:1")));
+    }
 
     #[test]
     fn hosts_that_hang_up_go() {

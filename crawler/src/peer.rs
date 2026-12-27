@@ -306,6 +306,7 @@ async fn attempt(ctx: Arc<Ctx>, ih: [u8; 20], a: SocketAddr, deadline: Instant, 
     let t0 = Instant::now();
     let Ok(d) = dial(&ctx, um, a, deadline, prepaid).await else { return (a, None, none(), false) };
     let t_conn = t0.elapsed().as_millis();
+    crate::junk::net_note(&a, d.is_some());
     let Some((s, tr)) = d else {
         st.conn_fail.fetch_add(1, Relaxed);
         ctx.mark_dead(a);

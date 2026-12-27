@@ -1259,8 +1259,18 @@ const ANN_QUEUE_CAP: usize = 300;
 
 /// Trap: queue announce_peer to the nodes that gave us a token for ih. A swarm with peers has
 /// seeders that will see us: 3 closest nodes, high priority. A swarm without peers: 1 node, low.
-fn trap_announce(st: &mut State, ih: [u8; 20], tokens: &[(SocketAddr, Vec<u8>)], peered: bool) {
+fn trap_announce(st: &mut State, ih: [u8; 20], l: &Lookup, tries: u8) {
     let Some(t) = st.trap.clone() else { return };
+    let (tokens, peered) = (&l.tokens, !l.peers.is_empty());
+    if t.v6_only {
+        // exp/22: torrents that dialing did not get, with IPv6 peers: 15 % came through peers that dialed us, 0.1 % without
+        if tries == 0 || st.ann_hi.len() >= ANN_QUEUE_CAP || !l.peers.iter().any(|p| p.is_ipv6()) { return; }
+        let c = v6_nearest(&ih, tokens, &l.resp);
+        if c.is_empty() { return; }
+        t.add(ih);
+        for (a, tok) in c { st.ann_hi.push_back((ih, a, tok)); }
+        return;
+    }
     // a swarm with no peers rarely has anyone with metadata to dial us; its announces mostly
     // bring other crawlers, i.e. inbound SYNs that count against the hoster's flood limit
     if !peered && !st.ann_empty { return; }
@@ -1268,6 +1278,14 @@ fn trap_announce(st: &mut State, ih: [u8; 20], tokens: &[(SocketAddr, Vec<u8>)],
     if tokens.is_empty() || q.len() >= ANN_QUEUE_CAP { return; }
     t.add(ih);
     for (a, tok) in tokens.iter().take(if peered { 3 } else { 1 }) { q.push_back((ih, *a, tok.clone())); }
+}
+
+/// Where to announce in the IPv6 DHT: the two nodes nearest to the hash, others are rarely asked about it.
+fn v6_nearest(ih: &[u8; 20], tokens: &[(SocketAddr, Vec<u8>)], resp: &[([u8; 20], SocketAddr)]) -> Vec<(SocketAddr, Vec<u8>)> {
+    let mut c: Vec<_> = tokens.iter().filter(|t| t.0.is_ipv6())
+        .filter_map(|t| Some((xor(&resp.iter().find(|r| r.1 == t.0)?.0, ih), t))).collect();
+    c.sort_by_key(|x| x.0);
+    c.into_iter().take(2).map(|x| x.1.clone()).collect()
 }
 
 /// Starts a full lookup: the sampling node (if any) right away, then the closest IDs we know.
@@ -1409,7 +1427,7 @@ fn finish(st: &mut State, stats: &Stats, ih: [u8; 20]) {
         for (_, a) in &l.resp { if !keep.contains(a) { keep.push(*a); } }
         schedule_refresh(st, stats, &ih, &mut e, np, l.t_full, &keep);
     } else {
-        trap_announce(st, ih, &l.tokens, np > 0);
+        trap_announce(st, ih, &l, e.tries);
         if np == 0 {
             if e.st == S_LOOKUP { fail(st, stats, ih); return; }
             if l.relk {
@@ -1522,7 +1540,7 @@ fn handle(st: &mut State, stats: &Stats, id: &[u8; 20], from: SocketAddr, msg: &
                         let token = r.get(b"token").and_then(|x| x.bytes()).filter(|t| !t.is_empty() && t.len() <= 64).map(|t| t.to_vec());
                         let mode = lk_mode(st, &ih);
                         if let Some(l) = st.lookups.get_mut(&ih) {
-                            if let Some(tok) = token { if l.tokens.len() < 8 { l.tokens.push((from, tok)); } }
+                            if let Some(tok) = token { if l.tokens.len() < 32 { l.tokens.push((from, tok)); } }
                             l.infl.retain(|(a, _)| *a != from);
                             if let Some(nid) = rid { if l.resp.len() < 64 { l.resp.push((nid, from)); } }
                             if !peers.is_empty() {
@@ -1694,7 +1712,7 @@ async fn trap_probe(a: Args) {
     if !a.get("--list", "").is_empty() { return trap_list(a).await; }
     let ih = unhex(&a.get("--ih", "")).expect("--ih HEX");
     let ctx = make_ctx(&a, true).await;
-    let t = trap::Trap::new(a.num("--trap-port", "0"), 1000);
+    let t = trap::Trap::new(a.num("--trap-port", "0"), 1000, false);
     t.add(ih);
     let (tx, mut rx) = mpsc::unbounded_channel();
     tokio::spawn(trap::run(t.clone(), ctx.utp.clone(), V6.load(Relaxed), 16, ctx.peer_id, Arc::new(trap_opts(&a)), Arc::new(|_: &[u8; 20]| false), tx));
@@ -1711,7 +1729,7 @@ async fn trap_probe(a: Args) {
 /// more than --in-stop connections/s come in over half a minute.
 async fn trap_list(a: Args) {
     let ctx = make_ctx(&a, true).await;
-    let t = trap::Trap::new(a.num("--trap-port", "0"), 100_000);
+    let t = trap::Trap::new(a.num("--trap-port", "0"), 100_000, a.get("--trap-v6", "0") == "1");
     for l in std::fs::read_to_string(a.get("--list", "")).expect("--list FILE").lines() { if let Some(h) = unhex(l.trim()) { t.add(h); } }
     let (tx, mut rx) = mpsc::unbounded_channel();
     // hash -> (handshakes, fetched)
@@ -2204,7 +2222,7 @@ async fn main() {
         });
     }
     let trap = if trap_port > 0 {
-        let t = trap::Trap::new(trap_port, args.num("--trap-cap", "300000"));
+        let t = trap::Trap::new(trap_port, args.num("--trap-cap", "300000"), args.get("--trap-v6", "0") == "1");
         st.lock().unwrap().trap = Some(t.clone());
         let (tx, mut rx) = mpsc::unbounded_channel::<([u8; 20], Vec<u8>)>();
         let d = st.clone();
@@ -2819,6 +2837,17 @@ mod mix_tests {
         // and changes its mind when the disk queue gets to worse parts
         run(&mut f, 25, 5);
         assert_eq!(f.disk(), 0.1);
+    }
+
+    #[test]
+    fn announces_go_to_the_nearest_ipv6_nodes() {
+        let n = |b: u8, s: &str| ([b; 20], s.parse::<SocketAddr>().unwrap());
+        let resp = [n(9, "[2a00::1]:1"), n(1, "1.2.3.4:1"), n(3, "[2a00::2]:1"), n(2, "[2a00::3]:1"), n(1, "[2a00::4]:1")];
+        // the nearest one gave no token
+        let tok: Vec<_> = resp[..4].iter().map(|r| (r.1, vec![r.0[0]])).collect();
+        let got: Vec<u8> = v6_nearest(&[0; 20], &tok, &resp).iter().map(|x| x.1[0]).collect();
+        assert_eq!(got, [2, 3]);
+        assert!(v6_nearest(&[0; 20], &tok[1..2], &resp).is_empty());
     }
 
     #[test]

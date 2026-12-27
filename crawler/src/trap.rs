@@ -48,6 +48,8 @@ pub struct Trap {
     /// HASH('req2', ih) -> ih, for every infohash we announced (oldest evicted past cap)
     req2: Mutex<(HashMap<[u8; 20], [u8; 20]>, VecDeque<[u8; 20]>)>,
     cap: usize,
+    /// no IPv4 listener: announced in the IPv6 DHT only
+    pub v6_only: bool,
     pub stats: TrapStats,
 }
 
@@ -59,8 +61,8 @@ fn req2(ih: &[u8; 20]) -> [u8; 20] {
 }
 
 impl Trap {
-    pub fn new(port: u16, cap: usize) -> Arc<Trap> {
-        Arc::new(Trap { port, req2: Mutex::new((HashMap::new(), VecDeque::new())), cap, stats: TrapStats::default() })
+    pub fn new(port: u16, cap: usize, v6_only: bool) -> Arc<Trap> {
+        Arc::new(Trap { port, req2: Mutex::new((HashMap::new(), VecDeque::new())), cap, v6_only, stats: TrapStats::default() })
     }
 
     /// Registers an infohash we are about to announce.
@@ -132,7 +134,7 @@ pub async fn run(trap: Arc<Trap>, utp: Option<Arc<crate::utp::Utp>>, v6: bool, c
     let per_ip: Arc<Mutex<HashMap<IpAddr, (u32, u32)>>> = Arc::new(Mutex::new(HashMap::new()));
     let mut window = Instant::now();
     let (tx, mut rx) = mpsc::channel::<(SocketAddr, Box<dyn Io>, bool)>(64);
-    let mut binds = vec![SocketAddr::from(([0, 0, 0, 0], trap.port))];
+    let mut binds = if trap.v6_only { vec![] } else { vec![SocketAddr::from(([0, 0, 0, 0], trap.port))] };
     if v6 { binds.push(SocketAddr::from(([0u16; 8], trap.port))); }
     for b in binds {
         let sock = if b.is_ipv6() { tokio::net::TcpSocket::new_v6() } else { tokio::net::TcpSocket::new_v4() };

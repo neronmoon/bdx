@@ -244,8 +244,7 @@ pub async fn session_after<S: Io>(mut s: S, ih: [u8; 20], reserved: [u8; 8], dea
             }
             if !pieces.is_empty() && pieces.iter().all(|p| p.is_some()) {
                 let data: Vec<u8> = std::mem::take(&mut pieces).into_iter().flatten().flatten().collect();
-                let h: [u8; 20] = Sha1::digest(&data).into();
-                if data.len() != size || h != ih { g.fail = Some(Fail::Bad); return g; }
+                if data.len() != size || !hash_ok(&data, &ih) { g.fail = Some(Fail::Bad); return g; }
                 g.info = Some(data);
                 if hp_tx.is_none() || o.rescue.is_some() || their_hp == 0 || o.hp_targets == 0 { return g; }
                 linger_until = Some(Instant::now() + o.hp_wait);
@@ -313,6 +312,11 @@ fn walk(n: &B, pre: &str, out: &mut Vec<(String, i64)>, roots: &mut Vec<(String,
             }
         }
     }
+}
+
+/// Is it the info of this hash? In the DHT and at trackers a v2 torrent goes by the first 20 bytes of its SHA-256 (BEP 52).
+pub fn hash_ok(info: &[u8], ih: &[u8; 20]) -> bool {
+    Sha1::digest(info)[..] == ih[..] || sha2::Sha256::digest(info)[..20] == ih[..]
 }
 
 pub fn parse(info: &[u8]) -> Option<Meta> {

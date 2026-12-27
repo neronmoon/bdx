@@ -23,6 +23,23 @@ pub fn unhex<const N: usize>(s: &str) -> Option<[u8; N]> {
     Some(o)
 }
 fn sha1(b: &[u8]) -> [u8; 20] { use sha1::Digest; sha1::Sha1::digest(b).into() }
+
+/// The hash the info goes by: SHA-1, for a v2-only torrent (no "pieces") the first 20 bytes of SHA-256.
+fn infohash(info: &[u8]) -> [u8; 20] {
+    match crate::bencode::decode(info) {
+        Some(d) if d.get(b"meta version").and_then(|x| x.int()) == Some(2) && d.get(b"pieces").is_none() => { use sha2::Digest; sha2::Sha256::digest(info)[..20].try_into().unwrap() }
+        _ => sha1(info),
+    }
+}
+
+#[test]
+fn a_v2_torrent_goes_by_sha256() {
+    let (v1, v2, both) = (&b"d6:lengthi1e4:name1:a6:pieces0:e"[..], &b"d9:file treede12:meta versioni2e4:name1:ae"[..], &b"d9:file treede12:meta versioni2e4:name1:a6:pieces0:e"[..]);
+    assert_eq!(infohash(v1), sha1(v1));
+    assert_eq!(infohash(both), sha1(both));
+    assert_ne!(infohash(v2), sha1(v2));
+    for x in [v1, v2, both] { assert!(crate::meta::hash_ok(x, &infohash(x))); assert!(!crate::meta::hash_ok(x, &[7; 20])); }
+}
 fn b64() -> base64::engine::GeneralPurpose { base64::engine::general_purpose::STANDARD }
 fn gzip(b: &[u8]) -> Vec<u8> { let mut e = flate2::write::GzEncoder::new(vec![], flate2::Compression::new(6)); e.write_all(b).unwrap(); e.finish().unwrap() }
 fn gunzip(b: &[u8], max: usize) -> Option<Vec<u8>> {
@@ -305,7 +322,7 @@ fn read_batch(key: String, by: String, body: &[u8]) -> Batch1 {
         let Ok(r) = serde_json::from_slice::<Value>(l) else { b.bad += 1; continue };
         let Some(info) = r["info"].as_str().and_then(|s| b64().decode(s).ok()) else { b.bad += 1; continue };
         // the infohash is computed here, never taken from the record
-        let ih = sha1(&info);
+        let ih = infohash(&info);
         let pa: Vec<String> = r["pa"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).filter(|s| s.parse::<std::net::SocketAddr>().is_ok()).map(String::from).collect()).unwrap_or_default();
         match meta_line(&ih, &info, r["via"].as_str().unwrap_or("push"), r["np"].as_u64().unwrap_or(0), &pa, r["t"].as_u64().unwrap_or(now()).min(now())) {
             Some(line) => b.fresh.push((ih, line)),

@@ -874,7 +874,7 @@ async fn peers_of(trk: &[Arc<tracker::Tracker>], ih: [u8; 20]) -> Vec<SocketAddr
 async fn sift(j: Arc<lists::Judge>, t: Arc<tracker::Tracker>, all: Arc<Vec<Arc<tracker::Tracker>>>, st: Arc<Mutex<State>>, stats: Arc<Stats>, rate: f64, from_tracker: String) {
     let mut tick = tokio::time::interval(Duration::from_secs_f64(1.0 / rate));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let busy = Arc::new(Semaphore::new(48));
+    let busy = Arc::new(Semaphore::new(96));
     loop {
         tick.tick().await;
         // gone for now: takes no hashes and holds no slot, the other trackers go on with the queue
@@ -898,7 +898,7 @@ async fn sift(j: Arc<lists::Judge>, t: Arc<tracker::Tracker>, all: Arc<Vec<Arc<t
             let t1 = Instant::now();
             let _permit = permit;
             let mut seeded = vec![];
-            let spare = stats.meta_started.load(Relaxed).saturating_sub(stats.meta_done.load(Relaxed)) < AGAIN_BELOW;
+            let jobs = stats.meta_started.load(Relaxed).saturating_sub(stats.meta_done.load(Relaxed));
             {
                 let mut s = st.lock().unwrap();
                 match r {
@@ -906,7 +906,7 @@ async fn sift(j: Arc<lists::Judge>, t: Arc<tracker::Tracker>, all: Arc<Vec<Arc<t
                         // only leechers: about 1 % give metadata at a try, but most of what is still missing is there (exp/18);
                         // a hash that failed before is tried again only with connections to spare
                         let first_time = i < first && ent(&s, &ih).is_some_and(|e| e.tries == 0);
-                        if seeds > 0 || leech > 0 && mode != "0" && (first_time || spare) {
+                        if seeds > 0 || leech > 0 && mode != "0" && (first_time || jobs < AGAIN_BELOW[(leech > 1) as usize]) {
                             let k = if seeds > 0 { 11 } else if first_time { 12 } else { again_class(leech, ent(&s, &ih).map_or(0, |e| e.tries)) };
                             seeded.push((ih, o, k));
                         }
@@ -1182,7 +1182,9 @@ fn fail(st: &mut State, stats: &Stats, ih: [u8; 20]) {
     }
     // a tracker sees seeders: the peers it names differ from time to time, and every new try gets a quarter of these (exp/13)
     let seeded = st.cls.get(&ih).is_some_and(|c| matches!(c, 10 | 11 | 13));
-    let lvl = if seeded { 1 } else { (e.tries as usize).min(RETRY_SECS.len() - 1) };
+    // two leechers and more: 1 % of the tries, however many failed before; a day is too long
+    let some = st.cls.get(&ih).is_some_and(|c| *c >= CLS_AGAIN + 4);
+    let lvl = if seeded { 1 } else { (e.tries as usize).min(if some { 2 } else { RETRY_SECS.len() - 1 }) };
     e.tries = e.tries.saturating_add(1);
     e.st = S_RETRY;
     let mut v = (now_s() + RETRY_SECS[lvl]).to_le_bytes().to_vec();
@@ -1234,7 +1236,8 @@ fn again_class(leech: u32, tries: u8) -> u8 {
     CLS_AGAIN + 4 * l + t
 }
 /// jobs in flight, below which hashes with leechers only are tried again
-const AGAIN_BELOW: u64 = 1500;
+/// (a single one: 0.4 % of the tries give metadata, more of them: 1 %, 2026-12-27)
+const AGAIN_BELOW: [u64; 2] = [1000, 2000];
 const CLASSES: usize = 17;
 const CLASS_NAMES: [&str; CLASSES] = ["new", "retry", "wanted", "relook", "hot1", "hot2", "hot4", "hot-retry", "hot-early", "retry-node", "trk-dht", "trk-peers", "trk-leech", "rutracker", "lists", "idle", "leech-again"];
 /// columns of State::yld

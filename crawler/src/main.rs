@@ -2527,8 +2527,8 @@ async fn main() {
                         let len = flen(&out_path);
                         if mem_min % 10 == 0 && len > out_mb << 20 { store::free_head(std::path::Path::new(&out_path), len - (out_mb << 20)); }
                         let (used, free) = heap_mb();
-                        eprintln!("mem: rss={} heap={used} free={free} track={} cut_nets={:?} junk_ports={} junk_hosts={} | queue={} requery={} seen={} fn={} resp={} ids={} good={} pending={} gp_out={} timers={} dead={} good_tr={} shed={} trims={trims} longest_ms={trim_ms} full_hosts={}",
-                            rss_mb(), x.tr.bytes() >> 20, junk::cut_nets(), junk::bad_ports(), junk::bad_hosts(), x.queue.len(), x.requery.len(), x.seen.len(), x.fn_tried.len(), x.responded.len(), x.ids.len(), x.good.len(),
+                        eprintln!("mem: rss={} heap={used} free={free} track={} cut_nets={:?} junk_ports={} | queue={} requery={} seen={} fn={} resp={} ids={} good={} pending={} gp_out={} timers={} dead={} good_tr={} shed={} trims={trims} longest_ms={trim_ms} full_hosts={}",
+                            rss_mb(), x.tr.bytes() >> 20, junk::cut_nets(), junk::bad_ports(), x.queue.len(), x.requery.len(), x.seen.len(), x.fn_tried.len(), x.responded.len(), x.ids.len(), x.good.len(),
                             x.pending.len(), x.gp_out.len(), x.timers.len(), ctx.dead.lock().unwrap().len(), ctx.good_tr.lock().unwrap().len(), stats.mem_shed.load(Relaxed), crowd::busy());
                     }
                     if x.bep51.len() > SEEN_CAP { x.bep51.clear(); }

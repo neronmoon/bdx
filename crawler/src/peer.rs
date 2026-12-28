@@ -364,7 +364,7 @@ async fn attempt(ctx: Arc<Ctx>, ih: [u8; 20], a: SocketAddr, deadline: Instant, 
         _ => crate::tried::SILENT,
     });
     if g.info.is_none() { match g.fail { Some(Fail::NoExt) => ctx.net(&ih, 7), Some(Fail::NoMeta) => ctx.net(&ih, 8), Some(Fail::Reject) => ctx.net(&ih, 9), Some(Fail::Timeout) => ctx.net(&ih, 11 + 2 * g.asked as usize + !g.closed as usize), Some(Fail::Bad) => ctx.net(&ih, 10), _ => {} } }
-    if ctx.junk { crate::junk::host_note(&a, g.info.is_some(), if used_mse { false } else { hung_up || g.closed && !g.asked }, &client); }
+    if ctx.junk { crate::junk::client_note(g.info.is_some(), if used_mse { false } else { hung_up || g.closed && !g.asked }, &client); }
     match g.fail {
         Some(Fail::Handshake) => st.f_handshake.fetch_add(1, Relaxed),
         Some(Fail::NoExt) => st.f_noext.fetch_add(1, Relaxed),

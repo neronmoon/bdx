@@ -1257,6 +1257,15 @@ const T_FINAL: u8 = 1;
 /// short: tokens are only good for some minutes
 const ANN_QUEUE_CAP: usize = 300;
 
+/// Announces per second for the next 10 s, from the incoming connections per second of the last 10 s: grows slowly,
+/// halves above the limit, down to none at all. `stop`: the no-announce file is there (the watchdog puts it after an outage).
+fn ann_next(cur: u64, rate: f64, in_max: f64, ann_max: u64, stop: bool) -> u64 {
+    if stop { return 0; }
+    let c = cur as f64;
+    let next = if rate > in_max { c * 0.5 } else if rate < in_max * 0.7 { c * 1.1 + 2.0 } else { c };
+    (next as u64).min(ann_max)
+}
+
 /// Trap: queue announce_peer to the nodes that gave us a token for ih. A swarm with peers has
 /// seeders that will see us: 3 closest nodes, high priority. A swarm without peers: 1 node, low.
 fn trap_announce(st: &mut State, ih: [u8; 20], l: &Lookup, tries: u8) {
@@ -2063,7 +2072,8 @@ async fn main() {
     }
     let meta_out = Arc::new(Mutex::new(BufWriter::new(OpenOptions::new().create(true).append(true).open(&meta_path).expect("open meta"))));
     let stats = Arc::new(Stats::default());
-    stats.ann_rate.store(ann_max.min(20), Relaxed);
+    let ann_stop = std::path::Path::new(&out_path).with_file_name("no-announce");
+    stats.ann_rate.store(ann_next(0, 0.0, in_max, ann_max, ann_stop.exists()), Relaxed);
     let sem = Arc::new(Semaphore::new(meta_conc));
     // A clean stop leaves the map in <queue-dir>/state.snap, tagged with the log sizes and the time of the last full pass.
     // It is used once: after a crash, a change of the logs, or a day without a full pass everything is read again.
@@ -2431,9 +2441,7 @@ async fn main() {
                     let inb = t.stats.in_tcp.load(Relaxed) + t.stats.in_utp.load(Relaxed);
                     let rate = (inb - last_in) as f64 / 10.0;
                     last_in = inb;
-                    let cur = stats.ann_rate.load(Relaxed) as f64;
-                    let next = if rate > in_max { cur * 0.5 } else if rate < in_max * 0.7 { cur * 1.1 + 2.0 } else { cur };
-                    stats.ann_rate.store((next as u64).clamp(2, ann_max), Relaxed);
+                    stats.ann_rate.store(ann_next(stats.ann_rate.load(Relaxed), rate, in_max, ann_max, ann_stop.exists()), Relaxed);
                     stats.in_rate_max.fetch_max(rate as u64, Relaxed);
                 }
                 let (s, r, i, g, m) = (stats.sent.load(Relaxed), stats.resp.load(Relaxed), stats.new_ih.load(Relaxed),
@@ -2837,6 +2845,17 @@ mod mix_tests {
         // and changes its mind when the disk queue gets to worse parts
         run(&mut f, 25, 5);
         assert_eq!(f.disk(), 0.1);
+    }
+
+    #[test]
+    fn announces_stop_when_too_many_come() {
+        assert_eq!(ann_next(0, 0.0, 20.0, 10, false), 2);
+        assert_eq!(ann_next(10, 5.0, 20.0, 10, false), 10);
+        assert_eq!(ann_next(10, 16.0, 20.0, 10, false), 10);
+        let mut c = 10;
+        for _ in 0..4 { c = ann_next(c, 21.0, 20.0, 10, false); }
+        assert_eq!(c, 0);
+        assert_eq!(ann_next(10, 0.0, 20.0, 10, true), 0);
     }
 
     #[test]

@@ -5,6 +5,7 @@ use bdx_index::bencode::B;
 use bdx_index::build::{self, group_words, FileRef, Source, Tor};
 use bdx_index::codec::{crc, peers_byte, peers_of, SECTOR, SLOTS};
 use bdx_index::search::{sector, Disk, FileRec, Files, Found, Group, Hit, Meta, Query, Search, F};
+use bdx_index::text;
 use bdx_net::proto::PARTS;
 use bdx_net::Seg;
 use sha2::{Digest, Sha256};
@@ -92,7 +93,10 @@ type Dead = HashMap<u32, HashSet<Ih>>;
 
 fn is_dead(d: &Dead, l: &Layer, ih: &Ih) -> bool { d.get(&l.id).is_some_and(|d| d.contains(ih)) }
 
-pub struct Store { dir: PathBuf, state: RwLock<State>, log: Mutex<std::fs::File>, building: Mutex<()>,
+type Words = Arc<Vec<(Box<str>, u32)>>;
+
+pub struct Store { dir: PathBuf, /// Words of the largest layer, read when they are first asked for.
+    known: Mutex<Option<(u32, Words)>>, state: RwLock<State>, log: Mutex<std::fs::File>, building: Mutex<()>,
     /// The stretch of our segment that is complete, when it is not all of it.
     ready: Mutex<Option<Seg>>,
     /// Hears about every new torrent.
@@ -200,7 +204,7 @@ impl Store {
         let log = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
         // half a line at the end: it was being written when we were killed
         if at < old.len() { log.set_len(at as u64)?; }
-        Ok(Store { dir: dir.into(), state: RwLock::new(s), log: Mutex::new(log), building: Mutex::new(()), ready: Mutex::new(ready), tell: Default::default() })
+        Ok(Store { dir: dir.into(), known: Default::default(), state: RwLock::new(s), log: Mutex::new(log), building: Mutex::new(()), ready: Mutex::new(ready), tell: Default::default() })
     }
 
     fn write(&self, b: &B) -> Result<()> {
@@ -334,6 +338,30 @@ impl Store {
     pub fn near(&self, words: &[&str]) -> Result<Vec<Vec<bdx_index::vary::Near>>> {
         let Some(l) = self.state.read().unwrap().layers.iter().max_by_key(|l| l.keys.len()).cloned() else { return Ok(vec![vec![]; words.len()]) };
         Search::new(&l.disk, &l.meta).near(words)
+    }
+
+    /// Ways to finish the last word of a text, the likeliest first. Everything is here: nobody hears what is being typed.
+    pub fn finish(&self, text: &str, limit: usize) -> Result<Vec<String>> {
+        let (before, start) = match text.rfind(char::is_whitespace) { Some(i) => (&text[..i], text[i..].trim_start()), None => ("", text) };
+        let Some(start) = text::words_of(start, 1).pop().filter(|s| !s.is_empty()) else { return Ok(vec![]) };
+        let (big, fresh) = { let s = self.state.read().unwrap(); (s.layers.iter().max_by_key(|l| l.keys.len()).cloned(), s.fresh.values().cloned().collect::<Vec<_>>()) };
+        let mut n: HashMap<String, (u32, u64)> = HashMap::new();
+        let mut add = |name: &str, first: bool, by: u64| for w in text::words(name) { if w.starts_with(&start) && w != start { let e = n.entry(w).or_default(); if first { e.0 += 1 } e.1 += by; } };
+        for f in &fresh { add(&f.tor.group().name, false, 1); }
+        // words that stand together with those before come first
+        let q = Query::parse(before);
+        if !q.terms.is_empty() { for h in self.find(&q, Seg { from: 0, len: 65536 }, 300)?.hits { add(&h.name, true, 1); for f in h.files.iter().take(3) { add(&f.path, false, 1); } } }
+        if let Some(l) = big {
+            let mut k = self.known.lock().unwrap();
+            if k.as_ref().is_none_or(|k| k.0 != l.id) { *k = Some((l.id, Arc::new(Search::new(&l.disk, &l.meta).vocabulary()?))); }
+            let v = k.as_ref().unwrap().1.clone();
+            drop(k);
+            for (w, c) in v[v.partition_point(|x| *x.0 < *start)..].iter().take_while(|x| x.0.starts_with(&start)) { if **w != start { n.entry(w.to_string()).or_default().1 += *c as u64; } }
+        }
+        let mut v: Vec<(String, (u32, u64))> = n.into_iter().filter(|x| !bdx_index::banned::word(&x.0)).collect();
+        v.sort_by(|a, b| (b.1, &a.0).cmp(&(a.1, &b.0)));
+        let sep = if before.is_empty() { "" } else { " " };
+        Ok(v.into_iter().map(|x| format!("{before}{sep}{}", x.0)).filter(|t| !bdx_index::banned::name(t)).take(limit).collect())
     }
 
     /// Words a mistyped one may stand for.

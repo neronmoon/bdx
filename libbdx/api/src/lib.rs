@@ -176,6 +176,15 @@ impl Api {
                 if p["announce"].as_bool() == Some(true) { http::announce(at, &token)?; }
                 json!({ "address": format!("http://{at}"), "token": token })
             }
+            // the last word finished, from what this node keeps: nothing typed leaves the computer
+            "suggest" => {
+                let (store, text, limit) = (n.store.clone(), s(p, "text")?.to_string(), limit.min(20));
+                json!({ "texts": tokio::task::spawn_blocking(move || -> Result<_> {
+                    let v = store.finish(&text, limit)?;
+                    // the other keyboard layout
+                    if v.is_empty() { store.finish(&bdx_index::vary::other_layout(&text), limit) } else { Ok(v) }
+                }).await?? })
+            }
             // everywhere this very file is: its size is a word of the index, from 1 MB on
             "same" => {
                 let size = p["size"].as_u64().filter(|s| *s >= 1 << 20).context("a size from 1 MB on")?;

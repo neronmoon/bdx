@@ -108,6 +108,8 @@ def checks(n):
     refused(n.call, "search", where=[["season", "is", 1]])
     assert r["hits"][0]["fields"]["title"] == "Big Buck Bunny", r
     assert [h["ih"] for h in n.call("same", size=700000000)["hits"]] == [ih]
+    assert n.call("suggest", text="big bu")["texts"] == ["big buck", "big bunny"], n.call("suggest", text="big bu")
+    assert n.call("suggest", text="ujh")["texts"] == [] and n.call("suggest", text="ufh")["texts"] == ["гарри"], n.call("suggest", text="ufh")
     r = n.call("configure", upload=50000, battery=True)
     assert r["upload"] == 50000 and r["resting"] and not n.call("configure", battery=False)["resting"], r
     refused(n.call, "configure", port=5)

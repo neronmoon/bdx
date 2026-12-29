@@ -466,6 +466,24 @@ impl<'a> Search<'a> {
         Ok(())
     }
 
+    /// Every word that people type, with how many groups have it; in order.
+    pub fn vocabulary(&mut self) -> Result<Vec<(Box<str>, u32)>> {
+        let mut all: Vec<(Box<str>, u32)> = vec![];
+        for from in (0..self.meta.hint_pages).step_by(512) {
+            let n = (self.meta.hint_pages - from).min(512);
+            for b in self.read(&(from..from + n).map(|p| (F::Hint, p as u64 * PAGE as u64, PAGE)).collect::<Vec<_>>())? {
+                let (raw, _) = page(&b, true)?;
+                let mut c = Cur(&raw);
+                while !c.0.is_empty() { let w: Box<str> = String::from_utf8_lossy(c.str()?).into(); all.push((w, peers_of(c.u8()?))); }
+            }
+            // each word is there once for every letter it has
+            if all.len() > 1 << 20 { all.sort_unstable(); all.dedup_by(|a, b| a.0 == b.0); }
+        }
+        all.sort_unstable();
+        all.dedup_by(|a, b| a.0 == b.0);
+        Ok(all)
+    }
+
     /// Words that a mistyped one may stand for, the likeliest first, with how many groups have them.
     pub fn hints(&mut self, words: &[&str]) -> Result<Vec<Vec<(String, u32)>>> { Ok(self.near(words)?.into_iter().map(|v| v.into_iter().filter(|n| n.2 > 0).map(|n| (n.0, n.1)).collect()).collect()) }
 

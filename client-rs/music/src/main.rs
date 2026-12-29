@@ -9,6 +9,8 @@
 //! Downloaded files stay in ~/.cache/bdx/music.
 
 mod copies;
+#[path = "../../bdx/src/line.rs"]
+mod line;
 mod mpv;
 mod quality;
 mod video;
@@ -68,7 +70,7 @@ struct App {
     msg: String,
     query: String,
     editing: bool,
-    edit: String,
+    edit: line::Input,
     searching: bool,
     files: Vec<Version>,
     mode: usize,
@@ -442,9 +444,9 @@ impl App {
         let (vs, va) = if self.kind == Kind::Video { ("видео", "раздачи") } else { ("песни", "альбомы") };
         hl.push(Span::raw(format!(" вид (Tab): {}", if self.view == View::Songs { vs } else { va })));
         f.render_widget(Paragraph::new(Line::from(hl)).style(Style::default().bg(Color::DarkGray)), head);
-        let sb = if self.editing { format!("{}█", self.edit) } else { self.query.clone() };
-        f.render_widget(Paragraph::new(Line::from(vec![Span::styled(" поиск: ", Style::default().add_modifier(Modifier::BOLD)),
-            Span::styled(sb, if self.editing { Style::default().add_modifier(Modifier::UNDERLINED) } else { Style::default() })])), search);
+        let mut sb = if self.editing { self.edit.view((search.width as usize).saturating_sub(8)) } else { Line::from(self.query.clone()) };
+        sb.spans.insert(0, Span::styled(" поиск: ", Style::default().add_modifier(Modifier::BOLD)));
+        f.render_widget(Paragraph::new(sb), search);
         f.render_widget(Paragraph::new(format!(" {}{}", if self.searching { "⏳ " } else { "" }, self.msg)).style(Style::default().fg(Color::Gray)), msg);
         let sel = Style::default().bg(Color::Cyan).fg(Color::Black).add_modifier(Modifier::BOLD);
         if let Some((s, ts)) = self.versions.as_mut() {
@@ -503,12 +505,9 @@ impl App {
         if mods.contains(KeyModifiers::CONTROL) && code == KeyCode::Char('c') { return false; }
         if self.editing {
             match code {
-                KeyCode::Enter => { self.editing = false; let q = self.edit.trim().to_string(); if !q.is_empty() { self.search(q); } }
-                KeyCode::Esc => { self.editing = false; self.edit = self.query.clone(); }
-                KeyCode::Backspace => { self.edit.pop(); }
-                KeyCode::Char('u') if mods.contains(KeyModifiers::CONTROL) => self.edit.clear(),
-                KeyCode::Char(c) => self.edit.push(c),
-                _ => {}
+                KeyCode::Enter => { self.editing = false; let q = self.edit.text(); if !q.is_empty() { self.search(q); } }
+                KeyCode::Esc => self.editing = false,
+                _ => self.edit.key(code, mods),
             }
             return true;
         }
@@ -517,7 +516,7 @@ impl App {
         let ts: &mut TableState = match self.versions.as_mut() { Some((_, ts)) => ts, None => &mut self.table };
         match code {
             KeyCode::Char('x') => return false,
-            KeyCode::Char('/') | KeyCode::Char('i') => { self.editing = true; self.edit.clear(); }
+            KeyCode::Char('/') | KeyCode::Char('i') => { self.editing = true; self.edit.open(&self.query); }
             KeyCode::Down | KeyCode::Char('j') => mv(ts, 1),
             KeyCode::Up | KeyCode::Char('k') => mv(ts, -1),
             KeyCode::PageDown => mv(ts, 10),
@@ -579,7 +578,8 @@ fn main() -> std::io::Result<()> {
         std::thread::spawn(move || {
             let base = std::env::var("BDX_INDEX").unwrap_or_else(|_| "https://bdx.balc.one/live".into());
             match bdx_search::Index::open(&base) {
-                Ok(i) => {
+                Ok(mut i) => {
+                    i.films = kind == Kind::Video;
                     let mf = i.manifest();
                     let d = format!("{:.2} млн файлов в {} раздачах", mf["ndocs"].as_f64().unwrap_or(0.0) / 1e6, mf["ntorrents"].as_u64().unwrap_or(0));
                     let _ = tx.send(Ev::Index(Arc::new(i), d));
@@ -590,7 +590,7 @@ fn main() -> std::io::Result<()> {
     }
     let now = Instant::now();
     let mut app = App { kind, last_pos: 0.0, stopped: false, slow_since: None, slow_said: false, rt: rt.handle().clone(), bt, port, mpv, ends, tx, idx: None, msg: "загружаю индекс…".into(), query: query.clone(),
-        editing: query.is_empty(), edit: String::new(), searching: false, files: vec![], mode: 0, view: View::Songs, songs: vec![], albums: vec![],
+        editing: query.is_empty(), edit: Default::default(), searching: false, files: vec![], mode: 0, view: View::Songs, songs: vec![], albums: vec![],
         table: TableState::default(), versions: None, queue: vec![], qpos: None, playing: None, load_t: now, song_t: now, started: false,
         tried: vec![], hover: (None, now, false) };
     let mut term = ratatui::init();

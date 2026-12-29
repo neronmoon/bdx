@@ -4,10 +4,12 @@
 //!   bdx -p query                print results (also when the output is not a terminal)
 //!   bdx --get N query           download result N into the downloads folder and exit
 //! Options: --type all|video|audio|books|images|apps|archives|other   --sort best|size|peers   -k N   --json
-//! A query ending with '*' searches its last word as a prefix; typos are corrected.
+//! Typos are corrected, and an unfinished last word is completed ('*' at the end asks for that at once).
+//! Words in quotes are searched exactly, next to each other; bdx "two words" in a shell is such a query too.
 
 mod fetch;
 mod kind;
+mod line;
 mod ui;
 
 use bdx_search::{Hit, Index};
@@ -49,14 +51,15 @@ pub fn select(hits: &[Hit], kind: Kind, sort: Sort) -> Vec<Hit> {
     v
 }
 
-/// Searches; goes deeper when the filter leaves fewer than `want` results of a full page.
-pub fn find(idx: &Index, q: &str, kind: Kind, want: usize) -> anyhow::Result<(Vec<Hit>, f64)> {
+/// Searches; goes deeper when the filter leaves fewer than `want` results of a full page. Returns the hits, the time in
+/// ms and what to tell about how the query was taken.
+pub fn find(idx: &Index, q: &str, kind: Kind, want: usize) -> anyhow::Result<(Vec<Hit>, f64, Option<String>)> {
     let (h, st) = idx.search(q, K.max(want))?;
     if kind != Kind::All && h.len() >= K.max(want) && h.iter().filter(|x| Kind::of(&x.name) == kind).count() < want.min(50) {
         let (d, s2) = idx.search(q, K_DEEP)?;
-        return Ok((d, st.ms + s2.ms));
+        return Ok((d, st.ms + s2.ms, s2.note()));
     }
-    Ok((h, st.ms))
+    Ok((h, st.ms, st.note()))
 }
 
 struct Args { query: String, print: bool, json: bool, get: Option<usize>, kind: Kind, sort: Sort, k: usize }
@@ -71,7 +74,8 @@ fn args() -> Result<Args, String> {
             "-h" | "--help" => {
                 println!("bdx: search every file in public torrents\n\n  bdx [query]          terminal UI\n  bdx -p query         print results\n  bdx --get N query    download result N and exit\n\n\
                           Options:\n  --type {}\n  --sort best|size|peers\n  -k N                 results to print (default 20)\n  --json               print JSON\n\n\
-                          A query ending with * searches its last word as a prefix.\nBDX_INDEX: another index; BDX_FEEDS: several signed ones; BDX_DOWNLOADS: where files go.",
+                          Words in quotes are searched exactly, next to each other: bdx \"harry potter\"\n\
+                          Without quotes typos are corrected. * at the end searches the last word as a prefix.\nBDX_INDEX: another index; BDX_FEEDS: several signed ones; BDX_DOWNLOADS: where files go.",
                          KINDS.map(|k| k.1).join("|"));
                 std::process::exit(0);
             }
@@ -82,6 +86,8 @@ fn args() -> Result<Args, String> {
             "--type" => { let v = val("--type")?; a.kind = Kind::parse(&v).ok_or(format!("unknown type {v}"))?; }
             "--sort" => { let v = val("--sort")?; a.sort = SORTS.iter().find(|s| s.1 == v).ok_or(format!("unknown order {v}"))?.0; }
             o if o.starts_with("--") => return Err(format!("unknown option {o} (see --help)")),
+            // the shell takes the quotes away: an argument of several words was a quoted one
+            _ if x.trim().contains(char::is_whitespace) && !x.contains(bdx_search::common::is_quote) => words.push(format!("\"{x}\"")),
             _ => words.push(x),
         }
     }
@@ -111,7 +117,7 @@ fn main() {
 fn cli(a: Args) -> anyhow::Result<()> {
     let idx = Arc::new(Index::open(&index_base())?);
     let n = a.get.unwrap_or(a.k).max(a.k);
-    let (all, ms) = find(&idx, &a.query, a.kind, n)?;
+    let (all, ms, note) = find(&idx, &a.query, a.kind, n)?;
     let hits = select(&all, a.kind, a.sort);
     if let Some(n) = a.get {
         let h = n.checked_sub(1).and_then(|i| hits.get(i)).ok_or_else(|| anyhow::anyhow!("no result {n}, only {}", hits.len()))?.clone();
@@ -140,8 +146,9 @@ fn cli(a: Args) -> anyhow::Result<()> {
         println!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(());
     }
+    if hits.is_empty() && a.query.contains(bdx_search::common::is_quote) { eprintln!("nothing matches these exact words; without quotes the search also corrects typos"); }
     let m = idx.manifest();
-    println!("{} files in {} torrents; {} results in {ms:.0} ms", m["ndocs"], m["ntorrents"], hits.len().min(a.k));
+    println!("{} files in {} torrents; {} results in {ms:.0} ms{}", m["ndocs"], m["ntorrents"], hits.len().min(a.k), note.map_or(String::new(), |n| format!("; {n}")));
     for (i, h) in hits.iter().take(a.k).enumerate() {
         println!("{:3}. {}  [{}]  peers ~{}  torrents {}\n     {}\n     {}", i + 1, clean(&h.name), human(h.size), h.peers, h.torrents.len(), clean(&h.torrent), bdx_search::magnet(h).unwrap_or_default());
     }

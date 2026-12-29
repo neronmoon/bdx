@@ -82,7 +82,7 @@ pub fn downloads_dir() -> PathBuf {
 }
 
 /// Free bytes of the file system holding dir.
-fn free(dir: &Path) -> Option<u64> {
+pub fn free(dir: &Path) -> Option<u64> {
     let o = std::process::Command::new("df").args(["-P", "-k"]).arg(dir).output().ok()?;
     String::from_utf8_lossy(&o.stdout).lines().nth(1)?.split_whitespace().nth(3)?.parse::<u64>().ok().map(|k| k * 1024)
 }
@@ -134,6 +134,7 @@ fn run(net: &Net, idx: Option<&Index>, d: &Download, dir: &Path) -> Result<PathB
     let need = 2 * d.hit.size + (512 << 20);
     if free(dir).is_some_and(|f| f < need) { return Err(format!("needs {} free, not enough space", crate::human(need))); }
     let url = net.open(idx, &d.hit).ok_or("bad infohash")?;
+    if d.cancel.load(Relaxed) { return Err("cancelled".to_string()); }
     let t = net.torrent(&ih).ok_or("bad infohash")?;
     let stop = Arc::new(AtomicBool::new(false));
     let size = d.hit.size;
@@ -141,11 +142,14 @@ fn run(net: &Net, idx: Option<&Index>, d: &Download, dir: &Path) -> Result<PathB
         let stop = stop.clone();
         std::thread::spawn(move || while !stop.load(Relaxed) { let _ = pump(&url, size, &stop); std::thread::sleep(Duration::from_secs(1)); });
     }
+    let mut at = (t.clone(), fi);
     let mut last = (0u64, Instant::now());
     let r = loop {
         std::thread::sleep(Duration::from_millis(300));
         if d.cancel.load(Relaxed) { break Err("cancelled".to_string()); }
-        let s = t.status(Some(fi));
+        // the copy is kept by the swarm that answered first
+        if let Some(x) = net.bt.holder(&t.ih, fi) { at = x; }
+        let s = at.0.status(Some(at.1));
         d.have.store(s.have, Relaxed);
         d.rate.store(s.rate as u64, Relaxed);
         d.peers.store(s.peers as u64, Relaxed);
@@ -166,7 +170,7 @@ fn run(net: &Net, idx: Option<&Index>, d: &Download, dir: &Path) -> Result<PathB
         let mut buf = vec![0u8; 1 << 20];
         let mut pos = 0u64;
         while pos < size {
-            let n = t.read_cached(fi, pos, &mut buf);
+            let n = at.0.read_cached(at.1, pos, &mut buf);
             if n == 0 { return Err(std::io::Error::other("cached data is gone")); }
             f.write_all(&buf[..n])?;
             pos += n as u64;

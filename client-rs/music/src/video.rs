@@ -67,6 +67,15 @@ fn clean(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Season and episode, when the name has them.
+#[allow(dead_code)] // for the desktop client
+pub fn episode(name: &str) -> Option<(u32, u32)> {
+    let s = clean(name);
+    let c = EP.captures(&s)?;
+    let n = |a: usize, b: usize| c.get(a).or_else(|| c.get(b)).and_then(|m| m.as_str().parse().ok());
+    Some((n(1, 3)?, n(2, 4)?))
+}
+
 /// (title, episode "S01E02" or year "2014" or "").
 pub fn title(fname: &str, tname: &str) -> (String, String) {
     let stem = fname.rsplit_once('.').map(|x| x.0).unwrap_or(fname);

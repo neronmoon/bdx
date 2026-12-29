@@ -18,8 +18,8 @@ use std::time::Duration;
 
 enum Ev {
     Index(Arc<Index>),
-    /// (search number, results and ms)
-    Found(u64, Result<(Vec<Hit>, f64), String>),
+    /// (search number, results, ms and how the query was taken)
+    Found(u64, Result<(Vec<Hit>, f64, Option<String>), String>),
     /// files of a torrent: (infohash, torrent name, files)
     Files(String, String, Vec<Hit>),
     Msg(String),
@@ -34,7 +34,7 @@ struct App {
     idx: Option<Arc<Index>>,
     query: String,
     editing: bool,
-    edit: String,
+    edit: crate::line::Input,
     seq: u64,
     searching: bool,
     /// query searched for once the index is open
@@ -142,7 +142,12 @@ impl App {
             Ev::Found(n, r) if n == self.seq => {
                 self.searching = false;
                 match r {
-                    Ok((h, ms)) => { self.all = h; self.refilter(); self.msg = if self.shown.is_empty() { "nothing found".into() } else { format!("{} results in {ms:.0} ms", self.shown.len()) }; }
+                    Ok((h, ms, note)) => {
+                        self.all = h;
+                        self.refilter();
+                        self.msg = if self.shown.is_empty() { "nothing found".into() } else { format!("{} results in {ms:.0} ms", self.shown.len()) };
+                        if let Some(n) = note { self.msg += &format!("; {n}"); }
+                    }
                     Err(e) => self.msg = format!("search failed: {e}"),
                 }
             }
@@ -168,8 +173,9 @@ impl App {
         h.push(Span::raw("  sort: "));
         h.extend(SORTS.iter().enumerate().map(|(i, s)| pick(i, self.sort, s.1)));
         f.render_widget(Paragraph::new(Line::from(h)).style(Style::default().bg(Color::DarkGray)), head);
-        let q = if self.editing { format!("{}█", self.edit) } else { self.query.clone() };
-        f.render_widget(Paragraph::new(Line::from(vec![Span::styled(" search: ", bold), Span::styled(q, if self.editing { Style::default().add_modifier(Modifier::UNDERLINED) } else { Style::default() })])), search);
+        let mut q = if self.editing { self.edit.view((search.width as usize).saturating_sub(9)) } else { Line::from(self.query.clone()) };
+        q.spans.insert(0, Span::styled(" search: ", bold));
+        f.render_widget(Paragraph::new(q), search);
         f.render_widget(Paragraph::new(format!(" {}{}", if self.searching { "searching…  " } else { "" }, self.msg)).style(Style::default().fg(Color::Gray)), msg);
         let sel = Style::default().bg(Color::Cyan).fg(Color::Black).add_modifier(Modifier::BOLD);
         // only the rows near the selection are built: a torrent may have 100k files
@@ -214,12 +220,9 @@ impl App {
         if mods.contains(KeyModifiers::CONTROL) && code == KeyCode::Char('c') { return false; }
         if self.editing {
             match code {
-                KeyCode::Enter => { self.editing = false; self.query = self.edit.trim().to_string(); self.search(); }
+                KeyCode::Enter => { self.editing = false; self.query = self.edit.text(); self.search(); }
                 KeyCode::Esc => self.editing = false,
-                KeyCode::Backspace => { self.edit.pop(); }
-                KeyCode::Char('u') if mods.contains(KeyModifiers::CONTROL) => self.edit.clear(),
-                KeyCode::Char(c) => self.edit.push(c),
-                _ => {}
+                _ => self.edit.key(code, mods),
             }
             return true;
         }
@@ -234,7 +237,7 @@ impl App {
             KeyCode::PageUp => mv(-15),
             KeyCode::Home | KeyCode::Char('g') => mv(-n),
             KeyCode::End | KeyCode::Char('G') => mv(n),
-            KeyCode::Char('/') | KeyCode::Char('i') => { self.editing = true; self.edit.clear(); }
+            KeyCode::Char('/') | KeyCode::Char('i') => { self.editing = true; self.edit.open(&self.query); }
             KeyCode::Esc => { self.files = None; self.asked.clear(); }
             KeyCode::Char('q') => {
                 let run = self.downloads.iter().filter(|d| d.active()).count();
@@ -258,7 +261,10 @@ impl App {
             KeyCode::Enter => if let Some(h) = self.current() { if Kind::of(&h.name).playable() { self.play(h) } else { self.download(h) } },
             KeyCode::Char('d') => if let Some(h) = self.current() { self.download(h) },
             KeyCode::Char('f') if self.files.is_none() => if let Some(h) = self.current() { self.list(h) },
-            KeyCode::Char('c') | KeyCode::Char('o') => if let Some(m) = self.current().and_then(|h| bdx_search::magnet(&h)) {
+            KeyCode::Char('c') | KeyCode::Char('o') => if let Some(m) = self.current().and_then(|h| {
+                let info = h.torrents.first().and_then(|x| bt::unhex(&x.0)).and_then(|ih| self.net.bt.get(&ih)).and_then(|t| t.info());
+                bdx_search::magnet_as(&h, info.as_ref().and_then(|i| i.sha256.as_ref()))
+            }) {
                 self.msg = match if code == KeyCode::Char('c') { copy(&m) } else { spawn("xdg-open", &[&m]) } {
                     Ok(()) => if code == KeyCode::Char('c') { "magnet link copied".into() } else { "opened in the torrent client".into() },
                     Err(e) => e,
@@ -280,7 +286,7 @@ pub fn run(query: String, kind: Kind, sort: Sort) -> anyhow::Result<()> {
             let _ = tx.send(match Index::open(&crate::index_base()) { Ok(i) => Ev::Index(Arc::new(i)), Err(e) => Ev::Msg(format!("the index is unavailable: {e}")) });
         });
     }
-    let mut app = App { net: net.clone(), tx, idx: None, editing: query.is_empty(), edit: String::new(), waiting: !query.is_empty(), query, seq: 0, searching: false,
+    let mut app = App { net: net.clone(), tx, idx: None, editing: query.is_empty(), edit: Default::default(), waiting: !query.is_empty(), query, seq: 0, searching: false,
         all: vec![], shown: vec![], kind: KINDS.iter().position(|k| k.0 == kind).unwrap_or(0), sort: SORTS.iter().position(|s| s.0 == sort).unwrap_or(0),
         table: TableState::default(), files: None, asked: String::new(), downloads: vec![], msg: "opening the index…".into(), quitting: false };
     let mut term = ratatui::init();

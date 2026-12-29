@@ -3,6 +3,7 @@ import json, os, re, struct, zlib
 from itertools import accumulate
 
 PAGE, SECTOR, SLOTS, BLOCK = 2048, 8192, 256, 1024
+PIECE = 256 << 20
 WHOLE, WORD_MAX, LAST = 64 << 10, 40, 0xffffffff
 RULES = 1
 
@@ -99,7 +100,8 @@ def group(b, i):
     if b[i]: raise ValueError("a record of an unknown kind")
     ih = b[i + 1:i + 21]
     tid, i = _var(b, i + 21)
-    name, i = _str(b, i)
+    peers = int(2 ** ((b[i] - 1) / 4) + 0.5) if b[i] else 0
+    name, i = _str(b, i + 1)
     plen, i = _var(b, i)
     total, i = _var(b, i)
     no, i = _var(b, i)
@@ -115,23 +117,37 @@ def group(b, i):
         if gap & 1: root = b[i:i + 32]; i += 32
         files.append({"no": no + (gap >> 1), "path": path.decode("utf-8", "replace"), "size": size, "root": root})
         no += (gap >> 1) + 1
-    return {"ih": ih, "tid": tid, "name": name.decode("utf-8", "replace"), "plen": plen, "total": total, "first": first, "files": files}
+    return {"ih": ih, "tid": tid, "name": name.decode("utf-8", "replace"), "plen": plen, "total": total, "first": first, "peers": peers, "files": files}
+
+
+def split(f, at, n):
+    """A read cut where the pieces of a file end: (name of the piece, place in it, length)"""
+    while n:
+        k = min(n, PIECE - at % PIECE)
+        yield f"{f}.{at // PIECE:03}.bin", at % PIECE, k
+        at += k
+        n -= k
 
 
 class Disk:
-    def __init__(self, folder): self.files = {f: open(os.path.join(folder, f + ".bin"), "rb") for f in ("terms", "post", "rec", "tor", "live", "hint")}
+    def __init__(self, folder): self.folder, self.files = folder, {}
 
     def read(self, what):
         out = []
-        for f, at, n in what:
-            self.files[f].seek(at)
-            out.append(self.files[f].read(n))
+        for w in what:
+            b = b""
+            for name, at, n in split(*w):
+                f = self.files.get(name)
+                if not f: f = self.files[name] = open(os.path.join(self.folder, name), "rb")
+                f.seek(at)
+                b += f.read(n)
+            out.append(b)
         return out
 
 
 class List:
     def __init__(self, count, whole=None, at=0, size=0):
-        self.count, self.whole, self.at, self.size, self.blocks, self.toc = count, whole, at, size, -(-count // BLOCK), []
+        self.count, self.whole, self.at, self.size, self.blocks, self.toc, self.got = count, whole, at, size, -(-count // BLOCK), [], {}
 
     def block(self, k, b):
         n = self.count - k * BLOCK if k + 1 == self.blocks else BLOCK
@@ -226,7 +242,7 @@ class Index:
         if not all(sets): return [], False
         sets.sort(key=lambda s: sum(l.count for l in s))
         far = [l for s in sets for l in s if l.whole is None]
-        for l, b in zip(far, self._read([("post", l.at, l.size if l.size <= WHOLE else l.blocks * 8) for l in far])):
+        for l, b in zip(far, self._read([("post", l.at, l.size if l.size <= WHOLE else max(l.blocks * 8, WHOLE)) for l in far])):
             t = l.blocks * 8 if l.blocks > 1 else 0
             l.toc = list(struct.iter_unpack("<II", b[:t])) if t else [(LAST, l.size)]
             if l.size <= WHOLE:
@@ -234,6 +250,12 @@ class Index:
                 for k in range(l.blocks):
                     a, z = l.span(k)
                     l.whole += l.block(k, b[t + a:t + z])
+            else:
+                # the start of the list came along: that is what is needed first
+                for k in range(l.blocks):
+                    a, z = l.span(k)
+                    if t + z > len(b): break
+                    l.got[k] = b[t + a:t + z]
         hits, lo, step, extra, spent = {}, 0, 1, 8, False
         while True:
             long = [l for l in sets[0] if l.whole is None]
@@ -255,6 +277,7 @@ class Index:
                         need = {min(_before(l.toc, g), l.blocks - 1) for g in ready}
                         ks = [k for k in ks if k in need]
                     for k in ks:
+                        if k in l.got: got.update(x for x in l.block(k, l.got[k]) if lo <= x <= hi); continue
                         a, z = l.span(k)
                         what.append(("post", l.at + (l.blocks * 8 if l.blocks > 1 else 0) + a, z - a))
                         who.append((l, k))
@@ -287,9 +310,7 @@ class Index:
             lo, step = hi + 1, min(step * 4, 64)
         more = len(hits) > limit or spent
         out = [hits[t] for t in sorted(hits)][:limit]
-        for h, b in zip(out, self._read([("live", h["tid"], 1) for h in out])):
-            h["files"] = h["files"][:64]
-            h["peers"] = int(2 ** ((b[0] - 1) / 4) + 0.5) if b[0] else 0
+        for h in out: h["files"] = h["files"][:64]
         return out, more
 
 

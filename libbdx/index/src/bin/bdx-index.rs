@@ -64,9 +64,10 @@ fn paths(a: &[String]) -> Vec<PathBuf> { a.iter().map(PathBuf::from).collect() }
 
 fn make(dir: &str, dumps: &[PathBuf]) -> Result<()> {
     let t = Instant::now();
-    let tors = build::load(dumps)?;
-    eprintln!("{} torrents read in {:.0?}", tors.len(), t.elapsed());
-    let r = build::build(&tors, Path::new(dir))?;
+    let batch: usize = std::env::var("BATCH").ok().map_or(Ok(400_000), |b| b.parse())?;
+    let src: Box<dyn build::Source> = if dumps.len() > 1 { Box::new(build::Dumps::open(dumps)?) } else { Box::new(build::load(dumps)?) };
+    eprintln!("{} torrents read in {:.0?}", src.len(), t.elapsed());
+    let r = build::build(&*src, Path::new(dir), batch)?;
     let all: u64 = r.sizes.iter().map(|s| s.1).sum();
     for (n, s) in &r.sizes { println!("{n:10} {:8.1} MB {:5.1}%", *s as f64 / 1e6, *s as f64 * 100.0 / all as f64); }
     println!("all        {:8.1} MB: {} torrents, {} groups, {} files, {} words; {:.0} bytes per torrent, {:.1} per file; {:.0?}", all as f64 / 1e6,

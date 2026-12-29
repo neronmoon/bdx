@@ -1,5 +1,6 @@
 //! Queries. The same code reads a disk and HTTP: everything it needs next is asked for in one batch.
 use crate::codec::*;
+use crate::build::{piece, PIECE};
 use crate::text;
 use anyhow::{bail, Context, Result};
 use std::collections::{BTreeMap, HashMap};
@@ -10,8 +11,20 @@ pub enum F { Terms, Post, Rec, Tor, Live, Hint }
 
 impl F {
     pub fn name(self) -> &'static str {
-        match self { F::Terms => "terms.bin", F::Post => "post.bin", F::Rec => "rec.bin", F::Tor => "tor.bin", F::Live => "live.bin", F::Hint => "hint.bin" }
+        match self { F::Terms => "terms", F::Post => "post", F::Rec => "rec", F::Tor => "tor", F::Live => "live", F::Hint => "hint" }
     }
+}
+
+/// A read cut where the pieces of a file end: names of the pieces, places in them and lengths.
+pub fn split(f: F, at: u64, n: usize) -> Vec<(String, u64, usize)> {
+    let (mut at, mut left, mut out) = (at, n, vec![]);
+    while left > 0 {
+        let k = left.min((PIECE - at % PIECE) as usize);
+        out.push((piece(f.name(), at), at % PIECE, k));
+        at += k as u64;
+        left -= k;
+    }
+    out
 }
 
 pub trait Files: Sync {
@@ -33,31 +46,51 @@ impl Meta {
 }
 
 /// Files of a folder.
-pub struct Disk { files: Vec<(F, std::fs::File)> }
+pub struct Disk { files: Vec<(F, Vec<std::fs::File>)> }
 
 impl Disk {
     pub fn open(dir: &Path) -> Result<(Disk, Meta)> {
         let meta = Meta::parse(&std::fs::read_to_string(dir.join("seg.json"))?)?;
         let files = [F::Terms, F::Post, F::Rec, F::Tor, F::Live, F::Hint].into_iter()
-            .map(|f| Ok((f, std::fs::File::open(dir.join(f.name())).with_context(|| f.name())?))).collect::<Result<_>>()?;
+            .map(|f| {
+                let mut v = vec![];
+                loop {
+                    match std::fs::File::open(dir.join(piece(f.name(), v.len() as u64 * PIECE))) {
+                        Ok(x) => v.push(x),
+                        Err(_) if !v.is_empty() => return Ok((f, v)),
+                        Err(e) => return Err(e).context(f.name()),
+                    }
+                }
+            }).collect::<Result<_>>()?;
         Ok((Disk { files }, meta))
     }
 
     fn one(&self, &(f, at, n): &(F, u64, usize)) -> Result<Vec<u8>> {
-        let file = &self.files.iter().find(|x| x.0 == f).expect("every file is open").1;
-        let mut b = vec![0; n];
+        let files = &self.files.iter().find(|x| x.0 == f).expect("every file is open").1;
+        let mut out = vec![0; n];
+        let mut done = 0;
+        while done < n {
+            let at = at + done as u64;
+            let k = (n - done).min((PIECE - at % PIECE) as usize);
+            Self::part(files.get((at / PIECE) as usize).context("a read after the end")?, at % PIECE, &mut out[done..done + k])?;
+            done += k;
+        }
+        Ok(out)
+    }
+
+    fn part(file: &std::fs::File, at: u64, b: &mut [u8]) -> Result<()> {
         #[cfg(unix)]
-        std::os::unix::fs::FileExt::read_exact_at(file, &mut b, at)?;
+        std::os::unix::fs::FileExt::read_exact_at(file, b, at)?;
         #[cfg(windows)]
         {
             let mut done = 0;
-            while done < n {
+            while done < b.len() {
                 let k = std::os::windows::fs::FileExt::seek_read(file, &mut b[done..], at + done as u64)?;
                 if k == 0 { bail!("cut short"); }
                 done += k;
             }
         }
-        Ok(b)
+        Ok(())
     }
 }
 
@@ -70,13 +103,14 @@ pub struct FileRec { pub no: u32, pub path: String, pub size: u64, pub root: Opt
 
 /// Up to 64 files of a torrent.
 #[derive(Clone, Debug)]
-pub struct Group { pub ih: [u8; 20], pub tid: u32, pub name: String, pub plen: u64, pub total: u32, pub first: u32, pub files: Vec<FileRec> }
+pub struct Group { pub ih: [u8; 20], pub tid: u32, pub name: String, pub plen: u64, pub total: u32, pub first: u32, pub peers: u32, pub files: Vec<FileRec> }
 
 fn group(b: &[u8]) -> Result<Group> {
     let mut c = Cur(b);
     if c.u8()? != 0 { bail!("a record of an unknown kind"); }
     let ih = c.take(20)?.try_into()?;
     let tid = c.var()? as u32;
+    let peers = peers_of(c.u8()?);
     let name = String::from_utf8_lossy(c.str()?).into_owned();
     let (plen, total, first, n) = (c.var()?, c.var()? as u32, c.var()? as u32, c.var()?);
     let mut files = vec![];
@@ -93,7 +127,7 @@ fn group(b: &[u8]) -> Result<Group> {
         files.push(FileRec { no, path: String::from_utf8_lossy(&prev).into_owned(), size, root });
         no = no.wrapping_add(1);
     }
-    Ok(Group { ih, tid, name, plen, total, first, files })
+    Ok(Group { ih, tid, name, plen, total, first, peers, files })
 }
 
 /// All groups of a sector.
@@ -164,7 +198,9 @@ impl Query {
 /// A torrent that answers a query.
 #[derive(Clone, Debug)]
 pub struct Hit {
-    pub ih: [u8; 20], pub tid: u32, pub name: String, pub plen: u64, pub total: u32, pub peers: u32,
+    pub ih: [u8; 20], pub tid: u32, pub name: String, pub plen: u64, pub total: u32,
+    /// When the index was made; live.bin may know better.
+    pub peers: u32,
     /// Files that answer, in the torrent's order: those of the first groups that do.
     pub files: Vec<FileRec>,
 }
@@ -286,7 +322,7 @@ impl<'a> Search<'a> {
         for (i, s) in sets.iter().enumerate() {
             for (j, l) in s.iter().enumerate() {
                 if l.whole.is_some() { continue; }
-                what.push((F::Post, l.at, if l.len <= List::WHOLE { l.len } else { l.blocks * 8 }));
+                what.push((F::Post, l.at, if l.len <= List::WHOLE { l.len } else { (l.blocks * 8).max(List::WHOLE) }));
                 who.push((i, j));
             }
         }
@@ -294,7 +330,7 @@ impl<'a> Search<'a> {
             let l = &mut sets[i][j];
             let t = if l.blocks > 1 { l.blocks * 8 } else { 0 };
             l.toc = if t > 0 { b.get(..t).context("a broken list")?.chunks(8).map(|c| (u32::from_le_bytes(c[..4].try_into().unwrap()), u32::from_le_bytes(c[4..].try_into().unwrap()))).collect() } else { vec![(u32::MAX, l.len as u32)] };
-            if l.toc.windows(2).any(|w| w[0].0 >= w[1].0 || w[0].1 >= w[1].1) || t + l.toc.last().unwrap().1 as usize != l.len { bail!("a broken list"); }
+            if l.toc.windows(2).any(|w| w[0].0 >= w[1].0 || w[0].1 >= w[1].1) || t + l.toc.last().context("a broken list")?.1 as usize != l.len { bail!("a broken list"); }
             if l.len <= List::WHOLE {
                 for k in 0..l.blocks {
                     let start = if k == 0 { 0 } else { l.toc[k - 1].1 as usize };
@@ -304,6 +340,14 @@ impl<'a> Search<'a> {
                 let mut v = Vec::with_capacity(l.count);
                 for k in 0..l.blocks { v.append(&mut l.got.remove(&k).unwrap()); }
                 l.whole = Some(v);
+            } else {
+                // the start of the list came along: that is what is needed first
+                for k in 0..l.blocks {
+                    let start = if k == 0 { 0 } else { l.toc[k - 1].1 as usize };
+                    let end = l.toc[k].1 as usize;
+                    if t + end > b.len() { break; }
+                    l.put(k, &b[t + start..t + end])?;
+                }
             }
         }
         let mut lo = 0u32;
@@ -346,7 +390,6 @@ impl<'a> Search<'a> {
                         None => { let k = l.toc.partition_point(|t| t.0 < *g); l.got.get(&k).is_some_and(|b| b.binary_search(g).is_ok()) }
                     }));
                 }
-                for l in &mut sets[i] { l.got.clear(); }
                 if ready.is_empty() { break; }
             }
             // records of what is left, until there are enough torrents
@@ -368,7 +411,7 @@ impl<'a> Search<'a> {
                         last = Some((g.tid, (g.first as usize + g.files.len()) < g.total as usize));
                         let m = q.matches(g);
                         if m.is_empty() { continue; }
-                        let h = hits.entry(g.tid).or_insert_with(|| Hit { ih: g.ih, tid: g.tid, name: g.name.clone(), plen: g.plen, total: g.total, peers: 0, files: vec![] });
+                        let h = hits.entry(g.tid).or_insert_with(|| Hit { ih: g.ih, tid: g.tid, name: g.name.clone(), plen: g.plen, total: g.total, peers: g.peers, files: vec![] });
                         h.files.extend(m.into_iter().map(|i| g.files[i].clone()));
                     }
                 }
@@ -384,14 +427,14 @@ impl<'a> Search<'a> {
             }
             if hits.len() > limit || spent || hi == u32::MAX { break; }
             ready.clear();
+            // blocks that end before the next stretch are not needed again
+            for l in sets.iter_mut().flatten() { let List { toc, got, .. } = l; got.retain(|k, _| toc[*k].0 > hi); }
             lo = hi + 1;
             step = (step * 4).min(64);
         }
         out.more = hits.len() > limit || spent;
         out.hits = hits.into_values().take(limit).collect();
         for h in &mut out.hits { h.files.truncate(64); }
-        let live = self.read(&out.hits.iter().map(|h| (F::Live, h.tid as u64, 1)).collect::<Vec<_>>())?;
-        for (h, b) in out.hits.iter_mut().zip(live) { h.peers = peers_of(b[0]); }
         Ok(())
     }
 

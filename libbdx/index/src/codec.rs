@@ -88,31 +88,35 @@ pub fn crc(b: &[u8]) -> u32 { crc32fast::hash(b) }
 /// Which of n pages holds a key: by the high bits, so entries sorted by hash are sorted by page. The low 16 bits stand for the word inside.
 pub fn page_of(hash: u32, n: u32) -> u32 { ((hash as u64 * n as u64) >> 32) as u32 }
 
-/// Pages of PAGE bytes: u8 flag (1: goes on in the page whose u32 number is at the end), u16 length, deflate of entries.
-/// Items must be sorted by hash. Returns the bytes and the number of the pages that a hash points to.
-pub fn pages<T: Sync>(items: &[T], hash: impl Fn(&T) -> u32 + Sync, enc: impl Fn(&[T]) -> Vec<u8> + Sync, dict: bool, fill: f64) -> (Vec<u8>, u32) {
-    use rayon::prelude::*;
-    const ROOM: usize = PAGE - 7; // 3 bytes before, 4 for the next page
-    // how many go into a page, from a few of them
+const ROOM: usize = PAGE - 7; // 3 bytes before, 4 for the next page
+
+/// How many items fit into a page on average.
+pub fn per_page<T>(items: &[T], enc: impl Fn(&[T]) -> Vec<u8>, dict: bool) -> f64 {
     let mut per = items.len().clamp(1, 100) as f64;
-    if items.len() > 100 {
-        let mut p = Packer::new(9, dict);
-        let mut sum = 0.0;
-        for i in 0..64 {
-            let at = items.len() * i / 64;
-            let one = &items[at..(at + per as usize).min(items.len())];
-            let k = one.len() as f64 * ROOM as f64 / p.pack(&enc(one)).len() as f64;
-            per = per * 0.5 + k * 0.5;
-            if i >= 32 { sum += k; }
-        }
-        per = sum / 32.0;
+    if items.len() <= 100 { return per; }
+    let mut p = Packer::new(9, dict);
+    let mut sum = 0.0;
+    for i in 0..64 {
+        let at = items.len() * i / 64;
+        let one = &items[at..(at + per as usize).min(items.len())];
+        let k = one.len() as f64 * ROOM as f64 / p.pack(&enc(one)).len() as f64;
+        per = per * 0.5 + k * 0.5;
+        if i >= 32 { sum += k; }
     }
-    let n = ((items.len() as f64 / (per * fill)).ceil() as u32).max(1);
-    let mut starts = Vec::with_capacity(n as usize + 1);
+    sum / 32.0
+}
+
+/// Pages first..first + count of n: u8 flag (1: goes on in the page whose u32 number is at the end), u16 length, deflate of
+/// entries. Items must be sorted by hash and belong to these pages. What does not fit goes to pages after all n; more: such
+/// pages so far, the new ones are added to it.
+pub fn pages_at<T: Sync>(items: &[T], hash: impl Fn(&T) -> u32 + Sync, enc: impl Fn(&[T]) -> Vec<u8> + Sync, dict: bool, first: u32, count: u32, n: u32, more: &mut Vec<u8>) -> Vec<u8> {
+    use rayon::prelude::*;
+    let mut starts = Vec::with_capacity(count as usize + 1);
     let mut at = 0;
-    for i in 0..n { starts.push(at); while at < items.len() && page_of(hash(&items[at]), n) == i { at += 1; } }
+    for i in first..first + count { starts.push(at); while at < items.len() && page_of(hash(&items[at]), n) == i { at += 1; } }
     starts.push(at);
-    let made: Vec<Vec<Vec<u8>>> = (0..n as usize).into_par_iter().map_init(|| Packer::new(9, dict), |p, i| {
+    assert_eq!(at, items.len(), "items of other pages");
+    let made: Vec<Vec<Vec<u8>>> = (0..count as usize).into_par_iter().map_init(|| Packer::new(9, dict), |p, i| {
         let mut left = &items[starts[i]..starts[i + 1]];
         let mut out = vec![];
         loop {
@@ -134,17 +138,24 @@ pub fn pages<T: Sync>(items: &[T], hash: impl Fn(&T) -> u32 + Sync, enc: impl Fn
             if left.is_empty() { return out; }
         }
     }).collect();
-    let mut out = Vec::with_capacity(n as usize * PAGE);
-    let mut next = n;
-    let mut more: Vec<u8> = vec![];
+    let mut out = Vec::with_capacity(count as usize * PAGE);
     for chain in made {
         let len = chain.len();
         for (i, mut page) in chain.into_iter().enumerate() {
-            if i + 1 < len { page[PAGE - 4..].copy_from_slice(&next.to_le_bytes()); next += 1; }
+            let next = n + (more.len() / PAGE) as u32 + (i > 0) as u32;
+            if i + 1 < len { page[PAGE - 4..].copy_from_slice(&next.to_le_bytes()); }
             if i == 0 { out.extend_from_slice(&page) } else { more.extend_from_slice(&page) }
         }
     }
-    out.extend_from_slice(&more);
+    out
+}
+
+/// All pages of a small file and their number.
+pub fn pages<T: Sync>(items: &[T], hash: impl Fn(&T) -> u32 + Sync, enc: impl Fn(&[T]) -> Vec<u8> + Sync, dict: bool, fill: f64) -> (Vec<u8>, u32) {
+    let n = ((items.len() as f64 / (per_page(items, &enc, dict) * fill)).ceil() as u32).max(1);
+    let mut more = vec![];
+    let mut out = pages_at(items, hash, enc, dict, 0, n, n, &mut more);
+    out.append(&mut more);
     (out, n)
 }
 

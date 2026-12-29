@@ -303,8 +303,9 @@ fn chunk(tors: &[Tor], tid0: u32) -> Chunk {
     c
 }
 
-/// Files of an index are cut into pieces of this size: a CDN does not keep larger ones.
-pub const PIECE: u64 = 256 << 20;
+/// Files of an index are cut into pieces of this size. A CDN fetches a whole piece before it answers the first read from it:
+/// 16 MB take under a second, 256 MB took half a minute.
+pub const PIECE: u64 = 16 << 20;
 
 /// A file in pieces: rec.000.bin, rec.001.bin...
 struct Out { dir: PathBuf, name: &'static str, at: u64, w: Option<std::io::BufWriter<std::fs::File>> }

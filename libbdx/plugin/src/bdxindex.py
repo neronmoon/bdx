@@ -3,7 +3,7 @@ import json, os, re, struct, zlib
 from itertools import accumulate
 
 PAGE, SECTOR, SLOTS, BLOCK = 2048, 8192, 256, 1024
-PIECE = 256 << 20
+PIECE = 16 << 20
 WHOLE, WORD_MAX, LAST = 64 << 10, 40, 0xffffffff
 RULES = 1
 

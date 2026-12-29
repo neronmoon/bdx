@@ -19,6 +19,10 @@ pub struct Cfg {
     pub fold_max: u64,
     /// segments out of the manifest are deleted after this many seconds (0: kept for ever)
     pub drop_old: u64,
+    /// every so many seconds: the dictionary of the search client from the word lists of all segments (0: off)
+    pub words_secs: u64,
+    /// segments without the table of deletions (every client in use must have the dictionary)
+    pub no_del: bool,
     pub dist: Dist,
 }
 
@@ -184,6 +188,11 @@ fn manifest(c: &Cfg, st: &Value, dicts: &Value) -> Vec<u8> {
     }).collect();
     let sum = |k: &str| segs.iter().map(|s| s[k].as_u64().unwrap_or(0)).sum::<u64>();
     let mut m = json!({"segments": segs, "updated": now(), "ntorrents": sum("ntorrents"), "ndocs": sum("ndocs")});
+    // files that clients keep whole; titles.json is put into the publisher's directory by hand
+    let titles = std::fs::read(format!("{}/titles.json", c.dir)).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).unwrap_or(Value::Null);
+    for (k, v) in [("words", &st["words"]), ("titles", &titles)] {
+        if v["file"].is_string() { m[k] = json!({"file": v["file"], "sha256": v["sha256"], "bytes": v["bytes"], "n": v["n"]}); }
+    }
     if !c.dist.on() { return serde_json::to_vec(&m).unwrap(); }
     // the prefix path lets a mirror map absolute names (shared dictionaries) to its own root
     m["path"] = json!(format!("/{}", c.prefix));
@@ -368,7 +377,7 @@ fn build_cmd(c: &Cfg, out: &str, level: u64, dump: &str, nice: i32, apart: bool)
     cmd.args(["-n", &nice]).arg(exe)
         .args(["build-seg", "--dump", dump, "--out", out, "--dicts", &c.dicts, "--dict-ref", &c.dict_key, "--ext", "32", "--shard-mb", "32",
             // a small segment lives until the fold that takes it in: -40% CPU for +5% size; without folds it stays, so it's packed well
-            "--zlevel", if c.fold_max > 0 && level < 9 { "3" } else { "6" }]);
+            "--zlevel", if c.fold_max > 0 && level < 9 { "3" } else { "6" }, "--no-del", if c.no_del { "1" } else { "0" }]);
     Ok(cmd)
 }
 
@@ -429,12 +438,43 @@ fn upload_seg(c: &Cfg, r2: &R2, id: &str, level: u64, work: &str, par: usize, t:
     if !errs.is_empty() { return Err(errs.join("; ")); }
     for n in names.iter().chain(std::iter::once(&"root.json".to_string())) { bytes += std::fs::metadata(format!("{work}/{n}")).map(|m| m.len()).unwrap_or(0); }
     r2.put(&c.bucket, &format!("{}/{id}/root.json", c.prefix), std::fs::read(format!("{work}/root.json")).unwrap(), "application/json", IMMUTABLE)?;
+    // its word list is wanted for the dictionary
+    let _ = std::fs::create_dir_all(format!("{}/words", c.dir)).and_then(|_| std::fs::copy(format!("{work}/terms.bin"), format!("{}/words/{id}.terms", c.dir)));
     let _ = std::fs::remove_dir_all(work);
     log(&format!("{id} L{level}: {} torrents, {} docs, {:.1} MB, build {built:.1}s, total {:.1}s",
         root["ntorrents"], root["ndocs"], bytes as f64 / 1e6, t.elapsed().as_secs_f64()));
     let mut seg = json!({"id": id, "level": level, "ndocs": root["ndocs"], "ntorrents": root["ntorrents"], "bytes": bytes});
     if !btih.is_null() { seg["btih"] = btih; }
     Ok(seg)
+}
+
+/// Joins the word lists of the segments and uploads the dictionary; returns its manifest entry. base.terms has the
+/// words of the segments built before they had lists.
+fn make_words(c: &Cfg, r2: &R2, ids: &[String]) -> Result<Value, String> {
+    let dir = format!("{}/words", c.dir);
+    let mut files = vec![];
+    for e in std::fs::read_dir(&dir).map_err(|e| format!("{dir}: {e}"))?.flatten() {
+        let (p, n) = (e.path().to_string_lossy().into_owned(), e.file_name().to_string_lossy().into_owned());
+        let Some(id) = n.strip_suffix(".terms") else { continue };
+        if id == "base" || ids.iter().any(|x| x == id) { files.push(p); continue; }
+        // a segment merged away; a new one may not be in the list yet
+        if e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|a| a.as_secs() > 86400)) { let _ = std::fs::remove_file(&p); }
+    }
+    if files.is_empty() { return Err("no word lists".into()); }
+    files.sort();
+    let t = Instant::now();
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let (out, zst) = (format!("{dir}/words.bin"), format!("{dir}/words.zst"));
+    let st = std::process::Command::new("nice").args(["-n", "19"]).arg(exe)
+        .args(["build-words", "--in", &files.join(","), "--list", &format!("{dir}/all.list"), "--out", &out, "--zst", &zst]).stdout(std::process::Stdio::null()).status().map_err(|e| e.to_string())?;
+    if !st.success() { return Err(format!("build-words: {st}")); }
+    let b = std::fs::read(&zst).map_err(|e| e.to_string())?;
+    for f in [&out, &zst, &format!("{dir}/all.list")] { let _ = std::fs::remove_file(f); }
+    let sha = sha_hex(&b);
+    let (file, n) = (format!("words/{}.zst", &sha[..24]), b.len());
+    r2.put(&c.bucket, &format!("{}/{file}", c.prefix), b, "application/octet-stream", IMMUTABLE)?;
+    log(&format!("dictionary {file}: {} lists, {:.1} MB, {:.0}s", files.len(), n as f64 / 1e6, t.elapsed().as_secs_f64()));
+    Ok(json!({"file": file, "sha256": sha, "bytes": n, "at": now()}))
 }
 
 fn put_manifest(c: &Cfg, r2: &R2, st: &Value, dicts: &Value) -> Result<Vec<u8>, String> {
@@ -543,6 +583,8 @@ pub fn run(c: Cfg) {
     let (c, r2) = (Arc::new(c), Arc::new(r2));
     let mut folding: Option<std::thread::JoinHandle<Result<Value, String>>> = None;
     let mut fold_after = Instant::now();
+    let mut wording: Option<std::thread::JoinHandle<Result<Value, String>>> = None;
+    let mut words_after = Instant::now();
     // leftovers of builds cut short by a restart
     let _ = std::fs::remove_dir_all(format!("{}/work", c.dir));
     std::fs::create_dir_all(format!("{}/work", c.dir)).unwrap();
@@ -599,6 +641,25 @@ pub fn run(c: Cfg) {
                 let (c, r2, segs) = (c.clone(), r2.clone(), segs[i..i + k].to_vec());
                 folding = Some(std::thread::spawn(move || fold(&c, &r2, &segs)));
             }
+        }
+        // so does the dictionary
+        if wording.as_ref().is_some_and(|h| h.is_finished()) {
+            match wording.take().unwrap().join().unwrap_or_else(|_| Err("panicked".into())) {
+                Ok(w) => {
+                    // readers of the last manifest may still want the one before; the one before that goes
+                    let (old, older) = (st["words"].take(), st["words_old"].take());
+                    if let Some(f) = older["file"].as_str().filter(|f| *f != w["file"] && *f != old["file"]) { if let Err(e) = r2.delete(&c.bucket, &format!("{}/{f}", c.prefix)) { log(&e); } }
+                    st["words_old"] = old; st["words"] = w;
+                    save_state(&c, &st);
+                    if let Err(e) = put_manifest(&c, &r2, &st, &dicts) { log(&format!("manifest: {e}")); }
+                }
+                Err(e) => { log(&format!("dictionary: {e}")); words_after = Instant::now() + Duration::from_secs(3600); }
+            }
+        }
+        if c.words_secs > 0 && wording.is_none() && !st["segments"].as_array().unwrap().is_empty() && Instant::now() >= words_after && now() >= st["words"]["at"].as_u64().unwrap_or(0) + c.words_secs {
+            let ids: Vec<String> = st["segments"].as_array().unwrap().iter().filter_map(|s| s["id"].as_str().map(String::from)).collect();
+            let (c, r2) = (c.clone(), r2.clone());
+            wording = Some(std::thread::spawn(move || make_words(&c, &r2, &ids)));
         }
         // level 0: new complete lines of the log
         let a = st["offset"].as_u64().unwrap();

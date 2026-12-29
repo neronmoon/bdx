@@ -50,6 +50,7 @@ mod junk;
 mod lists;
 mod mmsg;
 mod nodes;
+mod banned;
 mod bencode;
 mod bloom;
 mod crowd;
@@ -71,6 +72,7 @@ mod tracker;
 mod trkreg;
 mod trap;
 mod utp;
+mod words;
 mod wt;
 
 use bencode::{decode, B};
@@ -1840,7 +1842,7 @@ fn dump_lines(path: &str) -> impl Iterator<Item = String> {
 }
 
 fn seg_cfg(a: &Args) -> segidx::Cfg {
-    segidx::Cfg { level: a.num("--zlevel", "6"), max_files: a.num("--max-files", "50"), shard: a.num::<usize>("--shard-mb", "90") << 20, ..Default::default() }
+    segidx::Cfg { level: a.num("--zlevel", "6"), max_files: a.num("--max-files", "50"), shard: a.num::<usize>("--shard-mb", "90") << 20, no_del: a.get("--no-del", "0") == "1", ..Default::default() }
 }
 
 /// train-dicts --dump X --out DIR: shared compression dictionaries (zdict.bin, del-dict.bin, pre-dict.bin).
@@ -1881,9 +1883,30 @@ fn seg_tools(a: Args, sub: &str) {
     eprintln!("segment: {} files, {} MB, {:.2}s", o.files.len(), total >> 20, t.elapsed().as_secs_f64());
 }
 
+/// build-words --in DIR|FILE,FILE --list OUT.terms --out words.bin [--min-df 3]: joins the word lists of segments
+/// (terms.bin) and makes the dictionary that clients download (words.rs); --zst FILE: packed, as it is uploaded.
+fn words_tool(a: Args) {
+    let t = Instant::now();
+    let inp = a.get("--in", "");
+    let files: Vec<String> = if std::path::Path::new(&inp).is_dir() {
+        let mut v: Vec<String> = std::fs::read_dir(&inp).expect("read --in").filter_map(|e| Some(e.ok()?.path().to_string_lossy().into_owned())).filter(|p| p.ends_with(".terms")).collect();
+        v.sort();
+        v
+    } else { inp.split(',').filter(|s| !s.is_empty()).map(String::from).collect() };
+    let (list, out) = (a.get("--list", "all.terms"), a.get("--out", "words.bin"));
+    if !files.is_empty() { println!("{} words in {} lists, {:.1}s", words::merge(&files, &list).expect("join lists"), files.len(), t.elapsed().as_secs_f64()); }
+    let n = words::build(&list, &out, a.num("--min-df", "3")).expect("build the dictionary");
+    let zst = a.get("--zst", "");
+    if !zst.is_empty() {
+        let (mut r, w) = (std::fs::File::open(&out).expect("read the dictionary"), std::fs::File::create(&zst).expect("write --zst"));
+        zstd::stream::copy_encode(&mut r, w, a.num("--zlevel", "15")).expect("pack the dictionary");
+    }
+    println!("{n} words in the dictionary, {:.1} MB, {:.1}s", std::fs::metadata(&out).map_or(0, |m| m.len()) as f64 / 1e6, t.elapsed().as_secs_f64());
+}
+
 fn pub_cfg(a: &Args, log: String, dir: String) -> pubr::Cfg {
     let sign = Some(a.get("--sign-key", "")).filter(|s| !s.is_empty()).map(|p| dist::read_key(&p).expect("read --sign-key (hex seed)"));
-    pubr::Cfg { log, dir, fold_max: a.num("--fold-max", "0"), drop_old: a.num("--drop-old", "0"), bucket: a.get("--pub-bucket", ""), prefix: a.get("--pub-prefix", "live"),
+    pubr::Cfg { log, dir, fold_max: a.num("--fold-max", "0"), drop_old: a.num("--drop-old", "0"), words_secs: a.num("--words-secs", "0"), no_del: a.get("--no-del", "0") == "1", bucket: a.get("--pub-bucket", ""), prefix: a.get("--pub-prefix", "live"),
         dicts: a.get("--pub-dicts", "dicts"), dict_key: a.get("--pub-dict-key", "/live/dicts/d1"),
         seg_secs: a.num("--seg-secs", "60"), fanout: a.num("--fanout", "8"), seg_max: a.num("--seg-max", "40000"), seg_bytes: a.num("--seg-bytes", "20000000"),
         build_nice: a.num("--build-nice", "5"), legacy: a.get("--pub-legacy", ""),
@@ -1955,6 +1978,7 @@ fn dist_tools(a: Args, sc: &str) {
 async fn main() {
     let raw: Vec<String> = std::env::args().collect();
     if let Some(sc) = raw.get(1).filter(|s| *s == "train-dicts" || *s == "build-seg").cloned() { return seg_tools(Args(raw), &sc); }
+    if raw.get(1).is_some_and(|s| s == "build-words") { return words_tool(Args(raw)); }
     if raw.get(1).map(|s| s.as_str()) == Some("publish") {
         // publisher alone (no crawling): tails --meta-out the same way the crawler's publisher thread does
         let a = Args(raw);

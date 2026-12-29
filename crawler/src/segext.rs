@@ -60,7 +60,7 @@ fn del_keys(w: &[char], k: &mut Keys) {
 }
 fn pre_keys(w: &[char], k: &mut Keys) {
     k.clear();
-    if w.len() < 4 { return; }
+    if w.len() < 4 || w.contains(&'_') { return; }
     for l in 3..=(w.len() - 1).min(crate::segidx::PRE_MAX) {
         k.add(&w[..l], NO, NO);
         if l >= 4 { for i in 0..l { k.add(&w[..l], i, NO); } }
@@ -319,11 +319,7 @@ pub fn build(tors: impl Iterator<Item = Tor>, d: &Dicts, c: &Cfg, tmp: &str, cap
         fr.write_all(&b).expect("recs");
         let id = (at.len() - 1) as u32;
         at.push(at.last().unwrap() + b.len() as u64);
-        let mut ts = vec![];
-        for w in words(&fname).into_iter().chain(words(&tname)) { ts.extend(crate::segidx::translit(&w)); ts.push(w); }
-        ts.sort_unstable();
-        ts.dedup();
-        for t in ts { post.push(&[t.as_bytes(), &[0], &id.to_be_bytes()]); }
+        for (t, here) in rec_terms(&fname, &tname) { post.push(&[t.as_bytes(), &[0], &id.to_be_bytes(), &[here as u8]]); }
     });
     fr.flush().expect("recs");
     drop(fr);
@@ -337,14 +333,16 @@ pub fn build(tors: impl Iterator<Item = Tor>, d: &Dicts, c: &Cfg, tmp: &str, cap
     let mut freq: Vec<(String, u64)> = vec![];
     let (mut inline_recs, mut deep_recs, mut deep_bytes, mut npost) = (0usize, 0usize, 0usize, 0usize);
     let cap_ids = H_INLINE + c.deep;
-    let mut finish = |term: &str, ids: &[u32], df: u64| {
-        let (inl, dp) = ids.split_at(ids.len().min(H_INLINE));
+    let mut list = crate::words::Packer::new(file(&format!("{dir}/terms.bin"))).expect("word list");
+    let mut finish = |term: &str, ids: &[(u32, bool)], df: u64| {
+        if crate::words::dict_word(term) { list.push(term.as_bytes(), df).expect("word list"); }
+        let (inl, dp) = pick_inline(ids);
         let all = recs.all();
         let mut cat = |xs: &[u32]| { cb.clear(); for &i in xs { cb.extend_from_slice(&all[at[i as usize] as usize..at[i as usize + 1] as usize]); } zr.z(&cb) };
-        let blob = cat(inl);
+        let blob = cat(&inl);
         let (mut dfile, mut doff, mut dlen) = (0u64, 0u64, 0u64);
         if !dp.is_empty() {
-            let db = cat(dp);
+            let db = cat(&dp);
             (dfile, doff) = deep.add(0, &db);
             dlen = db.len() as u64;
             deep_bytes += db.len();
@@ -358,13 +356,13 @@ pub fn build(tors: impl Iterator<Item = Tor>, d: &Dicts, c: &Cfg, tmp: &str, cap
         if df as usize > H_INLINE { freq.push((term.to_string(), df)); }
         terms.push(term, df, (dfile, doff, dlen));
     };
-    let (mut term, mut ids, mut df): (Vec<u8>, Vec<u32>, u64) = (vec![], vec![], 0);
+    let (mut term, mut ids, mut df): (Vec<u8>, Vec<(u32, bool)>, u64) = (vec![], vec![], 0);
     post.each(|v| {
-        let t = &v[..v.len() - 5];
+        let t = &v[..v.len() - 6];
         if df > 0 && t != term { finish(std::str::from_utf8(&term).expect("utf-8"), &ids, df); ids.clear(); df = 0; }
         if df == 0 { term.clear(); term.extend_from_slice(t); }
         df += 1;
-        if ids.len() < cap_ids { ids.push(be4(&v[v.len() - 4..])); }
+        if ids.len() < cap_ids { ids.push((be4(&v[v.len() - 5..]), v[v.len() - 1] == 1)); }
     });
     if df > 0 { finish(std::str::from_utf8(&term).expect("utf-8"), &ids, df); }
     let ndocs = at.len() - 1;
@@ -374,11 +372,13 @@ pub fn build(tors: impl Iterator<Item = Tor>, d: &Dicts, c: &Cfg, tmp: &str, cap
     freq.sort_by(|a, b| b.1.cmp(&a.1));
     let fb: String = freq.iter().map(|(t, d)| format!("{t}\t{d}\n")).collect();
     out.push(("freq.bin".into(), zlib9(fb.as_bytes())));
+    list.finish().and_then(|mut w| w.flush()).expect("word list");
+    out.files.push(("terms.bin".into(), std::fs::metadata(format!("{dir}/terms.bin")).expect("word list").len() as usize));
     out.files.push(("tors.bin".into(), nt as usize * 20));
     if has_peers { out.files.push(("peers.bin".into(), nt as usize * PEER_SLOTS * 6)); } else { let _ = std::fs::remove_file(format!("{dir}/peers.bin")); }
     let mut root = serde_json::json!({"fmt": 5, "codec": "zstd", "H": H_INLINE, "deep_cap": c.deep, "ndocs": ndocs,
         "ntorrents": nt, "nterms": terms.len(), "nfreq": freq.len(), "postings": npost, "zdict": d.rec_name,
-        "freq": "freq.bin", "tors": "tors.bin", "deep": deep.names, "deep_bytes": deep_bytes, "inline_recs": inline_recs, "deep_recs": deep_recs});
+        "freq": "freq.bin", "terms": "terms.bin", "tors": "tors.bin", "deep": deep.names, "deep_bytes": deep_bytes, "inline_recs": inline_recs, "deep_recs": deep_recs});
     drop(freq);
     root["main"] = main.finish(c.main_kb * 1000.0, c.shard, cap, out);
     sizes.sort_unstable();
@@ -394,7 +394,7 @@ pub fn build(tors: impl Iterator<Item = Tor>, d: &Dicts, c: &Cfg, tmp: &str, cap
     drop(sizes);
     root["size"] = size.finish(c.aux_kb * 1000.0, c.shard, cap, out);
     if has_peers { root["peers"] = serde_json::json!("peers.bin"); root["peer_slots"] = serde_json::json!(PEER_SLOTS); }
-    root["del"] = aux(&terms, DEL_TOP, del_keys, c.aux_kb * 1000.0, "del", &mut Z::new(c.level, &d.del), &d.del_name, c.shard, tmp, cap, out);
+    if !c.no_del { root["del"] = aux(&terms, DEL_TOP, del_keys, c.aux_kb * 1000.0, "del", &mut Z::new(c.level, &d.del), &d.del_name, c.shard, tmp, cap, out); }
     root["pre"] = aux(&terms, PRE_TOP, pre_keys, c.aux_kb * 1000.0, "pre", &mut Z::new(c.level, &d.pre), &d.pre_name, c.shard, tmp, cap, out);
     out.push(("root.json".into(), serde_json::to_vec(&root).unwrap()));
 }
@@ -431,7 +431,7 @@ mod tests {
         let base = std::env::temp_dir().join(format!("bdx-ext-{}", std::process::id())).to_string_lossy().into_owned();
         let _ = std::fs::remove_dir_all(&base);
         for d in ["a", "b", "t"] { std::fs::create_dir_all(format!("{base}/{d}")).unwrap(); }
-        let words = ["Alpha", "beta", "ёлка", "Кино", "2024", "x265", "日本語", "S01E02", "mkv", "zero\0byte"];
+        let words = ["Alpha", "beta", "ёлка", "Кино", "2024", "x265", "日本語", "S01E02", "mkv", "zero\0byte", "2", "II", "5.1"];
         let mut n = 7u64;
         let mut rnd = |m: usize| { n = n.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (n >> 33) as usize % m };
         let mut mk = |i: u32| {

@@ -37,9 +37,11 @@ pub fn keep_files<P: Into<String>>(files: Vec<(u32, P, u64)>, c: &Cfg) -> Vec<(u
 }
 
 /// pass_pairs: deletion/prefix keys held in memory at once (16 bytes each); more keys -> more passes.
-pub struct Cfg { pub level: i32, pub min_size: u64, pub max_files: usize, pub deep: usize, pub main_kb: f64, pub aux_kb: f64, pub shard: usize, pub pass_pairs: usize }
+pub struct Cfg { pub level: i32, pub min_size: u64, pub max_files: usize, pub deep: usize, pub main_kb: f64, pub aux_kb: f64, pub shard: usize, pub pass_pairs: usize,
+    /// without the table of deletions: clients that have the dictionary (words.rs) do not read it
+    pub no_del: bool }
 impl Default for Cfg {
-    fn default() -> Self { Cfg { level: 6, min_size: 256 << 10, max_files: 50, deep: 20000, main_kb: 8.0, aux_kb: 1.5, shard: 90 << 20, pass_pairs: 8 << 20 } }
+    fn default() -> Self { Cfg { level: 6, min_size: 256 << 10, max_files: 50, deep: 20000, main_kb: 8.0, aux_kb: 1.5, shard: 90 << 20, pass_pairs: 8 << 20, no_del: false } }
 }
 
 /// Shared zstd dictionaries; the names are what root.json points to (relative to the segment, or "/..." from the index root).
@@ -93,13 +95,58 @@ pub fn translit(w: &str) -> Option<String> {
     if t.chars().count() >= 2 && t != w { Some(t) } else { None }
 }
 
-pub fn tokens(s: &str) -> HashSet<String> {
-    let mut out = HashSet::new();
-    for w in words(s) {
-        if let Some(t) = translit(&w) { out.insert(t); }
-        out.insert(w);
+/// The number of a part, 2 to 10, in any writing. Must match part_no() of client-rs/search/src/plan.rs.
+fn part_no(w: &str) -> Option<u32> {
+    const ROMAN: [&str; 9] = ["ii", "iii", "iv", "v", "vi", "vii", "viii", "ix", "x"];
+    const WORD: [&str; 9] = ["two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"];
+    if w.len() > 5 { return None; }
+    if let Some(i) = ROMAN.iter().position(|x| *x == w).or_else(|| WORD.iter().position(|x| *x == w)) { return Some(i as u32 + 2); }
+    if w.len() <= 2 && w.bytes().all(|b| b.is_ascii_digit()) { return w.parse().ok().filter(|n| (2..=10).contains(n)); }
+    None
+}
+
+/// rocky_2 for "Rocky II", "Rocky.2": single digits are not terms, and a title with its number is what people look for.
+fn part_terms(s: &str) -> Vec<String> {
+    let n = norm(s);
+    let ws: Vec<&str> = n.split(|c| !is_word(c)).filter(|w| !w.is_empty()).collect();
+    let mut out = vec![];
+    for (i, p) in ws.windows(2).enumerate() {
+        // 5.1, 2.0: channels, versions
+        if p[1].len() == 1 && matches!(ws.get(i + 2), Some(&("0" | "1"))) { continue; }
+        let Some(k) = part_no(p[1]) else { continue };
+        if !(2..=20).contains(&p[0].chars().count()) || !p[0].chars().all(|c| c.is_alphabetic() && !is_cjk(c)) { continue; }
+        if let Some(t) = translit(p[0]) { out.push(format!("{t}_{k}")); }
+        out.push(format!("{}_{k}", p[0]));
     }
     out
+}
+
+/// The terms of a record, sorted, each once, and whether its file name has them (or only the torrent's).
+pub fn rec_terms(fname: &str, tname: &str) -> Vec<(String, bool)> {
+    let mut ts: Vec<(String, bool)> = vec![];
+    for (s, here) in [(fname, true), (tname, false)] {
+        for w in words(s) { ts.extend(translit(&w).map(|t| (t, here))); ts.push((w, here)); }
+        ts.extend(part_terms(s).into_iter().map(|t| (t, here)));
+    }
+    ts.sort_unstable_by(|a, b| (&a.0, !a.1).cmp(&(&b.0, !b.1)));
+    ts.dedup_by(|b, a| a.0 == b.0);
+    ts
+}
+
+/// Splits a term's records (docid = rank, is it in the file name) into those kept with the term and the rest: half of
+/// the first are the most popular, the others the most popular with the term in the file name. Popular torrents with
+/// hundreds of files used to take all the places of a word that stands in their name. Both parts stay in order.
+pub fn pick_inline(ids: &[(u32, bool)]) -> (Vec<u32>, Vec<u32>) {
+    let mut left = H_INLINE.saturating_sub(H_INLINE / 2);
+    let mut inl = vec![false; ids.len()];
+    for (i, x) in inl.iter_mut().enumerate() {
+        *x = ids.len() <= H_INLINE || i < H_INLINE / 2 || ids[i].1 && left > 0;
+        if *x && i >= H_INLINE / 2 { left = left.saturating_sub(1); }
+    }
+    // not enough of them: by popularity again
+    for x in inl.iter_mut() { if left == 0 || ids.len() <= H_INLINE { break; } if !*x { *x = true; left -= 1; } }
+    let part = |v: bool| ids.iter().zip(&inl).filter(|x| *x.1 == v).map(|x| x.0.0).collect();
+    (part(true), part(false))
 }
 
 pub fn h64(s: &str) -> u64 {
@@ -206,13 +253,11 @@ fn enc_rec(d: &Doc) -> Vec<u8> {
     b
 }
 
-/// term -> docids (ascending = by popularity)
-fn postings(docs: &[Doc]) -> BTreeMap<String, Vec<u32>> {
-    let mut p: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+/// term -> docids (ascending = by popularity), whether the file name has it
+fn postings(docs: &[Doc]) -> BTreeMap<String, Vec<(u32, bool)>> {
+    let mut p: BTreeMap<String, Vec<(u32, bool)>> = BTreeMap::new();
     for (i, d) in docs.iter().enumerate() {
-        let mut ts = tokens(&d.fname);
-        ts.extend(tokens(&d.tname));
-        for t in ts { p.entry(t).or_default().push(i as u32); }
+        for (t, here) in rec_terms(&d.fname, &d.tname) { p.entry(t).or_default().push((i as u32, here)); }
     }
     p
 }
@@ -230,7 +275,7 @@ fn enc_aux(key: &str, items: &[&TermInfo]) -> Vec<u8> {
     b
 }
 
-pub fn has_del_keys(tc: &[char]) -> bool { fuzzy_ok(tc) && !is_digits(tc) }
+pub fn has_del_keys(tc: &[char]) -> bool { fuzzy_ok(tc) && !is_digits(tc) && !tc.contains(&'_') }
 pub fn del_keys(tc: &[char]) -> Vec<Vec<char>> {
     if !has_del_keys(tc) { return vec![]; }
     let mut v: Vec<Vec<char>> = deletes_upto(tc, if tc.len() >= 4 { 2 } else { 1 }).into_iter().filter(|k| k.len() >= 2).collect();
@@ -238,7 +283,7 @@ pub fn del_keys(tc: &[char]) -> Vec<Vec<char>> {
     v
 }
 pub fn pre_keys(tc: &[char]) -> Vec<Vec<char>> {
-    if tc.len() < 4 { return vec![]; }
+    if tc.len() < 4 || tc.contains(&'_') { return vec![]; }
     let mut keys: HashSet<Vec<char>> = HashSet::new();
     for l in 3..=(tc.len() - 1).min(PRE_MAX) {
         keys.insert(tc[..l].to_vec());
@@ -382,15 +427,17 @@ pub fn build(tors: &[Tor], d: &Dicts, c: &Cfg, files: &mut Out) {
     let (mut inline_recs, mut deep_recs, mut deep_bytes, mut npost) = (0usize, 0usize, 0usize, 0usize);
     let cap = H_INLINE + c.deep;
     let nterms = post.len();
+    let mut list = crate::words::Packer::new(vec![]).expect("word list");
     for (term, ids) in &post {
         let df = ids.len() as u64; npost += ids.len();
+        if crate::words::dict_word(term) { list.push(term.as_bytes(), df).expect("word list"); }
         let ids = &ids[..ids.len().min(cap)];
-        let (inl, dp) = ids.split_at(ids.len().min(H_INLINE));
+        let (inl, dp) = pick_inline(ids);
         let cat = |xs: &[u32]| xs.iter().flat_map(|&i| recs[i as usize].iter().copied()).collect::<Vec<u8>>();
-        let blob = zr.z(&cat(inl));
+        let blob = zr.z(&cat(&inl));
         let (mut dfile, mut doff, mut dlen) = (0u64, 0u64, 0u64);
         if !dp.is_empty() {
-            let db = zr.z(&cat(dp));
+            let db = zr.z(&cat(&dp));
             if deep_files.is_empty() || deep_cur.len() + db.len() > c.shard {
                 if !deep_files.is_empty() { files.push((deep_files.last().unwrap().clone(), std::mem::take(&mut deep_cur))); }
                 deep_files.push(format!("deep-{:03}.bin", deep_files.len()));
@@ -412,6 +459,7 @@ pub fn build(tors: &[Tor], d: &Dicts, c: &Cfg, files: &mut Out) {
     freq.sort_by(|a, b| b.1.cmp(&a.1));
     let fb: String = freq.iter().map(|(t, d)| format!("{t}\t{d}\n")).collect();
     files.push(("freq.bin".into(), zlib9(fb.as_bytes())));
+    files.push(("terms.bin".into(), list.finish().expect("word list")));
     files.push(("tors.bin".into(), tors.iter().flat_map(|t| t.ih).collect()));
     let has_peers = tors.iter().any(|t| !t.pa.is_empty());
     if has_peers {
@@ -435,12 +483,12 @@ pub fn build(tors: &[Tor], d: &Dicts, c: &Cfg, files: &mut Out) {
     }).collect();
     let mut root = serde_json::json!({"fmt": 5, "codec": "zstd", "H": H_INLINE, "deep_cap": c.deep, "ndocs": docs.len(),
         "ntorrents": tors.len(), "nterms": nterms, "nfreq": freq.len(), "postings": npost, "zdict": d.rec_name,
-        "freq": "freq.bin", "tors": "tors.bin", "deep": deep_files, "deep_bytes": deep_bytes, "inline_recs": inline_recs, "deep_recs": deep_recs});
+        "freq": "freq.bin", "terms": "terms.bin", "tors": "tors.bin", "deep": deep_files, "deep_bytes": deep_bytes, "inline_recs": inline_recs, "deep_recs": deep_recs});
     root["main"] = buckets(main, c.main_kb * 1000.0, "main", None, None, c.shard, files);
     root["size"] = buckets(size_entries, c.aux_kb * 1000.0, "size", None, None, c.shard, files);
     if has_peers { root["peers"] = serde_json::json!("peers.bin"); root["peer_slots"] = serde_json::json!(PEER_SLOTS); }
     let mut zd = Z::new(c.level, &d.del);
-    root["del"] = aux_buckets(&tinfo, DEL_TOP, del_keys, c.aux_kb * 1000.0, "del", Some(&mut zd), Some(&d.del_name), c.shard, files, c.pass_pairs);
+    if !c.no_del { root["del"] = aux_buckets(&tinfo, DEL_TOP, del_keys, c.aux_kb * 1000.0, "del", Some(&mut zd), Some(&d.del_name), c.shard, files, c.pass_pairs); }
     let mut zp = Z::new(c.level, &d.pre);
     root["pre"] = aux_buckets(&tinfo, PRE_TOP, pre_keys, c.aux_kb * 1000.0, "pre", Some(&mut zp), Some(&d.pre_name), c.shard, files, c.pass_pairs);
     files.push(("root.json".into(), serde_json::to_vec(&root).unwrap()));
@@ -489,6 +537,7 @@ pub fn parse_tor(line: &str, c: &Cfg) -> Option<Tor> {
     let files = v["files"].as_array()?.iter().filter_map(|f| Some((f[0].as_str()?, f[1].as_u64()?))).enumerate()
         .map(|(i, (p, s))| (i as u32, p, s)).collect::<Vec<_>>();
     let files = keep_files(files, c);
+    if crate::banned::name(v["name"].as_str().unwrap_or("")) || files.iter().any(|f| crate::banned::name(&f.1)) { return None; }
     let seeders = v["seeders"].as_u64().or_else(|| v["np"].as_u64()).unwrap_or(0);
     let pa: Vec<[u8; 6]> = v["pa"].as_array().map(|a| a.iter().filter_map(|x| {
         let sa: std::net::SocketAddr = x.as_str()?.parse().ok()?;

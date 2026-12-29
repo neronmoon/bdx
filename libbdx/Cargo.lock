@@ -58,6 +58,7 @@ dependencies = [
  "rayon",
  "reqwest",
  "serde_json",
+ "sha2",
  "tokio",
 ]
 

@@ -36,6 +36,8 @@ pub struct Asker {
     pub near_whole: Option<NearWhole>,
     pub net: Arc<Net>,
     pub whole: Option<Whole>,
+    /// There is a copy to ask: none may be known at first.
+    pub whole_on: Arc<AtomicBool>,
     /// Ends the search even if someone is still silent.
     pub limit: Duration,
     /// Of a hundred ranges so many are asked twice, to see whether a node hides something.
@@ -117,7 +119,7 @@ pub fn cover(peers: &[(Arc<Peer>, Seg, Duration)], s: Seg, avoid: &HashSet<Id>) 
 }
 
 impl Asker {
-    pub fn new(net: Arc<Net>, whole: Option<Whole>) -> Asker { Asker { near_whole: None, net, whole, limit: Duration::from_secs(1), doubt: 5, own: None, silent: Default::default(), pace: Default::default(), count: Default::default() } }
+    pub fn new(net: Arc<Net>, whole: Option<Whole>) -> Asker { Asker { near_whole: None, net, whole, whole_on: Arc::new(AtomicBool::new(true)), limit: Duration::from_secs(1), doubt: 5, own: None, silent: Default::default(), pace: Default::default(), count: Default::default() } }
 
     pub async fn find(&self, q: &Query, limit: usize) -> Answer { self.watch(q, limit, None).await }
 
@@ -162,7 +164,7 @@ impl Asker {
             a.asked += 1;
         }
         let enough = Arc::new(AtomicBool::new(false));
-        if let Some(w) = &self.whole {
+        if let Some(w) = self.whole.as_ref().filter(|_| self.whole_on.load(Relaxed)) {
             // now and then it is tried at once: the line may be better now
             let spare = !peers.is_empty() && self.pace.load(Relaxed) > SLOW && self.count.fetch_add(1, Relaxed) % 20 != 19;
             let (w, q, enough) = (w.clone(), q.clone(), enough.clone());
@@ -260,7 +262,7 @@ impl Asker {
         a.checked = if a.whole { 65536 } else { 65536 - circle.left };
         a.hits = top(&rows, limit);
         // it has not come in time: that says something about the line too
-        if self.whole.is_some() && !a.whole && start.elapsed() >= self.limit { let p = self.pace.load(Relaxed); self.pace.store((p * 3 + 2 * self.limit.as_millis() as u32) / 4, Relaxed); }
+        if self.whole.is_some() && self.whole_on.load(Relaxed) && !a.whole && start.elapsed() >= self.limit { let p = self.pace.load(Relaxed); self.pace.store((p * 3 + 2 * self.limit.as_millis() as u32) / 4, Relaxed); }
         // answers on their way are of no use to anyone
         run.abort_all();
         a
@@ -307,7 +309,7 @@ impl Asker {
             });
         }
         if let Some(s) = self.own.clone() { let w = words.to_vec(); run.spawn(async move { tokio::task::spawn_blocking(move || s.near(&w.iter().map(|w| w.as_str()).collect::<Vec<_>>()).ok()).await.ok()? }); }
-        if let Some(f) = &self.near_whole { let f = f(words.to_vec()); run.spawn(async move { tokio::time::timeout(Duration::from_millis(1500), f).await.ok()?.ok() }); }
+        if let Some(f) = self.near_whole.as_ref().filter(|_| self.whole_on.load(Relaxed)) { let f = f(words.to_vec()); run.spawn(async move { tokio::time::timeout(Duration::from_millis(1500), f).await.ok()?.ok() }); }
         while let Some(r) = run.join_next().await {
             for (i, v) in r.ok().flatten().unwrap_or_default().into_iter().enumerate().take(words.len()) { for (w, n, k) in v { let e = sum[i].entry(w).or_insert((0, k)); e.0 += n; } }
         }

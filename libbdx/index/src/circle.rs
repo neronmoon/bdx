@@ -5,6 +5,7 @@ use crate::search::Meta;
 use anyhow::{bail, Context, Result};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::path::Path;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -15,7 +16,8 @@ pub struct Piece { pub name: String, pub size: u64, pub sha256: [u8; 32] }
 pub struct Part { pub path: String, pub meta: Meta, pub pieces: Vec<Piece> }
 
 #[derive(Clone, Debug)]
-pub struct Circle { pub time: i64, pub key: [u8; 32], pub parts: Vec<Part>, pub records: Option<Records> }
+pub struct Circle { pub time: i64, pub key: [u8; 32], pub parts: Vec<Part>, pub records: Option<Records>, /// still in the parts, but removed since
+    pub gone: HashSet<[u8; 20]> }
 
 const META: [&str; 9] = ["dict", "files", "groups", "hint_pages", "rules", "sectors", "term_pages", "torrents", "v"];
 
@@ -25,7 +27,8 @@ pub fn part(dir: &Path) -> Result<Part> {
     let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("seg.json"))?)?;
     let meta = Meta::new(|k| v[k].as_u64())?;
     let mut names: Vec<String> = std::fs::read_dir(dir)?.map(|f| Ok(f?.file_name().to_string_lossy().into_owned())).collect::<Result<_>>()?;
-    names.retain(|n| n.ends_with(".bin"));
+    // keys.bin is what a node keeps for itself
+    names.retain(|n| n.ends_with(".bin") && n != "keys.bin");
     names.sort();
     let pieces: Vec<Piece> = names.into_par_iter().map(|name| {
         let mut f = std::fs::File::open(dir.join(&name))?;
@@ -40,7 +43,10 @@ pub fn part(dir: &Path) -> Result<Part> {
 }
 
 impl Circle {
-    pub fn sign(parts: Vec<Part>, records: Option<Records>, time: i64, key: &SigningKey) -> Vec<u8> {
+    pub fn sign(parts: Vec<Part>, records: Option<Records>, time: i64, key: &SigningKey) -> Vec<u8> { Circle::sign_without(parts, records, &[], time, key) }
+
+    /// The same when some torrents of the parts are not to be shown any more.
+    pub fn sign_without(parts: Vec<Part>, records: Option<Records>, gone: &[[u8; 20]], time: i64, key: &SigningKey) -> Vec<u8> {
         let list = parts.iter().map(|p| {
             let m = &p.meta;
             let vals = [m.dict as i64, m.files as i64, m.groups as i64, m.hint_pages as i64, crate::text::RULES as i64, m.sectors as i64, m.term_pages as i64, m.torrents as i64, 1];
@@ -52,6 +58,7 @@ impl Circle {
         }).collect();
         let mut b = B::dict([("key", B::str(key.verifying_key().as_bytes())), ("parts", B::List(list)), ("t", B::Int(time)), ("v", B::Int(1))]);
         if let Some(r) = records { b.set("records", B::dict([("heads", B::Bytes(r.heads.concat())), ("path", B::str(r.path))])); }
+        if !gone.is_empty() { b.set("gone", B::Bytes(gone.concat())); }
         b.set("sig", B::str(key.sign(&b.encode()).to_bytes()));
         b.encode()
     }
@@ -76,7 +83,7 @@ impl Circle {
             let heads = r.get("heads").and_then(|h| h.bytes()).filter(|h| h.len() == 256 * 32).context("bad heads")?;
             Ok::<_, anyhow::Error>(Records { path: r.get("path").and_then(|p| p.text()).context("no path")?.into(), heads: heads.chunks(32).map(|h| h.try_into().unwrap()).collect() })
         }).transpose()?;
-        Ok(Circle { records, time: b.get("t").and_then(|t| t.int()).context("no time")?, key, parts })
+        Ok(Circle { gone: b.get("gone").and_then(|g| g.bytes()).unwrap_or(&[]).chunks_exact(20).map(|g| g.try_into().unwrap()).collect(), records, time: b.get("t").and_then(|t| t.int()).context("no time")?, key, parts })
     }
 }
 

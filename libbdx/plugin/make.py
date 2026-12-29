@@ -5,7 +5,7 @@ import base64, os, re, sys, zlib
 here = os.path.dirname(os.path.abspath(__file__))
 copies = sys.argv[1:] or ["https://bdx.balc.one/net"]
 src, imports = {}, {"import base64"}
-for f in ("bdxindex", "h2", "ed", "engine"):
+for f in ("bdxindex", "h2", "ed", "mirrors", "engine"):
     s = open(os.path.join(here, "src", f + ".py"), encoding="utf-8").read()
     s = re.sub(r'^"""[\s\S]*?"""\n', "", s)
     for l in re.findall(r"^(?:import|from) .*\n", s, re.M):
@@ -30,6 +30,6 @@ COPIES = {copies!r}
 '''
 # ed.py has short names of its own
 ed = re.sub(r"\b(P|L|D|I|BASE)\b", lambda m: "_ED_" + m[1], src["ed"])
-out += "\n\n\n".join([src["bdxindex"], src["h2"], ed, src["engine"]]) + f'\n\n\nDICT = zlib.decompress(base64.b64decode("""{d}"""))\n'
+out += "\n\n\n".join([src["bdxindex"], src["h2"], ed, src["mirrors"], src["engine"]]) + f'\n\n\nDICT = zlib.decompress(base64.b64decode("""{d}"""))\n'
 open(os.path.join(here, "bdx.py"), "w", encoding="utf-8").write(out)
 print(f"bdx.py: {len(out.encode()) // 1000} KB")

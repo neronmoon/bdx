@@ -12,6 +12,7 @@ use bdx_index::search::Hit;
 use bdx_net::Seg;
 use bdx_node::docs::Kind;
 use bdx_node::node::{Node, Options};
+use bdx_node::publish::{Publish, Where};
 use bdx_node::release::{self, Cond, Msg, Op, Release, Want};
 use bdx_node::social::{now, Event, News, Topic};
 use bdx_node::store::{part_of, Ih};
@@ -19,6 +20,7 @@ use ed25519_dalek::SigningKey;
 use json::{fields_in, fields_out, hex, key_in};
 use serde_json::{json, Value};
 use std::path::PathBuf;
+use std::time::Duration;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
 
@@ -28,7 +30,8 @@ pub struct Api { pub node: Arc<Node>, dir: PathBuf, /// Why it rests: traffic co
 fn s<'a>(p: &'a Value, k: &str) -> Result<&'a str> { p[k].as_str().with_context(|| format!("no {k}")) }
 fn id(p: &Value, k: &str) -> Result<Ih> { key_in(s(p, k)?).with_context(|| format!("a bad {k}")) }
 
-/// {"dir": …, "disk": bytes, "upload": bytes/s, "role": auto|node|helper (keeps nothing)|client (only asks), "port": n, "mirrors": [address or {url, key}], "join": [address], "connections": n, "crawl": packets/s, "trackers": [http://host:port that show all they have], "dht": bool, "router": bool}
+/// {"dir": …, "disk": bytes, "upload": bytes/s, "role": auto|node|helper (keeps nothing)|client (only asks), "port": n, "mirrors": [address or {url, key}], "join": [address], "connections": n, "crawl": packets/s, "trackers": [http://host:port that show all they have], "dht": bool, "router": bool,
+///  "publish": {"to": folder or https://host/bucket/prefix, "id", "secret", "region": for S3, "url": how others reach it, "every": s}}
 pub fn options(c: &Value) -> Result<Options> {
     let mut o = Options::new(s(c, "dir")?.as_ref());
     let n = |k: &str| -> Result<Option<u64>> { match &c[k] { Value::Null => Ok(None), v => Ok(Some(v.as_u64().with_context(|| format!("a bad {k}"))?)) } };
@@ -39,6 +42,11 @@ pub fn options(c: &Value) -> Result<Options> {
     if let Some(v) = n("connections")? { o.most = v as usize; o.rules.links = o.rules.links.min(v as usize / 2); }
     if let Some(v) = c["crawl"].as_f64() { o.work.packets = v; }
     for t in c["trackers"].as_array().into_iter().flatten() { o.work.lists.push(t.as_str().filter(|t| t.starts_with("http://")).context("a bad tracker")?.into()); }
+    if let p @ Value::Object(_) = &c["publish"] {
+        let to = s(p, "to")?;
+        let to = if to.contains("://") { Where::Store { url: to.into(), id: s(p, "id")?.into(), secret: s(p, "secret")?.into(), region: p["region"].as_str().unwrap_or("auto").into() } } else { Where::Folder(to.into()) };
+        o.publish = Some(Publish { to, url: s(p, "url")?.into(), every: Duration::from_secs(p["every"].as_u64().unwrap_or(3600).max(60)), keep: Duration::from_secs(86400) });
+    }
     if let Some(v) = c["dht"].as_bool() { o.dht = v; }
     if let Some(v) = c["router"].as_bool() { o.open = v; }
     for m in c["mirrors"].as_array().into_iter().flatten() {
@@ -251,8 +259,8 @@ impl Api {
                 if let B::Dict(d) = draft::draft(s(p, "from")?, p["lang"].as_str().unwrap_or("en")).await? { for (k, v) in d { let k = std::str::from_utf8(&k)?; b.set(k, v); } }
                 json!({ "fields": fields_out(&b) })
             }
-            // copies of the index that the application gave
-            "mirrors" => json!({ "mirrors": n.mirrors.iter().map(|m| json!({ "url": m.0, "key": m.1.map(|k| hex(&k)) })).collect::<Vec<_>>() }),
+            // copies of the index that the application gave, those that others told of, and why ours was not sent
+            "mirrors" => json!({ "found": n.others.list().iter().map(|m| json!({ "url": m.url, "key": hex(&m.key), "time": m.t })).collect::<Vec<_>>(), "publishing": n.published.lock().unwrap().clone(), "mirrors": n.mirrors.iter().map(|m| json!({ "url": m.0, "key": m.1.map(|k| hex(&k)) })).collect::<Vec<_>>() }),
             "release_get" => release(&n.social.release(id(p, "rid")?).await.context("not found")?),
             "releases" => { let (v, checked) = n.social.find(&want(p)?, limit).await; json!({ "releases": v.iter().map(release).collect::<Vec<_>>(), "checked": checked as f64 / 65536.0 }) }
             "subscribe" => json!({ "sid": n.social.subscribe(topic(p)?) }),

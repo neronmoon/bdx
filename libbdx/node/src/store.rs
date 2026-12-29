@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, RwLock};
 
 pub type Ih = [u8; 20];
@@ -32,7 +33,18 @@ const BUDGET: u32 = 400;
 #[derive(Clone, Copy)]
 struct Key { ih: Ih, sum: Sum, tid: u32 }
 
-struct Layer { id: u32, disk: Disk, meta: Meta, keys: Vec<Key> }
+struct Layer { id: u32, disk: Disk, meta: Meta, keys: Vec<Key>, dir: PathBuf, /// how many copy its files now
+    used: AtomicU32, /// its folder goes with the last of them
+    over: AtomicBool }
+
+impl Layer {
+    fn leave(&self) { if self.over.load(SeqCst) && self.used.load(SeqCst) == 0 { let _ = std::fs::remove_dir_all(&self.dir); } }
+}
+
+/// Layers whose files are being copied.
+pub struct Held { pub layers: Vec<(u32, PathBuf)>, /// in the layers, but not to be shown
+    pub gone: Vec<Ih>, of: Vec<Arc<Layer>> }
+impl Drop for Held { fn drop(&mut self) { for l in &self.of { l.used.fetch_sub(1, SeqCst); l.leave(); } } }
 
 impl Layer {
     fn open(dir: &Path, id: u32) -> Result<Layer> {
@@ -40,7 +52,7 @@ impl Layer {
         let (disk, meta) = Disk::open(&d)?;
         let keys: Vec<Key> = std::fs::read(d.join("keys.bin"))?.chunks_exact(32).map(|c| Key { ih: c[..20].try_into().unwrap(), sum: c[20..28].try_into().unwrap(), tid: u32::from_le_bytes(c[28..].try_into().unwrap()) }).collect();
         if keys.len() != meta.torrents as usize { bail!("a broken layer"); }
-        Ok(Layer { id, disk, meta, keys })
+        Ok(Layer { id, disk, meta, keys, dir: d, used: Default::default(), over: Default::default() })
     }
 
     fn at(&self, ih: &Ih) -> Option<&Key> { self.keys.binary_search_by(|k| k.ih.cmp(ih)).ok().map(|i| &self.keys[i]) }
@@ -442,8 +454,21 @@ impl Store {
         *log = std::fs::OpenOptions::new().append(true).open(&path)?;
         drop((s, log));
         let _ = std::fs::remove_file(self.dir.join(format!("journal.{before}")));
-        for l in old { let _ = std::fs::remove_dir_all(self.dir.join(l.id.to_string())); }
+        for l in old { l.over.store(true, SeqCst); l.leave(); }
         Ok(())
+    }
+
+    /// Its layers as they are; they are not replaced while this is held.
+    pub fn hold(&self) -> Held {
+        let layers: Vec<Arc<Layer>>;
+        let mut gone: HashSet<Ih> = HashSet::new();
+        {
+            let s = self.state.read().unwrap();
+            layers = s.layers.clone();
+            for l in &layers { l.used.fetch_add(1, SeqCst); }
+            for d in s.dead.values() { for ih in d { if s.sum_of(ih).is_none() { gone.insert(*ih); } } }
+        }
+        Held { layers: layers.iter().map(|l| (l.id, self.dir.join(l.id.to_string()))).collect(), gone: gone.into_iter().collect(), of: layers }
     }
 
     /// Everything of a range, for tests and copies.

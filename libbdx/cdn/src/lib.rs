@@ -1,5 +1,6 @@
 //! A copy of the index on a CDN. A query is a few rounds of small reads at once, over a few HTTP/2 connections;
 //! a read that hangs is asked again over another one.
+pub mod s3;
 use anyhow::{bail, Context, Result};
 use bdx_index::build::{piece, Tor, PIECE};
 use bdx_index::circle::Circle;
@@ -123,6 +124,9 @@ impl Cdn {
         Ok(Cdn { rt, net, base, circle })
     }
 
+    /// Another small file of the copy, by its name.
+    pub fn file(&self, name: &str) -> Result<Vec<u8>> { self.rt.block_on(self.net.clone().once(0, format!("{}/{name}", self.base), None)) }
+
     /// Reads done, asked again, bytes.
     pub fn counts(&self) -> (u64, u64, u64) { (self.net.reads.load(Relaxed), self.net.again.load(Relaxed), self.net.bytes.load(Relaxed)) }
 
@@ -131,6 +135,8 @@ impl Cdn {
             let files = Part { cdn: self, path: p.path.clone() };
             let mut s = Search::new(&files, &p.meta);
             s.budget = BUDGET;
+            let only = |ih: &[u8; 20]| !self.circle.gone.contains(ih);
+            if !self.circle.gone.is_empty() { s.only = Some(&only); }
             s.find(q, limit)
         };
         let got: Vec<Found> = std::thread::scope(|s| {

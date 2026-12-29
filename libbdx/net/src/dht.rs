@@ -27,6 +27,8 @@ pub struct Dht {
     nodes: Mutex<HashMap<SocketAddr, Key>>,
     file: Option<PathBuf>,
     first: Vec<String>,
+    /// Copies of the index to tell of; empty: we are not asked.
+    offers: Mutex<Vec<B>>,
     /// Questions sent so far.
     pub sent: std::sync::atomic::AtomicU64,
 }
@@ -58,7 +60,7 @@ impl Dht {
         let saved = file.as_ref().and_then(|p| std::fs::read(p).ok()).unwrap_or_default();
         let nodes = saved.chunks_exact(26).filter_map(|c| Some((v4(&c[20..])?, c[..20].try_into().ok()?))).collect();
         let first = if first.is_empty() { ROUTERS.map(String::from).to_vec() } else { first };
-        let d = Arc::new(Dht { net: Arc::downgrade(net), id: rand::random(), asked: Default::default(), nodes: Mutex::new(nodes), file, first, sent: Default::default() });
+        let d = Arc::new(Dht { net: Arc::downgrade(net), id: rand::random(), asked: Default::default(), nodes: Mutex::new(nodes), file, first, offers: Default::default(), sent: Default::default() });
         let mut rx = net.take_dht();
         let w = Arc::downgrade(&d);
         tokio::spawn(async move { while let Some((from, b)) = rx.recv().await { let Some(d) = w.upgrade() else { return }; d.heard(from, &b); } });
@@ -104,8 +106,34 @@ impl Dht {
                 let r = B::dict([("r", B::dict([("id", B::str(self.id))])), ("t", t.clone()), ("y", B::str("r"))]);
                 if let Some(n) = self.net.upgrade() { let _ = n.send_dht(from, &r.encode()); }
             }
+            // where copies of the index are, for those who cannot speak QUIC
+            Some(b"q") if m.get("q").and_then(|q| q.bytes()) == Some(b"bdx_mirrors") => {
+                let Some(t) = m.get("t").filter(|t| t.bytes().is_some_and(|t| t.len() <= 16)) else { return };
+                let mut l = self.offers.lock().unwrap().clone();
+                if l.is_empty() { return; }
+                // never longer than the question: with a forged address of the sender nobody is flooded through us
+                loop {
+                    let r = B::dict([("r", B::dict([("id", B::str(self.id)), ("mirrors", B::List(l.clone()))])), ("t", t.clone()), ("y", B::str("r"))]).encode();
+                    if r.len() <= b.len() { if let Some(n) = self.net.upgrade() { let _ = n.send_dht(from, &r); } return; }
+                    if l.pop().is_none() { return; }
+                }
+            }
             _ => {}
         }
+    }
+
+    pub fn offer(&self, l: Vec<B>) { *self.offers.lock().unwrap() = l; }
+
+    /// Cards of copies, from those announced under this key; nothing in them is checked yet.
+    pub async fn mirrors(self: &Arc<Self>, key: Key) -> Vec<B> {
+        let mut run = tokio::task::JoinSet::new();
+        for a in self.find(key, false, Duration::from_secs(8)).await.into_iter().take(16) {
+            let d = self.clone();
+            run.spawn(async move { d.ask(a, "bdx_mirrors", B::dict([("pad", B::Bytes(vec![0; 1100]))])).await });
+        }
+        let mut v = vec![];
+        while let Some(r) = run.join_next().await { if let Ok(Some(r)) = r { v.extend(r.get("mirrors").and_then(|l| l.list()).unwrap_or(&[]).iter().take(16).cloned()); } }
+        v
     }
 
     async fn ask(&self, to: SocketAddr, q: &str, mut a: B) -> Option<B> {

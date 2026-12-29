@@ -45,7 +45,8 @@ class Copy:
         c = bdecode(raw)[0]
         sig = c.pop(b"sig")
         if key and c[b"key"] != key or not verify(c[b"key"], bencode(c), sig): raise ValueError("a bad signature")
-        cache = {}
+        cache, gone = {}, c.get(b"gone", b"")
+        self.gone = {gone[i:i + 20] for i in range(0, len(gone), 20)}  # still in the parts, but removed since
         self.parts = [Index(Cdn(self.http, p[b"path"].decode(), cache), {k.decode(): v for k, v in p[b"meta"].items()}, DICT) for p in c[b"parts"]]
 
     def search(self, text, limit=100, tell=None):
@@ -65,10 +66,11 @@ class Copy:
 
         def once(h):
             with lock:
-                if h["ih"] not in told: told.add(h["ih"]); tell(h)
+                if h["ih"] not in told and h["ih"] not in self.gone: told.add(h["ih"]); tell(h)
         with ThreadPoolExecutor(len(self.parts)) as ex: got = list(ex.map(lambda p: p.find(q, limit, 600, tell and once), self.parts))
         hits = {}
         for h in (h for g in got for h in g[0]):
+            if h["ih"] in self.gone: continue
             if h["ih"] not in hits or hits[h["ih"]]["peers"] < h["peers"]: hits[h["ih"]] = h
         out = sorted(hits.values(), key=lambda h: (-h["peers"], h["ih"]))
         return out[:limit], len(out) > limit or any(g[1] for g in got)
@@ -128,7 +130,15 @@ class bdx:
         try:
             if nearby(what, 200, show): return
         except (OSError, ValueError, KeyError): pass
-        for base in COPIES:
-            try: return Copy(base).search(what, 200, show) and None
-            except (OSError, ValueError) as e: last = e
+        # the addresses given, then those heard of before, then whoever is found in the DHT
+        tried = set()
+        for more in (lambda: [(c, None) for c in COPIES], remembered, wander):
+            for base, key in (c[:2] for c in more()[:8]):
+                if base in tried: continue
+                tried.add(base)
+                try:
+                    c = Copy(base, key)
+                    c.search(what, 200, show)
+                    return look(c.http)
+                except (OSError, ValueError, KeyError) as e: last = e
         print(f"bdx: {last}", file=sys.stderr)

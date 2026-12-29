@@ -1,0 +1,31 @@
+[package]
+name = "bdx-desktop"
+version = "0.1.0"
+edition = "2021"
+description = "Desktop client of bdx on GPUI: search every file in public torrents, download and play it"
+
+# A workspace of its own: the terminal clients build without GPUI and keep their lock file.
+[workspace]
+
+[features]
+# Drives the real window from a script (screenshots, clicks); debug builds only, see check.sh.
+driver = ["gpui-kit/driver"]
+
+[dependencies]
+anyhow = "1"
+bdx-bt = { path = "../bt" }
+bdx-search = { path = "../search" }
+gpui-kit = "1.1"
+regex = "1"
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+[profile.release]
+strip = true

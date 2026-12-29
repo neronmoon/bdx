@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=bdx
+Comment=Search every file in public torrents
+Exec=bdx-desktop
+Icon=bdx-desktop
+Terminal=false
+Categories=Network;FileTransfer;
+StartupWMClass=bdx-desktop

@@ -4,6 +4,7 @@ __pycache__/
 *.pyc
 crawler/target/
 client-rs/target/
+client-rs/desktop/target/
 client-rs/search/.parity/
 /ih.tsv
 /ih.meta.jsonl

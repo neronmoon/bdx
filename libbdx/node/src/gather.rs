@@ -31,13 +31,17 @@ pub struct Work {
     pub again: Duration,
     /// Trackers (host:port, UDP) that are asked before a torrent is taken for dead.
     pub trackers: Vec<String>,
+    /// Trackers that show all they have (http://host:port): every hour a few nodes, by lot, read each of them.
+    pub lists: Vec<String>,
+    /// The hour of the lot.
+    pub hour: Duration,
     /// Peers at home addresses are peers too; only for tests.
     pub local: bool,
 }
 
 impl Default for Work {
     fn default() -> Work {
-        Work { packets: 10.0, dial: Duration::from_secs(1), week: Duration::from_secs(7 * 86400), hourly: 10.0, doubt: 0.05, again: Duration::from_secs(600), local: false,
+        Work { packets: 10.0, dial: Duration::from_secs(1), week: Duration::from_secs(7 * 86400), hourly: 10.0, doubt: 0.05, again: Duration::from_secs(600), local: false, lists: vec![], hour: Duration::from_secs(3600),
             trackers: ["tracker.opentrackr.org:1337", "open.stealth.si:80", "tracker.torrent.eu.org:451", "exodus.desync.com:6969"].map(String::from).to_vec() }
     }
 }
@@ -67,7 +71,14 @@ enum Why {
     Doubt(Option<Id>),
 }
 
-struct Job { ih: Ih, why: Why, node: Option<SocketAddr>, peers: Vec<SocketAddr> }
+/// Who named a torrent, and so may know its peers.
+#[derive(Clone, Debug)]
+enum From { Nobody, Node(SocketAddr), Tracker(Arc<str>) }
+
+struct Job { ih: Ih, why: Why, node: From, peers: Vec<SocketAddr> }
+/// Nodes that read one tracker in one hour, and how much of what they find there each takes up.
+const READERS: f64 = 3.0;
+const TAKE: usize = 1000;
 
 type Short = [u8; 8];
 fn short(ih: &Ih) -> Short { ih[..8].try_into().unwrap() }
@@ -95,6 +106,8 @@ pub struct Gather {
     tried: Mutex<HashMap<Short, (Instant, u32)>>,
     /// Torrents whose only source is this address.
     single: Mutex<HashMap<[u8; 9], Vec<Instant>>>,
+    /// Trackers and the hour when we read them last.
+    read: Mutex<HashMap<String, u64>>,
     turn: tokio::sync::Mutex<()>,
     dead: Mutex<Dead>,
     counts: Mutex<HashMap<Ih, Count>>,
@@ -114,7 +127,7 @@ fn hash(parts: &[&[u8]]) -> u64 { let mut h = Sha256::new(); for p in parts { h.
 
 impl Gather {
     pub fn start(net: Arc<Net>, store: Arc<Store>, dht: Arc<Dht>, work: Work, file: PathBuf) -> Arc<Gather> {
-        let g = Arc::new(Gather { net, store, dht, work, file, pool: Default::default(), jobs: Default::default(), busy: Default::default(), ready: Default::default(), tried: Default::default(), single: Default::default(), turn: Default::default(),
+        let g = Arc::new(Gather { net, store, dht, work, file, pool: Default::default(), jobs: Default::default(), busy: Default::default(), ready: Default::default(), tried: Default::default(), single: Default::default(), turn: Default::default(), read: Default::default(),
             dead: Default::default(), counts: Default::default(), done: Default::default(), found: Default::default(), given: Default::default(), forged: Default::default(), buried: Default::default(), seen: Default::default(), stop: Default::default() });
         g.load();
         macro_rules! forever { ($wait:expr, |$g:ident| $body:expr) => {{
@@ -132,6 +145,7 @@ impl Gather {
                 None => { let _ = tokio::time::timeout(Duration::from_secs(1), g.ready.notified()).await; }
             }
         }); }
+        if !g.work.lists.is_empty() { forever!(g.work.hour / 20, |g| g.lists().await); }
         if g.work.packets > 0.0 { forever!((g.work.week / 5000).min(Duration::from_secs(60)), |g| g.count().await); }
         forever!((g.work.week / 2000).min(Duration::from_secs(300)), |g| { let g = g.clone(); let _ = tokio::task::spawn_blocking(move || g.settle()).await; });
         g
@@ -179,13 +193,37 @@ impl Gather {
     }
 
     /// A torrent that the user has met: a magnet link, a file.
-    pub fn add(&self, ih: Ih, peers: Vec<SocketAddr>) { let why = if self.store.seg().has(part_of(&ih)) { Why::Ours } else { Why::Theirs }; if self.store.has(&ih).is_none() { self.tried.lock().unwrap().remove(&short(&ih)); self.push(Job { ih, why, node: None, peers }, true); } }
+    pub fn add(&self, ih: Ih, peers: Vec<SocketAddr>) { let why = if self.store.seg().has(part_of(&ih)) { Why::Ours } else { Why::Theirs }; if self.store.has(&ih).is_none() { self.tried.lock().unwrap().remove(&short(&ih)); self.push(Job { ih, why, node: From::Nobody, peers }, true); } }
 
     /// Not more often than the user allows, whatever the packets were sent for.
-    async fn pace(&self, before: u64) {
-        // nodes in the network: ten copies of everything, and what a neighbour keeps on average
+    /// Nodes in the network: ten copies of everything, and what a neighbour keeps on average.
+    fn nodes(&self) -> f64 {
         let kept: Vec<f64> = self.net.peers().iter().map(|p| p.card().seg.len as f64).filter(|l| *l > 0.0).collect();
-        let nodes = if kept.is_empty() { 1.0 } else { 10.0 * 65536.0 * kept.len() as f64 / kept.iter().sum::<f64>() };
+        if kept.is_empty() { 1.0 } else { 10.0 * 65536.0 * kept.len() as f64 / kept.iter().sum::<f64>() }
+    }
+
+    /// Trackers that fell to us this hour.
+    async fn lists(self: &Arc<Self>) {
+        let hour = (SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64()) / self.work.hour.as_secs_f64()) as u64;
+        // a small network is not to be known by ten copies: never fewer than the neighbours that we see
+        let share = READERS / self.nodes().max(self.net.peers().len() as f64 + 1.0);
+        for t in &self.work.lists {
+            if self.stop.load(Relaxed) || hash(&[&self.net.id, &hour.to_be_bytes(), t.as_bytes()]) as f64 / u64::MAX as f64 > share { continue; }
+            { let mut r = self.read.lock().unwrap(); if r.get(t) == Some(&hour) { continue; } r.insert(t.clone(), hour); }
+            // some of the list at random: other readers take others
+            let (mut some, mut n): (Vec<Ih>, usize) = (vec![], 0);
+            let new = |ih: &Ih| self.store.has(ih).is_none() && self.tried.lock().unwrap().get(&short(ih)).is_none_or(|t| t.0 <= Instant::now());
+            let _ = crate::tracker::list(t, Duration::from_secs(120), |ih| {
+                if !new(&ih) { return; }
+                n += 1;
+                if some.len() < TAKE { some.push(ih); } else { let i = rand::thread_rng().gen_range(0..n); if i < TAKE { some[i] = ih; } }
+            }).await;
+            self.met(some, From::Tracker(t.as_str().into())).await;
+        }
+    }
+
+    async fn pace(&self, before: u64) {
+        let nodes = self.nodes();
         let rate = self.work.packets.min(TOGETHER / nodes).max(0.1);
         let sent = self.dht.sent.load(Relaxed).saturating_sub(before);
         tokio::time::sleep(Duration::from_secs_f64((sent as f64 / rate).min(600.0))).await;
@@ -225,24 +263,24 @@ impl Gather {
                 None => { p.remove(&id); }
             }
         }
-        if let Some(s) = r { self.met(s.hashes, node).await; }
+        if let Some(s) = r { self.met(s.hashes, From::Node(node)).await; }
         self.pace(before).await;
     }
 
     /// Hashes that a DHT node has: which are new?
-    async fn met(self: &Arc<Self>, hashes: Vec<Ih>, node: SocketAddr) {
+    async fn met(self: &Arc<Self>, hashes: Vec<Ih>, node: From) {
         self.seen.fetch_add(hashes.len() as u64, Relaxed);
         let seg = self.store.seg();
         let mut far: HashMap<Id, (Arc<Peer>, Vec<Ih>)> = HashMap::new();
         for ih in hashes {
             if self.tried.lock().unwrap().get(&short(&ih)).is_some_and(|t| t.0 > Instant::now()) || self.busy.lock().unwrap().contains_key(&ih) { continue; }
-            if seg.has(part_of(&ih)) { if self.store.has(&ih).is_none() { self.push(Job { ih, why: Why::Ours, node: Some(node), peers: vec![] }, false); } continue; }
+            if seg.has(part_of(&ih)) { if self.store.has(&ih).is_none() { self.push(Job { ih, why: Why::Ours, node: node.clone(), peers: vec![] }, false); } continue; }
             let h = self.holders(part_of(&ih));
             if !h.is_empty() { let p = h[rand::thread_rng().gen_range(0..h.len())].clone(); far.entry(p.id).or_insert_with(|| (p, vec![])).1.push(ih); }
         }
         for (p, v) in far.into_values() {
             let Ok(r) = p.ask("have", B::dict([("ih", B::Bytes(v.concat()))]), Duration::from_secs(5)).await else { continue };
-            for (ih, has) in v.iter().zip(r.get("have").and_then(|h| h.bytes()).unwrap_or(&[])) { if *has == 0 { self.push(Job { ih: *ih, why: Why::Theirs, node: Some(node), peers: vec![] }, false); } else { self.later(ih, DAY); } }
+            for (ih, has) in v.iter().zip(r.get("have").and_then(|h| h.bytes()).unwrap_or(&[])) { if *has == 0 { self.push(Job { ih: *ih, why: Why::Theirs, node: node.clone(), peers: vec![] }, false); } else { self.later(ih, DAY); } }
         }
     }
 
@@ -279,7 +317,7 @@ impl Gather {
         if !doubt && self.store.has(&ih).is_some() { return Ok(()); }
         let mut peers = j.peers;
         // the node that named it often knows its peers
-        if let (true, Some(n)) = (peers.is_empty(), j.node) { peers = self.dht.peers_at(n, ih).await; }
+        if peers.is_empty() { match &j.node { From::Node(n) => peers = self.dht.peers_at(*n, ih).await, From::Tracker(t) => peers = crate::tracker::peers(t, ih).await.unwrap_or_default(), From::Nobody => {} } }
         let mut all = false;
         if peers.is_empty() { peers = self.dht.find(ih, false, Duration::from_secs(8)).await; all = true; }
         peers.retain(|a| self.allowed(a));
@@ -355,12 +393,12 @@ impl Gather {
     pub fn trust(&self, from: Id, ih: &Ih) -> bool {
         if self.net.is_banned(&from) { return false; }
         // it was dead; only a live peer brings it back
-        if self.is_buried(ih) { if !self.tried.lock().unwrap().get(&short(ih)).is_some_and(|t| t.0 > Instant::now()) { self.push(Job { ih: *ih, why: Why::Ours, node: None, peers: vec![] }, false); } return false; }
+        if self.is_buried(ih) { if !self.tried.lock().unwrap().get(&short(ih)).is_some_and(|t| t.0 > Instant::now()) { self.push(Job { ih: *ih, why: Why::Ours, node: From::Nobody, peers: vec![] }, false); } return false; }
         true
     }
 
     /// The record has been kept: some are looked at closer.
-    pub fn doubt(&self, from: Option<Id>, ih: &Ih) { if from.is_none() || rand::thread_rng().gen_bool(self.work.doubt) { self.push(Job { ih: *ih, why: Why::Doubt(from), node: None, peers: vec![] }, false); } }
+    pub fn doubt(&self, from: Option<Id>, ih: &Ih) { if from.is_none() || rand::thread_rng().gen_bool(self.work.doubt) { self.push(Job { ih: *ih, why: Why::Doubt(from), node: From::Nobody, peers: vec![] }, false); } }
 
     pub async fn answer(self: &Arc<Self>, p: &Arc<Peer>, q: &str, b: &B) -> Result<B, Refusal> {
         let mine = |ih: &Ih| if self.store.seg().has(part_of(ih)) { Ok(()) } else { Err(Refusal::NotMine) };
@@ -372,7 +410,7 @@ impl Gather {
                 if self.store.has(&ih).is_some() { return r("taken"); }
                 let peers: Vec<SocketAddr> = proto::addrs(b.get("peers")).into_iter().filter(|a| self.allowed(a)).collect();
                 if peers.is_empty() { return r("refused"); }
-                r(if self.push(Job { ih, why: Why::Offered(p.id), node: None, peers }, false) { "taken" } else { "later" })
+                r(if self.push(Job { ih, why: Why::Offered(p.id), node: From::Nobody, peers }, false) { "taken" } else { "later" })
             }
             "record" => {
                 let l = b.get("docs").and_then(|d| d.list()).filter(|l| l.len() <= 100).ok_or(Refusal::Bad("no docs".into()))?.to_vec();

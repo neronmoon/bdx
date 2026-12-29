@@ -24,7 +24,7 @@ pub struct Api { pub node: Arc<Node>, dir: PathBuf }
 fn s<'a>(p: &'a Value, k: &str) -> Result<&'a str> { p[k].as_str().with_context(|| format!("no {k}")) }
 fn id(p: &Value, k: &str) -> Result<Ih> { key_in(s(p, k)?).with_context(|| format!("a bad {k}")) }
 
-/// {"dir": …, "disk": bytes, "port": n, "mirrors": [address or {url, key}], "join": [address], "connections": n, "crawl": packets/s, "dht": bool, "router": bool}
+/// {"dir": …, "disk": bytes, "port": n, "mirrors": [address or {url, key}], "join": [address], "connections": n, "crawl": packets/s, "trackers": [http://host:port that show all they have], "dht": bool, "router": bool}
 pub fn options(c: &Value) -> Result<Options> {
     let mut o = Options::new(s(c, "dir")?.as_ref());
     let n = |k: &str| -> Result<Option<u64>> { match &c[k] { Value::Null => Ok(None), v => Ok(Some(v.as_u64().with_context(|| format!("a bad {k}"))?)) } };
@@ -32,6 +32,7 @@ pub fn options(c: &Value) -> Result<Options> {
     if let Some(v) = n("port")? { o.port = v.try_into()?; }
     if let Some(v) = n("connections")? { o.most = v as usize; o.rules.links = o.rules.links.min(v as usize / 2); }
     if let Some(v) = c["crawl"].as_f64() { o.work.packets = v; }
+    for t in c["trackers"].as_array().into_iter().flatten() { o.work.lists.push(t.as_str().filter(|t| t.starts_with("http://")).context("a bad tracker")?.into()); }
     if let Some(v) = c["dht"].as_bool() { o.dht = v; }
     if let Some(v) = c["router"].as_bool() { o.open = v; }
     for m in c["mirrors"].as_array().into_iter().flatten() {

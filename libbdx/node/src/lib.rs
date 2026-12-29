@@ -10,4 +10,5 @@ pub mod release;
 pub mod serve;
 pub mod social;
 pub mod store;
+pub mod tracker;
 pub mod wire;

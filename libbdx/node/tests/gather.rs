@@ -188,6 +188,59 @@ async fn texts() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A tracker that shows all it has: every second torrent has nobody.
+async fn tracker(live: Live, dead: Vec<Ih>, peer: SocketAddr, asked: Arc<Mutex<Vec<String>>>) -> String {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = l.local_addr().unwrap();
+    tokio::spawn(async move { loop {
+        let (mut s, _) = l.accept().await.unwrap();
+        let (live, dead, asked) = (live.clone(), dead.clone(), asked.clone());
+        tokio::spawn(async move {
+            let mut b = vec![];
+            while !b.ends_with(b"\r\n\r\n") { if s.read_buf(&mut b).await.ok()? == 0 { return None; } }
+            let q = String::from_utf8_lossy(&b).split(' ').nth(1)?.to_string();
+            asked.lock().unwrap().push(q.clone());
+            let SocketAddr::V4(p) = peer else { unreachable!() };
+            let r = if q == "/scrape" {
+                let one = |n: i64| B::dict([("complete", B::Int(n)), ("downloaded", B::Int(7)), ("incomplete", B::Int(0))]);
+                let mut f = B::Dict(live.lock().unwrap().keys().map(|k| (k.to_vec(), one(12))).chain(dead.iter().map(|k| (k.to_vec(), one(0)))).collect());
+                f = B::dict([("files", f)]);
+                f
+            } else { B::dict([("interval", B::Int(1800)), ("peers", B::Bytes([&p.ip().octets()[..], &p.port().to_be_bytes()].concat()))]) };
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n").await.ok()?;
+            // it comes in pieces
+            for c in r.encode().chunks(1000) { s.write_all(c).await.ok()?; tokio::time::sleep(Duration::from_millis(1)).await; }
+            Some(())
+        });
+    } });
+    format!("http://{at}")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn from_a_tracker() {
+    let d = std::env::temp_dir().join(format!("bdx-tracker-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let (live, nothing, asked): (Live, Live, Arc<Mutex<Vec<String>>>) = Default::default();
+    let peer = seeder(live.clone()).await;
+    // the DHT knows nothing of them
+    let at = &[dht(nothing, peer, false).await][..];
+    let made: Vec<(Ih, Vec<u8>)> = (0..80).map(|i| info(&format!("Only at the tracker {i}"))).collect();
+    let ihs: Vec<Ih> = made.iter().map(|m| m.0).collect();
+    live.lock().unwrap().extend(made);
+    let dead: Vec<Ih> = (0..80).map(|i| info(&format!("Dead at the tracker {i}")).0).collect();
+    let t = tracker(live.clone(), dead.clone(), peer, asked.clone()).await;
+    let tune = |o: &mut Options| { o.work.hourly = 1e6; o.work.packets = 0.0; o.work.lists = vec![t.clone()]; o.work.hour = Duration::from_secs(4); };
+    let mut ns = vec![begin(&d, 0, at, None, |o| { tune(o); o.work.lists.clear(); })];
+    until("the first has a place", 40, || ns[0].store.seg().len > 0).await;
+    for k in 1..5 { ns.push(begin(&d, k, at, Some(ns[0].net.port()), tune)); }
+    until("torrents of the tracker are everywhere", 90, || ns.iter().all(|n| n.net.peers().len() == 4 && n.store.seg().len > 0) && all(&ns, &ihs)).await;
+    let a = asked.lock().unwrap().clone();
+    assert!(dead.iter().all(|h| { let x: String = h.iter().map(|b| format!("%{b:02x}")).collect(); a.iter().all(|q| !q.contains(&x)) }), "asked about a dead one");
+    eprintln!("the list was read {} times, {} announces", a.iter().filter(|q| *q == "/scrape").count(), a.iter().filter(|q| q.contains("numwant=50")).count());
+    for n in &ns { n.stop(); }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn one_address() {
     let d = std::env::temp_dir().join(format!("bdx-quota-{}", std::process::id()));

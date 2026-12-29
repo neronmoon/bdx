@@ -37,37 +37,40 @@ impl B {
     }
 
     /// A value and how many bytes it takes.
-    pub fn prefix(b: &[u8]) -> Result<(B, usize)> { let mut at = 0; Ok((read(b, &mut at, 0)?, at)) }
+    pub fn prefix(b: &[u8]) -> Result<(B, usize)> { let mut at = 0; Ok((read(b, &mut at, 0, true)?, at)) }
+
+    /// What others wrote: keys in any order, numbers in any form. Never for anything that is signed.
+    pub fn loose(b: &[u8]) -> Result<B> { read(b, &mut 0, 0, false) }
 }
 
 fn put(o: &mut Vec<u8>, b: &[u8]) { o.extend_from_slice(b.len().to_string().as_bytes()); o.push(b':'); o.extend_from_slice(b); }
 
-fn number(b: &[u8], at: &mut usize, end: u8) -> Result<i64> {
+fn number(b: &[u8], at: &mut usize, end: u8, strict: bool) -> Result<i64> {
     let n = b[*at..].iter().take(21).position(|c| *c == end).context("bad bencode")?;
     let s = std::str::from_utf8(&b[*at..*at + n])?;
     // one way to write a number: otherwise the same value has several signatures
     let v: i64 = s.parse()?;
-    if v.to_string() != s { bail!("bad number"); }
+    if strict && v.to_string() != s { bail!("bad number"); }
     *at += n + 1;
     Ok(v)
 }
 
-fn bytes<'a>(b: &'a [u8], at: &mut usize) -> Result<&'a [u8]> {
-    let n = usize::try_from(number(b, at, b':')?)?;
+fn bytes<'a>(b: &'a [u8], at: &mut usize, strict: bool) -> Result<&'a [u8]> {
+    let n = usize::try_from(number(b, at, b':', strict)?)?;
     let r = b.get(*at..at.checked_add(n).context("bad length")?).context("cut short")?;
     *at += n;
     Ok(r)
 }
 
-fn read(b: &[u8], at: &mut usize, depth: usize) -> Result<B> {
-    if depth > DEPTH { bail!("too deep"); }
+fn read(b: &[u8], at: &mut usize, depth: usize, strict: bool) -> Result<B> {
+    if depth > if strict { DEPTH } else { 100 } { bail!("too deep"); }
     match b.get(*at).context("cut short")? {
-        b'i' => { *at += 1; Ok(B::Int(number(b, at, b'e')?)) }
-        b'0'..=b'9' => Ok(B::Bytes(bytes(b, at)?.to_vec())),
+        b'i' => { *at += 1; Ok(B::Int(number(b, at, b'e', strict)?)) }
+        b'0'..=b'9' => Ok(B::Bytes(bytes(b, at, strict)?.to_vec())),
         b'l' => {
             *at += 1;
             let mut l = vec![];
-            while b.get(*at).context("cut short")? != &b'e' { l.push(read(b, at, depth + 1)?); }
+            while b.get(*at).context("cut short")? != &b'e' { l.push(read(b, at, depth + 1, strict)?); }
             *at += 1;
             Ok(B::List(l))
         }
@@ -75,9 +78,10 @@ fn read(b: &[u8], at: &mut usize, depth: usize) -> Result<B> {
             *at += 1;
             let mut d: BTreeMap<Vec<u8>, B> = BTreeMap::new();
             while b.get(*at).context("cut short")? != &b'e' {
-                let k = bytes(b, at)?.to_vec();
-                if d.last_key_value().is_some_and(|l| *l.0 >= k) { bail!("keys out of order"); }
-                d.insert(k, read(b, at, depth + 1)?);
+                let k = bytes(b, at, strict)?.to_vec();
+                if d.last_key_value().is_some_and(|l| strict && *l.0 >= k) { bail!("keys out of order"); }
+                let v = read(b, at, depth + 1, strict)?;
+                d.entry(k).or_insert(v);
             }
             *at += 1;
             Ok(B::Dict(d))

@@ -11,7 +11,8 @@ const AT_ONCE: usize = 4;
 const WAITING: usize = 200;
 const ROWS: usize = 200;
 
-pub struct Served { store: Arc<Store>, turn: Semaphore, waiting: Semaphore }
+pub struct Served { /// Takes new torrents, if this node does it.
+    pub gather: std::sync::OnceLock<Arc<crate::gather::Gather>>, store: Arc<Store>, turn: Semaphore, waiting: Semaphore }
 
 fn seg_of(b: &B, k: &str) -> Result<Seg, Refusal> { Seg::read(b.get(k).ok_or_else(|| Refusal::Bad(format!("no {k}")))?).map_err(Refusal::bad) }
 fn ihs(b: &B, k: &str, most: usize) -> Result<Vec<Ih>, Refusal> {
@@ -32,7 +33,7 @@ pub fn common(a: Seg, b: Seg) -> Seg {
 
 impl Served {
     pub fn start(net: &Net, store: Arc<Store>) -> Arc<Served> {
-        let s = Arc::new(Served { store, turn: Semaphore::new(AT_ONCE), waiting: Semaphore::new(WAITING) });
+        let s = Arc::new(Served { gather: Default::default(), store, turn: Semaphore::new(AT_ONCE), waiting: Semaphore::new(WAITING) });
         let me = s.clone();
         net.serve(Arc::new(move |p, b| { let me = me.clone(); Box::pin(async move { me.answer(p, b).await }) }));
         s
@@ -46,21 +47,22 @@ impl Served {
         tokio::task::spawn_blocking(move || f(&store)).await.map_err(|_| Refusal::Busy)?.map_err(|_| Refusal::Busy)
     }
 
-    async fn answer(&self, _: Arc<Peer>, b: B) -> Result<B, Refusal> {
+    async fn answer(&self, p: Arc<Peer>, b: B) -> Result<B, Refusal> {
         let n = |k: &str, most: i64| b.get(k).and_then(|n| n.int()).unwrap_or(0).clamp(0, most) as usize;
         match b.get("q").and_then(|q| q.text()).unwrap_or("") {
             "find" => {
                 let q = wire::read_query(b.get("what").ok_or(Refusal::Bad("no what".into()))?).map_err(Refusal::bad)?;
                 let (k, skip, want) = (n("k", ROWS as i64).max(1), n("skip", 10_000), seg_of(&b, "parts")?);
                 self.work(move |s| {
-                    let seg = s.seg();
+                    let seg = s.ready();
                     let parts = common(want, seg);
+                    if parts.len == 0 { return Ok(None); }
                     let f = s.find(&q, parts, skip + k)?;
                     let mut r = wire::found(&f, skip);
                     r.set("parts", parts.encode());
                     r.set("seg", seg.encode());
-                    Ok(r)
-                }).await
+                    Ok(Some(r))
+                }).await?.ok_or(Refusal::NotMine)
             }
             "get" => {
                 let keys = ihs(&b, "keys", 1000)?;
@@ -90,6 +92,8 @@ impl Served {
                     let parts = common(want, s.seg());
                     let (count, root) = s.root(parts);
                     let mut r = B::dict([("count", B::Int(count as i64)), ("parts", parts.encode())]);
+                    // it has not got everything itself yet
+                    if common(parts, s.ready()) != parts { r.set("raw", B::Int(1)); }
                     if parts == want && theirs == root { return Ok(r); }
                     // digests of parts, cut to 8 bytes: enough to see which differ
                     r.set("sums", B::Bytes(s.sums(parts).iter().flat_map(|x| x.1[..8].iter().copied()).collect()));
@@ -101,6 +105,7 @@ impl Served {
                 if !self.store.seg().has(p) { return Err(Refusal::NotMine); }
                 self.work(move |s| Ok(B::dict([("keys", B::Bytes(s.list(p).iter().flat_map(|x| x.0.iter().copied().chain(x.1)).collect()))]))).await
             }
+            q @ ("offer" | "record" | "checked") => match self.gather.get() { Some(g) => g.answer(&p, q, &b).await, None => Err(Refusal::NotMine) },
             q => Err(Refusal::Bad(format!("no such request: {q}"))),
         }
     }

@@ -18,7 +18,7 @@ const KNOWN: usize = 2000;
 const SOON: Duration = Duration::from_millis(500);
 const PATIENT: Duration = Duration::from_millis(1500);
 
-type Key = [u8; 20];
+pub type Key = [u8; 20];
 
 pub struct Dht {
     net: Weak<Net>,
@@ -27,7 +27,12 @@ pub struct Dht {
     nodes: Mutex<HashMap<SocketAddr, Key>>,
     file: Option<PathBuf>,
     first: Vec<String>,
+    /// Questions sent so far.
+    pub sent: std::sync::atomic::AtomicU64,
 }
+
+/// What a node answers about the torrents it has (BEP 51).
+pub struct Samples { pub hashes: Vec<Key>, pub nodes: Vec<(Key, SocketAddr)>, pub interval: Duration }
 
 fn xor(a: &Key, b: &Key) -> Key { std::array::from_fn(|i| a[i] ^ b[i]) }
 
@@ -48,7 +53,7 @@ impl Dht {
         let saved = file.as_ref().and_then(|p| std::fs::read(p).ok()).unwrap_or_default();
         let nodes = saved.chunks_exact(26).filter_map(|c| Some((v4(&c[20..])?, c[..20].try_into().ok()?))).collect();
         let first = if first.is_empty() { ROUTERS.map(String::from).to_vec() } else { first };
-        let d = Arc::new(Dht { net: Arc::downgrade(net), id: rand::random(), asked: Default::default(), nodes: Mutex::new(nodes), file, first });
+        let d = Arc::new(Dht { net: Arc::downgrade(net), id: rand::random(), asked: Default::default(), nodes: Mutex::new(nodes), file, first, sent: Default::default() });
         let mut rx = net.take_dht();
         let w = Arc::downgrade(&d);
         tokio::spawn(async move { while let Some((from, b)) = rx.recv().await { let Some(d) = w.upgrade() else { return }; d.heard(from, &b); } });
@@ -104,6 +109,7 @@ impl Dht {
         let t = { let mut m = self.asked.lock().unwrap(); if m.len() > 60000 { return None; } let t = loop { let t = rand::random(); if !m.contains_key(&t) { break t; } }; m.insert(t, (to, tx)); t };
         let _asked = Asked(self, t);
         let m = B::dict([("a", a), ("q", B::str(q)), ("ro", B::Int(1)), ("t", B::str(t.to_be_bytes())), ("y", B::str("q"))]);
+        self.sent.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.net.upgrade()?.send_dht(to, &m.encode()).ok()?;
         let r = tokio::time::timeout(PATIENT, rx).await.ok().and_then(|r| r.ok());
         if r.is_none() { self.nodes.lock().unwrap().remove(&to); }
@@ -124,7 +130,7 @@ impl Dht {
 
     /// Who is announced under a key; with announce we are too, on the nodes closest to it.
     pub async fn find(self: &Arc<Self>, key: Key, announce: bool, limit: Duration) -> Vec<SocketAddr> {
-        let (found, tokens) = self.lookup(key, true, limit).await;
+        let (found, tokens, _) = self.lookup(key, true, limit).await;
         if announce {
             for (a, tok) in tokens.into_iter().take(K) {
                 let d = self.clone();
@@ -137,7 +143,31 @@ impl Dht {
         found
     }
 
-    async fn lookup(self: &Arc<Self>, target: Key, peers: bool, limit: Duration) -> (Vec<SocketAddr>, Vec<(SocketAddr, Vec<u8>)>) {
+    /// Nodes closest to a place.
+    pub async fn near(self: &Arc<Self>, target: Key, limit: Duration) -> Vec<(Key, SocketAddr)> { self.lookup(target, false, limit).await.2 }
+
+    /// How many peers there are; None: the DHT did not answer, which says nothing about the torrent.
+    pub async fn count(self: &Arc<Self>, key: Key, limit: Duration) -> Option<usize> {
+        let (found, _, nodes) = self.lookup(key, true, limit).await;
+        (!found.is_empty() || nodes.len() >= K.min(self.len()) && !nodes.is_empty()).then_some(found.len())
+    }
+
+    /// Peers that this one node knows.
+    pub async fn peers_at(&self, node: SocketAddr, ih: Key) -> Vec<SocketAddr> {
+        let r = self.ask(node, "get_peers", B::dict([("info_hash", B::str(ih))])).await;
+        r.as_ref().and_then(|r| r.get("values")).and_then(|v| v.list()).unwrap_or(&[]).iter().filter_map(|v| v4(v.bytes()?)).collect()
+    }
+
+    pub async fn samples(&self, node: SocketAddr, target: Key) -> Option<Samples> {
+        let r = self.ask(node, "sample_infohashes", B::dict([("target", B::str(target))])).await?;
+        Some(Samples {
+            hashes: r.get("samples").and_then(|s| s.bytes()).unwrap_or(&[]).chunks_exact(20).take(100).map(|c| c.try_into().unwrap()).collect(),
+            nodes: r.get("nodes").and_then(|n| n.bytes()).unwrap_or(&[]).chunks_exact(26).take(32).filter_map(|c| Some((c[..20].try_into().unwrap(), v4(&c[20..])?))).collect(),
+            interval: Duration::from_secs(r.get("interval").and_then(|i| i.int()).unwrap_or(0).clamp(0, 21600) as u64),
+        })
+    }
+
+    async fn lookup(self: &Arc<Self>, target: Key, peers: bool, limit: Duration) -> (Vec<SocketAddr>, Vec<(SocketAddr, Vec<u8>)>, Vec<(Key, SocketAddr)>) {
         let mut cand = self.start_from(&target).await;
         let end = Instant::now() + limit;
         let (mut asked, mut found, mut had) = (HashSet::new(), vec![], HashSet::new());
@@ -174,6 +204,7 @@ impl Dht {
         }
         run.detach_all();
         answered.sort();
-        (found, answered.into_iter().filter_map(|(_, a, t)| Some((a, t?))).collect())
+        let nodes = answered.iter().map(|a| (xor(&a.0, &target), a.1)).collect();
+        (found, answered.into_iter().filter_map(|(_, a, t)| Some((a, t?))).collect(), nodes)
     }
 }

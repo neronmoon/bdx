@@ -92,7 +92,9 @@ type Dead = HashMap<u32, HashSet<Ih>>;
 
 fn is_dead(d: &Dead, l: &Layer, ih: &Ih) -> bool { d.get(&l.id).is_some_and(|d| d.contains(ih)) }
 
-pub struct Store { dir: PathBuf, state: RwLock<State>, log: Mutex<std::fs::File>, building: Mutex<()> }
+pub struct Store { dir: PathBuf, state: RwLock<State>, log: Mutex<std::fs::File>, building: Mutex<()>,
+    /// The stretch of our segment that is complete, when it is not all of it.
+    ready: Mutex<Option<Seg>> }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Put { New, Same, /// another record of the same torrent is here already
@@ -192,10 +194,11 @@ impl Store {
             s.apply(&B::decode(e)?)?;
             at += 8 + n;
         }
+        let ready = std::fs::read(dir.join("ready")).ok().and_then(|b| Seg::read(&B::decode(&b).ok()?).ok());
         let log = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
         // half a line at the end: it was being written when we were killed
         if at < old.len() { log.set_len(at as u64)?; }
-        Ok(Store { dir: dir.into(), state: RwLock::new(s), log: Mutex::new(log), building: Mutex::new(()) })
+        Ok(Store { dir: dir.into(), state: RwLock::new(s), log: Mutex::new(log), building: Mutex::new(()), ready: Mutex::new(ready) })
     }
 
     fn write(&self, b: &B) -> Result<()> {
@@ -206,6 +209,16 @@ impl Store {
     }
 
     pub fn seg(&self) -> Seg { self.state.read().unwrap().seg }
+    /// Parts that we may answer for: the others are still on their way to us.
+    pub fn ready(&self) -> Seg { let s = self.seg(); self.ready.lock().unwrap().map_or(s, |r| crate::serve::common(s, r)) }
+    pub fn set_ready(&self, r: Option<Seg>) -> Result<()> {
+        let mut now = self.ready.lock().unwrap();
+        if *now == r { return Ok(()); }
+        let p = self.dir.join("ready");
+        match r { Some(s) => std::fs::write(&p, s.encode().encode())?, None => std::fs::remove_file(&p)? }
+        *now = r;
+        Ok(())
+    }
     pub fn len(&self) -> usize { let s = self.state.read().unwrap(); s.layers.iter().map(|l| l.keys.len()).sum::<usize>() + s.fresh.len() - s.dead.values().map(|d| d.len()).sum::<usize>() }
     pub fn is_empty(&self) -> bool { self.len() == 0 }
     /// Grows with every change: what was computed from the store before is still good if it is the same.

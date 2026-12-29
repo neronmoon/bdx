@@ -9,7 +9,7 @@ pub mod router;
 mod sock;
 mod tls;
 
-pub use dht::Dht;
+pub use dht::{Dht, Samples};
 pub use proto::{Card, Refusal, Seg};
 pub use tls::Id;
 
@@ -102,6 +102,8 @@ pub struct Net {
     dht: Mutex<Option<mpsc::UnboundedSender<(SocketAddr, Vec<u8>)>>>,
     /// Marks of the holes we are making now: only their packets are answered.
     marks: Mutex<HashMap<[u8; 8], Instant>>,
+    /// Nodes that sent forged records.
+    banned: Mutex<HashMap<Id, Instant>>,
     busy: AtomicU32,
     closed: AtomicBool,
 }
@@ -113,7 +115,7 @@ const STEP: Duration = Duration::from_millis(200);
 /// Requests served at once, from all together.
 const SERVE: u32 = 512;
 
-fn global(ip: IpAddr) -> bool {
+pub fn global(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(i) => !(i.is_private() || i.is_loopback() || i.is_link_local() || i.is_unspecified() || i.octets()[0] == 100 && i.octets()[1] & 0xc0 == 64),
         IpAddr::V6(i) => i.segments()[0] & 0xe000 == 0x2000,
@@ -150,7 +152,7 @@ impl Net {
         let id = *c.key.verifying_key().as_bytes();
         let n = Arc::new(Net {
             id, end, me: RwLock::new(Card { id, addr: vec![], seg: c.seg }), extra: RwLock::new(c.addr), peers: Default::default(), seen: Default::default(), handler: Default::default(),
-            most: c.most, probes: broadcast::channel(256).0, dht: Default::default(), marks: Default::default(), busy: Default::default(), closed: Default::default(), mux,
+            most: c.most, probes: broadcast::channel(256).0, dht: Default::default(), marks: Default::default(), banned: Default::default(), busy: Default::default(), closed: Default::default(), mux,
         });
         n.refresh();
         tokio::spawn(accept(Arc::downgrade(&n), n.end.clone()));
@@ -169,6 +171,10 @@ impl Net {
     /// Packets that are neither QUIC nor ours: DHT.
     pub fn take_dht(&self) -> mpsc::UnboundedReceiver<(SocketAddr, Vec<u8>)> { let (tx, rx) = mpsc::unbounded_channel(); *self.dht.lock().unwrap() = Some(tx); rx }
     pub fn send_dht(&self, to: SocketAddr, b: &[u8]) -> std::io::Result<()> { self.mux.send(0, to, b) }
+
+    /// Has nothing to do with this node for so long.
+    pub fn ban(&self, id: Id, long: Duration) { self.banned.lock().unwrap().insert(id, Instant::now() + long); if let Some(p) = self.peer(&id) { p.conn.close(3u32.into(), b"forged"); } }
+    pub fn is_banned(&self, id: &Id) -> bool { self.banned.lock().unwrap().get(id).is_some_and(|t| *t > Instant::now()) }
 
     /// A port that was opened on the router.
     pub fn add_addr(&self, a: SocketAddr) { let mut e = self.extra.write().unwrap(); if !e.contains(&a) { e.push(a); } drop(e); self.refresh(); }
@@ -221,6 +227,7 @@ impl Net {
         self.peers.write().unwrap().retain(|_, p| p.alive());
         let live: HashSet<SocketAddr> = self.peers().iter().map(|p| p.addr()).collect();
         self.mux.tidy(Duration::from_secs(30), &live);
+        self.banned.lock().unwrap().retain(|_, t| *t > Instant::now());
         self.marks.lock().unwrap().retain(|_, t| t.elapsed() < Duration::from_secs(60));
         let ids: HashSet<Id> = self.peers.read().unwrap().keys().copied().collect();
         // what those who left said is good until someone else says it
@@ -275,6 +282,7 @@ impl Net {
     async fn dial(self: &Arc<Self>, to: SocketAddr, want: Option<Id>) -> Result<Arc<Peer>> {
         let conn = self.end.connect(to, "bdx")?.await?;
         let id = tls::peer_id(&conn).context("no key")?;
+        if self.is_banned(&id) { conn.close(3u32.into(), b"forged"); bail!("a banned node"); }
         if id == self.id || want.is_some_and(|w| w != id) { conn.close(2u32.into(), b"another"); bail!("another node at this address"); }
         tokio::spawn(streams(Arc::downgrade(self), conn.clone()));
         let card = timeout(HELLO, self.hello(&conn)).await.context("no hello")??;
@@ -374,6 +382,7 @@ impl Net {
         if what == "hello" {
             if !b.get("versions").and_then(|v| v.list()).is_some_and(|v| v.contains(&B::Int(1))) { return Err(Refusal::Version); }
             let id = tls::peer_id(conn).ok_or(Refusal::Bad("no key".into()))?;
+            if self.is_banned(&id) { conn.close(3u32.into(), b"forged"); return Err(Refusal::Busy); }
             let full = self.peers.read().unwrap().len() >= self.most;
             if full && self.peer(&id).is_none() { return Err(Refusal::Busy); }
             let card = self.heard(id, &b).map_err(Refusal::bad)?;

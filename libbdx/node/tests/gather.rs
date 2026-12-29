@@ -1,0 +1,164 @@
+//! New torrents get into the network by themselves, forged ones do not, dead ones leave. The DHT, the peers and the nodes are
+//! all on this computer.
+use bdx_index::bencode::B;
+use bdx_net::{proto, Config, Net, Seg};
+use bdx_node::node::*;
+use bdx_node::store::*;
+use sha1::{Digest, Sha1};
+use std::collections::BTreeMap;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+/// Torrents that have a live peer now.
+type Live = Arc<Mutex<BTreeMap<Ih, Vec<u8>>>>;
+
+fn info(name: &str) -> (Ih, Vec<u8>) {
+    // two pieces and more of metadata
+    let b = B::dict([("length", B::Int(700 << 20)), ("name", B::str(name)), ("piece length", B::Int(1 << 20)), ("pieces", B::Bytes(vec![7; 40_000]))]).encode();
+    (Sha1::digest(&b).into(), b)
+}
+
+async fn seeder(live: Live) -> SocketAddr {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = l.local_addr().unwrap();
+    tokio::spawn(async move { loop {
+        let (mut s, _) = l.accept().await.unwrap();
+        let live = live.clone();
+        tokio::spawn(async move {
+            let mut h = [0; 68];
+            s.read_exact(&mut h).await.ok()?;
+            let i = live.lock().unwrap().get(&h[28..48]).cloned()?;
+            s.write_all(&h).await.ok()?;
+            let send = |id: u8, head: B, tail: &[u8]| { let b = [&[20, id][..], &head.encode(), tail].concat(); [&(b.len() as u32).to_be_bytes()[..], &b].concat() };
+            s.write_all(&send(0, B::dict([("m", B::dict([("ut_metadata", B::Int(9))])), ("metadata_size", B::Int(i.len() as i64))]), b"")).await.ok()?;
+            loop {
+                let n = s.read_u32().await.ok()? as usize;
+                let mut m = vec![0; n];
+                s.read_exact(&mut m).await.ok()?;
+                if m[1] != 9 { continue; }
+                let p = B::decode(&m[2..]).ok()?.get("piece")?.int()?;
+                s.write_all(&send(1, B::dict([("msg_type", B::Int(1)), ("piece", B::Int(p)), ("total_size", B::Int(i.len() as i64))]), i.chunks(16384).nth(p as usize)?)).await.ok()?;
+            }
+            #[allow(unreachable_code)]
+            Some(())
+        });
+    } });
+    at
+}
+
+async fn dht(live: Live, peer: SocketAddr) -> SocketAddr {
+    let s = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let at = s.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut b = [0; 2000];
+        loop {
+            let (n, from) = s.recv_from(&mut b).await.unwrap();
+            let Ok(m) = B::decode(&b[..n]) else { continue };
+            let (Some(q), Some(a), Some(t)) = (m.get("q").and_then(|q| q.bytes()), m.get("a"), m.get("t")) else { continue };
+            let mut r = B::dict([("id", B::str([7u8; 20])), ("nodes", B::str(b"")), ("token", B::str(b"x"))]);
+            let SocketAddr::V4(p) = peer else { unreachable!() };
+            if q == b"sample_infohashes" { let l = live.lock().unwrap(); r.set("samples", B::Bytes(l.keys().flatten().copied().collect())); r.set("interval", B::Int(0)); }
+            if let Some(k) = a.get("info_hash").and_then(|k| k.bytes()) { if live.lock().unwrap().contains_key(k) { r.set("values", B::List(vec![B::Bytes([&p.ip().octets()[..], &p.port().to_be_bytes()].concat())])); } }
+            let _ = s.send_to(&B::dict([("r", r), ("t", t.clone()), ("y", B::str("r"))]).encode(), from).await;
+        }
+    });
+    at
+}
+
+fn begin(dir: &Path, k: u32, dht: SocketAddr, first: Option<u16>, tune: impl Fn(&mut Options)) -> Arc<Node> {
+    let mut o = Options::new(&dir.join(k.to_string()));
+    o.routers = vec![dht.to_string()];
+    o.open = false;
+    o.join = first.map(|p| (Ipv4Addr::LOCALHOST, p).into()).into_iter().collect();
+    o.rules.every = Duration::from_secs(1);
+    o.rules.alone = Duration::from_secs(if first.is_none() { 0 } else { 60 });
+    o.rules.limit = 1 << 40;
+    o.rules.ip = Some(Ipv4Addr::new(11, k as u8, 3, 4).into());
+    (o.work.packets, o.work.dial, o.work.again, o.work.local, o.work.trackers) = (500.0, Duration::ZERO, Duration::from_millis(200), true, vec![]);
+    tune(&mut o);
+    Node::start(o).unwrap()
+}
+
+async fn until(what: &str, secs: u64, f: impl Fn() -> bool) {
+    let t = std::time::Instant::now();
+    while !f() { assert!(t.elapsed().as_secs() < secs, "{what}: not in {secs} s"); tokio::time::sleep(Duration::from_millis(50)).await; }
+    eprintln!("{what}: {:.1?}", t.elapsed());
+}
+
+/// Everyone who should have it has it.
+fn all(ns: &[Arc<Node>], ihs: &[Ih]) -> bool { ihs.iter().all(|ih| ns.iter().any(|n| n.store.has(ih).is_some())) && ns.iter().all(|n| { let s = n.store.seg(); s.len > 0 && ihs.iter().all(|ih| !s.has(part_of(ih)) || n.store.has(ih).is_some()) }) }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn come_and_go() {
+    let d = std::env::temp_dir().join(format!("bdx-gather-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let live: Live = Default::default();
+    let peer = seeder(live.clone()).await;
+    let at = dht(live.clone(), peer).await;
+    // a week lasts four seconds
+    let tune = |o: &mut Options| { o.work.week = Duration::from_secs(4); o.work.doubt = 1.0; o.work.hourly = 1e6; };
+    let mut ns = vec![begin(&d, 0, at, None, tune)];
+    until("the first has a place", 10, || ns[0].store.seg().len > 0).await;
+    for k in 1..5 { ns.push(begin(&d, k, at, Some(ns[0].net.port()), tune)); }
+    until("all are connected", 40, || ns.iter().all(|n| n.net.peers().len() == 4 && n.store.seg().len > 0)).await;
+    until("the circle is covered", 60, || { let mut c = vec![false; 65536]; for n in &ns { let s = n.store.ready(); for i in 0..s.len { c[s.from.wrapping_add(i as u16) as usize] = true; } } c.iter().all(|x| *x) }).await;
+    let made: Vec<(Ih, Vec<u8>)> = (0..60).map(|i| info(&format!("New film {i}"))).collect();
+    let ihs: Vec<Ih> = made.iter().map(|m| m.0).collect();
+    live.lock().unwrap().extend(made);
+    until("60 new torrents are everywhere", 60, || all(&ns, &ihs)).await;
+    for i in 0..20 { let r = ns[3].find(&format!("new film {}", i + 10), 10).await; assert!(r.checked == 65536 && r.hits.iter().any(|h| h.name == format!("New film {}", i + 10)), "{i} {} {:?}", r.checked, r.hits.iter().map(|h| &h.name).collect::<Vec<_>>()); }
+    // a name that must not be shown
+    let (bad, i) = info("preteen porn");
+    live.lock().unwrap().insert(bad, i);
+
+    // a neighbour with other intentions: a record that no peer confirms, over a true torrent that nobody has yet
+    let liar = Net::start(Config { key: ed25519_dalek::SigningKey::from_bytes(&[9; 32]), port: 0, seg: Seg { from: 0, len: 65536 }, most: 100, addr: vec![] }).unwrap();
+    let (ih, i) = info("The true name");
+    let first = ns.iter().find(|n| n.store.seg().has(part_of(&ih))).unwrap();
+    let p = liar.connect_to((Ipv4Addr::LOCALHOST, first.net.port()).into()).await.unwrap();
+    p.ask("record", B::dict([("docs", B::List(vec![pack(&tor(ih, "A forged name", 1, &[("virus.exe".into(), 5)], 9999, 1).unwrap())]))]), Duration::from_secs(5)).await.unwrap();
+    let dead = (0..).map(|i| info(&format!("Nobody has it {i}")).0).find(|ih| first.store.seg().has(part_of(ih))).unwrap();
+    p.ask("offer", B::dict([("ih", B::str(dead)), ("peers", B::List(vec![proto::put_addr(peer)]))]), Duration::from_secs(5)).await.unwrap();
+    live.lock().unwrap().insert(ih, i);
+    first.gather.as_ref().unwrap().doubt(None, &ih);
+    until("the forged record is put right", 60, || ns.iter().all(|n| !n.store.seg().has(part_of(&ih)) || n.store.get(&ih).unwrap().is_some_and(|t| t.read().0 == b"The true name"))).await;
+    assert!(ns.iter().all(|n| n.store.has(&dead).is_none() && n.store.has(&bad).is_none()));
+
+    // half of them die
+    { let mut l = live.lock().unwrap(); for ih in &ihs[..30] { l.remove(ih); } }
+    until("30 dead torrents are gone", 120, || ns.iter().all(|n| ihs[..30].iter().all(|ih| n.store.has(ih).is_none()))).await;
+    assert!(ihs[30..].iter().all(|ih| ns.iter().any(|n| n.store.has(ih).is_some()) && ns.iter().all(|n| !n.gather.as_ref().unwrap().is_buried(ih))), "a live one was lost");
+    let first = ns.iter().find(|n| n.gather.as_ref().unwrap().is_buried(&ihs[3])).unwrap();
+    // a neighbour that missed it does not bring them back, a live peer does
+    let (back, i) = info("New film 3");
+    p.ask("record", B::dict([("docs", B::List(vec![pack(&tor(back, "New film 3", 1, &[("a".into(), 5)], 9, 1).unwrap())]))]), Duration::from_secs(5)).await.ok();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(first.store.has(&back).is_none());
+    live.lock().unwrap().insert(back, i);
+    first.gather.as_ref().unwrap().add(back, vec![]);
+    until("one that came to life is back", 30, || first.store.has(&back).is_some()).await;
+    for n in &ns { n.stop(); }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_address() {
+    let d = std::env::temp_dir().join(format!("bdx-quota-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let live: Live = Default::default();
+    let peer = seeder(live.clone()).await;
+    let at = dht(live.clone(), peer).await;
+    live.lock().unwrap().extend((0..100).map(|i| info(&format!("Spam {i}"))));
+    let n = begin(&d, 0, at, None, |o| o.work.hourly = 0.1);
+    static OVER: AtomicBool = AtomicBool::new(false);
+    until("some were taken", 20, || { let k = n.store.len(); if k > 16 { OVER.store(true, Relaxed); } k >= 16 }).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    // a tenth of a torrent an hour is 16 a week
+    assert!(!OVER.load(Relaxed) && n.store.len() == 16, "{}", n.store.len());
+    n.stop();
+    let _ = std::fs::remove_dir_all(&d);
+}

@@ -1,5 +1,6 @@
 //! All parts together: a node that finds the network by itself, keeps its share and searches.
 use crate::ask::{Answer, Asker, NearWhole, Whole};
+use crate::gather::{Gather, Work};
 use crate::keep::{Bulk, Keeper, Rules};
 use crate::serve::Served;
 use crate::store::Store;
@@ -23,6 +24,8 @@ pub struct Options {
     /// Connections, those that others opened included.
     pub most: usize,
     pub rules: Rules,
+    /// How it looks for new torrents; needs the DHT.
+    pub work: Work,
     /// Copies of the whole index: address and the key that must have signed it.
     pub mirrors: Vec<(String, Option<[u8; 32]>)>,
     /// Nodes known beforehand.
@@ -36,10 +39,10 @@ pub struct Options {
 }
 
 impl Options {
-    pub fn new(dir: &Path) -> Options { Options { dir: dir.into(), port: 0, most: 800, rules: Rules::default(), mirrors: vec![], join: vec![], dht: true, routers: vec![], open: true } }
+    pub fn new(dir: &Path) -> Options { Options { dir: dir.into(), port: 0, most: 800, rules: Rules::default(), work: Work::default(), mirrors: vec![], join: vec![], dht: true, routers: vec![], open: true } }
 }
 
-pub struct Node { pub net: Arc<Net>, pub store: Arc<Store>, pub keep: Arc<Keeper>, pub ask: Asker, pub dht: Option<Arc<Dht>>, dir: PathBuf, stop: AtomicBool, _served: Arc<Served> }
+pub struct Node { pub net: Arc<Net>, pub store: Arc<Store>, pub keep: Arc<Keeper>, pub ask: Asker, pub dht: Option<Arc<Dht>>, pub gather: Option<Arc<Gather>>, dir: PathBuf, stop: AtomicBool, _served: Arc<Served> }
 
 /// The invented torrent of one area of the circle: 256 parts.
 pub fn area(m: u8) -> [u8; 20] { Sha1::digest(format!("bdx1/area/{m}")).into() }
@@ -115,11 +118,13 @@ impl Node {
         let keep = Keeper::start(net.clone(), store.clone(), o.rules, o.join);
         if let Some(B::List(l)) = std::fs::read(o.dir.join("nodes")).ok().and_then(|b| B::decode(&b).ok()) { keep.recall(l.iter().filter_map(|c| Card::read(c).ok()).collect()); }
         let dht = o.dht.then(|| Dht::start(&net, Some(o.dir.join("dht")), o.routers));
+        let gather = dht.clone().map(|d| Gather::start(net.clone(), store.clone(), d, o.work, o.dir.join("dead")));
+        if let Some(g) = &gather { let _ = served.gather.set(g.clone()); let _ = keep.gather.set(g.clone()); }
         let (w, near) = match whole(o.mirrors) { Some((w, n, b)) => { let _ = keep.bulk.set(b); (Some(w), Some(n)) } None => (None, None) };
         let mut ask = Asker::new(net.clone(), w);
         ask.near_whole = near;
         ask.own = Some(store.clone());
-        let n = Arc::new(Node { ask, net, store, keep, dht, dir: o.dir, stop: Default::default(), _served: served });
+        let n = Arc::new(Node { ask, net, store, keep, dht, gather, dir: o.dir, stop: Default::default(), _served: served });
         if n.dht.is_some() {
             let w = Arc::downgrade(&n);
             tokio::spawn(async move { let mut wait = 5; loop {
@@ -186,6 +191,7 @@ impl Node {
         self.stop.store(true, Relaxed);
         self.save();
         if let Some(d) = &self.dht { d.save(); }
+        if let Some(g) = &self.gather { g.stop(); }
         self.keep.stop();
     }
 }

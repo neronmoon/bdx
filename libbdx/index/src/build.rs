@@ -1,5 +1,6 @@
 //! Builds an index. Torrents come in batches, the most popular first, so that memory does not depend on how many there are;
 //! lists of words wait on the disk between the batches.
+use crate::bencode::B;
 use crate::codec::*;
 use crate::{banned, dump, text};
 use anyhow::{Context, Result};
@@ -34,7 +35,10 @@ fn unhex(s: &str) -> Option<Vec<u8>> { (0..s.len() / 2).map(|i| u8::from_str_rad
 impl Tor {
     /// None: not a torrent, or a name that must not be shown.
     pub fn parse(line: &str) -> Option<Tor> {
-        let v: serde_json::Value = serde_json::from_str(line).ok()?;
+        Tor::json(&serde_json::from_str(line).ok()?)
+    }
+
+    fn json(v: &serde_json::Value) -> Option<Tor> {
         let name = v["name"].as_str()?;
         if banned::name(name) { return None; }
         let files = v["files"].as_array()?;
@@ -61,6 +65,40 @@ impl Tor {
         if kept == 0 { return None; }
         body.shrink_to_fit();
         Some(Tor { ih: unhex(v["ih"].as_str()?)?.try_into().ok()?, np: v["np"].as_u64().or(v["seeders"].as_u64()).unwrap_or(0) as u32, size: all, time: v["t"].as_u64().unwrap_or(0), body })
+    }
+
+    /// From the info of a torrent, whose hash must be this.
+    pub fn info(info: &[u8], ih: [u8; 20], np: u32, time: u64) -> Result<Tor> {
+        use sha2::Digest;
+        // a v2 torrent goes by the first 20 bytes of its SHA-256
+        anyhow::ensure!(sha1::Sha1::digest(info)[..] == ih || sha2::Sha256::digest(info)[..20] == ih, "another torrent");
+        let d = B::loose(info)?;
+        let s = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        let int = |b: &B, k: &str| b.get(k).and_then(|n| n.int()).unwrap_or(0).max(0) as u64;
+        let name = s(d.get("name.utf-8").or(d.get("name")).and_then(|n| n.bytes()).context("no name")?);
+        fn walk(n: &B, pre: &str, out: &mut Vec<(String, u64, Option<Vec<u8>>)>) {
+            let B::Dict(kv) = n else { return };
+            for (k, v) in kv {
+                if k.is_empty() { out.push((pre.into(), v.get("length").and_then(|n| n.int()).unwrap_or(0).max(0) as u64, v.get("pieces root").and_then(|r| r.bytes()).map(|r| r.to_vec()))); continue; }
+                let k = String::from_utf8_lossy(k);
+                walk(v, &if pre.is_empty() { k.into_owned() } else { format!("{pre}/{k}") }, out);
+            }
+        }
+        let mut tree = vec![];
+        if let Some(t) = d.get("file tree") { walk(t, "", &mut tree); }
+        let mut files: Vec<(String, u64, Option<Vec<u8>>)> = match d.get("files").and_then(|f| f.list()) {
+            Some(l) => l.iter().map(|f| (f.get("path.utf-8").or(f.get("path")).and_then(|p| p.list()).unwrap_or(&[]).iter().filter_map(|x| x.bytes()).map(s).collect::<Vec<_>>().join("/"), int(f, "length"), None)).collect(),
+            None if !tree.is_empty() => tree.clone(),
+            None => vec![(name.clone(), int(&d, "length"), None)],
+        };
+        // a hybrid has roots in the tree
+        let roots: HashMap<&str, &Vec<u8>> = tree.iter().filter_map(|t| Some((&t.0[..], t.2.as_ref()?))).collect();
+        let one = files.len() == 1;
+        for f in &mut files { f.2 = roots.get(&f.0[..]).copied().or(if one { roots.values().next().copied() } else { None }).cloned(); }
+        let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        let v = serde_json::json!({ "ih": hex(&ih), "name": name, "plen": int(&d, "piece length"), "np": np, "t": time,
+            "files": files.iter().map(|f| match &f.2 { Some(r) => serde_json::json!([f.0, f.1, hex(r)]), None => serde_json::json!([f.0, f.1]) }).collect::<Vec<_>>() });
+        Tor::json(&v).context("no files, or a name that must not be shown")
     }
 
     /// From bytes that came over the network: they must be exactly what a builder would have made.

@@ -63,14 +63,19 @@ pub struct Keeper {
     /// Set once, right after the start.
     pub bulk: std::sync::OnceLock<Bulk>,
     bulk_failed: Mutex<Option<Instant>>,
+    /// Comparisons in a row with those who are not complete themselves.
+    unsure: AtomicU64,
+    pub gather: std::sync::OnceLock<Arc<crate::gather::Gather>>,
     stop: AtomicBool,
     born: Instant,
 }
 
 impl Keeper {
     pub fn start(net: Arc<Net>, store: Arc<Store>, rules: Rules, first: Vec<SocketAddr>) -> Arc<Keeper> {
-        let k = Arc::new(Keeper { net, store, rules, known: Default::default(), first: Mutex::new(first), raw: Default::default(), moved: Default::default(), fetched: Default::default(), differ: Default::default(), bulk: Default::default(), bulk_failed: Default::default(), stop: Default::default(), born: Instant::now() });
+        let k = Arc::new(Keeper { net, store, rules, known: Default::default(), first: Mutex::new(first), raw: Default::default(), moved: Default::default(), fetched: Default::default(), differ: Default::default(), bulk: Default::default(), bulk_failed: Default::default(), unsure: Default::default(), gather: Default::default(), stop: Default::default(), born: Instant::now() });
         k.net.set_seg(k.store.seg());
+        // what was not finished in the last run
+        { let (s, r) = (k.store.seg(), k.store.ready()); let mut raw = k.raw.lock().unwrap(); for i in 0..s.len { let p = s.from.wrapping_add(i as u16); if !r.has(p) { raw.insert(p); } } }
         let w = Arc::downgrade(&k);
         tokio::spawn(async move { loop {
             let Some(k) = w.upgrade() else { return };
@@ -87,6 +92,7 @@ impl Keeper {
             let Some(k) = w.upgrade() else { return };
             if k.stop.load(Relaxed) { return; }
             let busy = k.tend().await.unwrap_or(false);
+            k.mark();
             let every = k.rules.every;
             drop(k);
             // nodes that started together must not go on in step
@@ -190,7 +196,8 @@ impl Keeper {
                 match b(x, n).await {
                     Ok(v) => {
                         let s = self.store.clone();
-                        let new = tokio::task::spawn_blocking(move || { let mut new = 0; for t in v { if s.has(&t.ih).is_none() && s.put(t)? == Put::New { new += 1; } if s.full() { s.compact(false)?; } } Ok::<_, anyhow::Error>(new) }).await??;
+                        let g = self.gather.get().cloned();
+                        let new = tokio::task::spawn_blocking(move || { let mut new = 0; for t in v { if g.as_ref().is_some_and(|g| !g.trust([0; 32], &t.ih)) { continue; } if s.has(&t.ih).is_none() && s.put(t)? == Put::New { new += 1; } if s.full() { s.compact(false)?; } } Ok::<_, anyhow::Error>(new) }).await??;
                         self.fetched.fetch_add(new, Relaxed);
                         let mut r = self.raw.lock().unwrap();
                         for i in 0..n { r.remove(&x.wrapping_add(i as u16)); }
@@ -199,6 +206,14 @@ impl Keeper {
                     Err(_) => *self.bulk_failed.lock().unwrap() = Some(Instant::now()),
                 }
             }
+        }
+        if let (Some(x), true, None) = (raw, holders.is_empty(), self.bulk.get()) {
+            // nobody has this place but us, so what we have is all there is
+            if self.net.peers().is_empty() && self.born.elapsed() < self.rules.alone { return Ok(false); }
+            let theirs: Vec<Seg> = self.net.peers().iter().map(|p| p.card().seg).collect();
+            let mut r = self.raw.lock().unwrap();
+            for i in 0..seg.len { let p = x.wrapping_add(i as u16); if theirs.iter().any(|s| s.has(p)) || !r.remove(&p) { break; } }
+            return Ok(!r.is_empty());
         }
         let Some(p) = holders.choose(&mut rand::thread_rng()).cloned() else { return Ok(false) };
         let theirs = p.card().seg;
@@ -251,11 +266,20 @@ impl Keeper {
         Ok(())
     }
 
+    /// Tells the store how far it is complete.
+    fn mark(&self) {
+        let (raw, seg) = (self.raw.lock().unwrap(), self.store.seg());
+        let r = if raw.is_empty() { None } else { Some(Seg { from: seg.from, len: (0..seg.len).take_while(|i| !raw.contains(&seg.from.wrapping_add(*i as u16))).count() as u32 }) };
+        let _ = self.store.set_ready(r);
+    }
+
     fn go(&self, to: Seg) -> Result<()> {
         let old = self.store.seg();
         { let mut r = self.raw.lock().unwrap(); for i in 0..to.len { let p = to.from.wrapping_add(i as u16); if !old.has(p) { r.insert(p); } } r.retain(|p| to.has(*p)); }
         *self.moved.lock().unwrap() = Some(Instant::now());
+        self.mark();
         self.store.set_seg(to)?;
+        self.mark();
         self.net.set_seg(to);
         Ok(())
     }
@@ -267,13 +291,16 @@ impl Keeper {
         let (_, root) = tokio::task::spawn_blocking(move || s.root(what)).await?;
         let r = p.ask("sync", B::dict([("parts", what.encode()), ("root", B::str(root))]), WAIT).await?;
         let theirs = Seg::read(r.get("parts").context("no parts")?)?;
-        let Some(sums) = r.get("sums").and_then(|s| s.bytes()) else { return Ok(theirs == what) };
+        // when nobody seems to be complete, the network is new and all have the same
+        let sure = r.get("raw").is_none() || self.unsure.fetch_add(1, Relaxed) >= 5;
+        if sure { self.unsure.store(0, Relaxed); }
+        let Some(sums) = r.get("sums").and_then(|s| s.bytes()) else { return Ok(sure && theirs == what) };
         anyhow::ensure!(sums.len() == theirs.len as usize * 8 && common(what, theirs) == theirs, "a broken answer");
         let s = self.store.clone();
         let ours = tokio::task::spawn_blocking(move || s.sums(theirs)).await?;
         let differ: Vec<u16> = (0..theirs.len).filter(|&i| ours[i as usize].1[..8] != sums[i as usize * 8..][..8]).map(|i| theirs.from.wrapping_add(i as u16)).collect();
         let mut lists = tokio::task::JoinSet::new();
-        let mut all = theirs == what;
+        let mut all = sure && theirs == what;
         let mut want: Vec<Ih> = vec![];
         for some in differ.chunks(32) {
             for x in some { let (p, x) = (p.clone(), *x); lists.spawn(async move { (x, p.ask("list", B::dict([("part", B::Int(x as i64))]), WAIT).await) }); }
@@ -283,7 +310,7 @@ impl Keeper {
                 for k in r.get("keys").and_then(|k| k.bytes()).unwrap_or(&[]).chunks_exact(28) {
                     let (ih, sum): (Ih, Sum) = (k[..20].try_into()?, k[20..].try_into()?);
                     if crate::store::part_of(&ih) != part { continue; }
-                    match self.store.has(&ih) { None => want.push(ih), Some(s) if s != sum => { self.differ.lock().unwrap().insert(ih); } _ => {} }
+                    match self.store.has(&ih) { None => if self.gather.get().is_none_or(|g| g.trust(p.id, &ih)) { want.push(ih) }, Some(s) if s != sum => { self.differ.lock().unwrap().insert(ih); if let Some(g) = self.gather.get() { g.doubt(None, &ih); } } _ => {} }
                 }
             }
         }
@@ -299,7 +326,8 @@ impl Keeper {
                 let Ok(t) = unpack(d) else { all = false; continue };
                 if !asked.contains(&t.ih) { continue; }
                 last = Some(t.ih);
-                if self.store.put(t)? == Put::New { self.fetched.fetch_add(1, Relaxed); }
+                let ih = t.ih;
+                if self.store.put(t)? == Put::New { self.fetched.fetch_add(1, Relaxed); if let Some(g) = self.gather.get() { g.doubt(Some(p.id), &ih); } }
             }
             // an answer has as many as fit, in the order they were asked for
             let n = last.and_then(|l| left.iter().position(|x| *x == l)).map_or(some.len(), |i| i + 1);

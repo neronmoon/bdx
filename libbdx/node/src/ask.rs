@@ -147,8 +147,8 @@ impl Asker {
         };
         let mut begin = Seg { from: rand::random(), len: 65536 };
         // our own records are the nearest
-        if let Some(s) = self.own.as_ref().filter(|s| s.seg().len > 0) {
-            let (s, q, seg) = (s.clone(), q.clone(), s.seg());
+        if let Some(s) = self.own.as_ref().filter(|s| s.ready().len > 0) {
+            let (s, q, seg) = (s.clone(), q.clone(), s.ready());
             begin = Seg { from: seg.from.wrapping_add(seg.len as u16), len: 65536 - seg.len };
             run.spawn(async move { Got::Own(seg, tokio::task::spawn_blocking(move || s.find(&q, seg, limit)).await.unwrap_or_else(|e| Err(e.into()))) });
         }

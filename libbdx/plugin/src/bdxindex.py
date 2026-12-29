@@ -275,6 +275,10 @@ class Index:
                 l = max(long, key=lambda l: l.count)
                 i = _before(l.toc, lo) + step - 1
                 if i + 1 < l.blocks: hi = l.toc[i][0]
+            else:
+                # a short list goes in portions too: common words cost a block for almost every candidate
+                v = sorted({x for l in sets[0] for x in l.whole if x >= lo})
+                if len(v) > 128 * step: hi = v[128 * step - 1]
             ready = None
             for i, s in enumerate(sets):
                 got, what, who = set(), [], []
@@ -292,6 +296,8 @@ class Index:
                         a, z = l.span(k)
                         what.append(("post", l.at + (l.blocks * 8 if l.blocks > 1 else 0) + a, z - a))
                         who.append((l, k))
+                # cheaper to look into the records themselves: they are compared with the query anyway
+                if i and len(what) > len(ready): continue
                 for (l, k), b in zip(who, self._read(what)): got.update(x for x in l.block(k, b) if lo <= x <= hi)
                 ready = got if i == 0 else ready & got
                 if not ready: break

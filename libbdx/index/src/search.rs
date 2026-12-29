@@ -369,7 +369,12 @@ impl<'a> Search<'a> {
             // the next stretch of the rarest word: up to the end of a few blocks of its longest list
             let longest = sets[0].iter().filter(|l| l.whole.is_none()).max_by_key(|l| l.count);
             let hi = match longest {
-                None => u32::MAX,
+                // a short list goes in portions too: common words cost a block for almost every candidate
+                None => {
+                    let mut v: Vec<u32> = sets[0].iter().flat_map(|l| { let w = l.whole.as_ref().unwrap(); &w[w.partition_point(|x| *x < lo)..] }).copied().collect();
+                    let n = 128 * step;
+                    if v.len() <= n { u32::MAX } else { *v.select_nth_unstable(n - 1).1 }
+                }
                 Some(l) => { let i = l.toc.partition_point(|t| t.0 < lo) + step - 1; if i + 1 >= l.blocks { u32::MAX } else { l.toc[i].0 } }
             };
             for i in 0..sets.len() {
@@ -388,6 +393,8 @@ impl<'a> Search<'a> {
                         who.push((j, k));
                     }
                 }
+                // cheaper to look into the records themselves: they are compared with the query anyway
+                if i > 0 && what.len() > ready.len() { continue; }
                 for ((j, k), b) in who.into_iter().zip(self.read(&what)?) { sets[i][j].put(k, &b)?; }
                 if i == 0 {
                     for l in &sets[0] { l.range(lo, hi, &mut ready); }

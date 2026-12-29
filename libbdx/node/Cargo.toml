@@ -11,12 +11,14 @@ name = "bdx_node"
 
 [dependencies]
 anyhow = "1"
+bdx-cdn = { path = "../cdn" }
 bdx-index = { path = "../index" }
 bdx-net = { path = "../net" }
 ed25519-dalek = "2"
 rand = "0.8"
+sha1 = "0.10"
 sha2 = "0.10"
-tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "macros", "sync"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "macros", "sync", "signal"] }
 
 [dev-dependencies]
 rayon = "1"

@@ -1,0 +1,194 @@
+//! All parts together: a node that finds the network by itself, keeps its share and searches.
+use crate::ask::{Answer, Asker, Whole};
+use crate::keep::{Keeper, Rules};
+use crate::serve::Served;
+use crate::store::Store;
+use anyhow::{Context, Result};
+use bdx_index::bencode::B;
+use bdx_index::search::Query;
+use bdx_net::{Card, Config, Dht, Net, Seg};
+use sha1::{Digest, Sha1};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+#[derive(Clone, Debug)]
+pub struct Options {
+    /// Key, records and neighbours live here.
+    pub dir: PathBuf,
+    /// 0: any.
+    pub port: u16,
+    /// Connections, those that others opened included.
+    pub most: usize,
+    pub rules: Rules,
+    /// Copies of the whole index: address and the key that must have signed it.
+    pub mirrors: Vec<(String, Option<[u8; 32]>)>,
+    /// Nodes known beforehand.
+    pub join: Vec<SocketAddr>,
+    /// Finds others through the BitTorrent DHT, and is found there.
+    pub dht: bool,
+    /// Whom the DHT begins with; empty: the usual ones.
+    pub routers: Vec<String>,
+    /// Asks the home router to open the port.
+    pub open: bool,
+}
+
+impl Options {
+    pub fn new(dir: &Path) -> Options { Options { dir: dir.into(), port: 0, most: 800, rules: Rules::default(), mirrors: vec![], join: vec![], dht: true, routers: vec![], open: true } }
+}
+
+pub struct Node { pub net: Arc<Net>, pub store: Arc<Store>, pub keep: Arc<Keeper>, pub ask: Asker, pub dht: Option<Arc<Dht>>, dir: PathBuf, stop: AtomicBool, _served: Arc<Served> }
+
+/// The invented torrent of one area of the circle: 256 parts.
+pub fn area(m: u8) -> [u8; 20] { Sha1::digest(format!("bdx1/area/{m}")).into() }
+
+/// Where all meet while the network is small: then most areas have nobody.
+pub fn meeting() -> [u8; 20] { Sha1::digest("bdx1/all").into() }
+/// With so many nodes known, the areas are enough.
+const SMALL: usize = 500;
+
+/// Areas under which a node is announced: the one with its middle, or up to eight of its own if it is large.
+pub fn areas(s: Seg) -> Vec<u8> {
+    if s.len == 0 { return vec![]; }
+    let n = s.len / 256;
+    if n < 2 { return vec![(s.from.wrapping_add((s.len / 2) as u16) >> 8) as u8]; }
+    let k = n.min(8);
+    (0..k).map(|i| (s.from.wrapping_add(((s.len as u64 * (2 * i as u64 + 1)) / (2 * k as u64)) as u16) >> 8) as u8).collect()
+}
+
+fn key(dir: &Path) -> Result<ed25519_dalek::SigningKey> {
+    let p = dir.join("node.key");
+    if let Ok(b) = std::fs::read(&p) { return Ok(ed25519_dalek::SigningKey::from_bytes(&b[..].try_into().context("node.key is broken")?)); }
+    let k: [u8; 32] = rand::random();
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    std::io::Write::write_all(&mut o.open(&p)?, &k)?;
+    Ok(ed25519_dalek::SigningKey::from_bytes(&k))
+}
+
+/// The copies as one: the first that opens. It is looked at anew every hour, and after a failure.
+fn whole(mirrors: Vec<(String, Option<[u8; 32]>)>) -> Option<Whole> {
+    if mirrors.is_empty() { return None; }
+    // the copy has a runtime of its own, which must not be dropped inside another
+    struct Held(Option<bdx_cdn::Cdn>);
+    impl Drop for Held { fn drop(&mut self) { let c = self.0.take(); std::thread::spawn(move || drop(c)); } }
+    type Now = Arc<Mutex<Option<(Arc<Held>, std::time::Instant)>>>;
+    let now: Now = Default::default();
+    let mirrors = Arc::new(mirrors);
+    let get = move |now: &Now| -> Result<Arc<Held>> {
+        // others wait here for the one who opens it
+        let mut n = now.lock().unwrap();
+        if let Some((c, t)) = &*n { if t.elapsed() < Duration::from_secs(3600) { return Ok(c.clone()); } }
+        let mut err = anyhow::anyhow!("no copy");
+        for (u, k) in mirrors.iter() { match bdx_cdn::Cdn::open(u, *k) { Ok(c) => { let c = Arc::new(Held(Some(c))); *n = Some((c.clone(), std::time::Instant::now())); return Ok(c); } Err(e) => err = e } }
+        // an old one is better than none
+        if let Some((c, _)) = &*n { return Ok(c.clone()); }
+        Err(err)
+    };
+    let get = Arc::new(get);
+    { let (g, n) = (get.clone(), now.clone()); std::thread::spawn(move || { let _ = g(&n); }); }
+    Some(Arc::new(move |q: Query, k: usize| {
+        let (g, n) = (get.clone(), now.clone());
+        Box::pin(async move { tokio::task::spawn_blocking(move || {
+            let c = g(&n)?;
+            match c.0.as_ref().unwrap().find(&q, k) { Ok(f) => Ok((f.hits, f.more)), Err(e) => { *n.lock().unwrap() = None; Err(e) } }
+        }).await? })
+    }))
+}
+
+impl Node {
+    /// Must be called inside a tokio runtime.
+    pub fn start(o: Options) -> Result<Arc<Node>> {
+        std::fs::create_dir_all(&o.dir)?;
+        let store = Arc::new(Store::open(&o.dir.join("index"))?);
+        let net = Net::start(Config { key: key(&o.dir)?, port: o.port, seg: store.seg(), most: o.most, addr: vec![] })?;
+        let served = Served::start(&net, store.clone());
+        let keep = Keeper::start(net.clone(), store.clone(), o.rules, o.join);
+        if let Some(B::List(l)) = std::fs::read(o.dir.join("nodes")).ok().and_then(|b| B::decode(&b).ok()) { keep.recall(l.iter().filter_map(|c| Card::read(c).ok()).collect()); }
+        let dht = o.dht.then(|| Dht::start(&net, Some(o.dir.join("dht")), o.routers));
+        let n = Arc::new(Node { ask: Asker::new(net.clone(), whole(o.mirrors)), net, store, keep, dht, dir: o.dir, stop: Default::default(), _served: served });
+        if n.dht.is_some() {
+            let w = Arc::downgrade(&n);
+            tokio::spawn(async move { let mut wait = 5; loop {
+                let Some(n) = w.upgrade() else { return };
+                if n.stop.load(Relaxed) { return; }
+                // needed only for the entry: everything else is learnt from neighbours
+                if n.net.peers().len() < 4 { n.enter().await; } else { wait = 60; }
+                drop(n);
+                tokio::time::sleep(Duration::from_secs(wait)).await;
+                wait = (wait * 2).min(300);
+            } });
+            let w = Arc::downgrade(&n);
+            tokio::spawn(async move { let mut last = (vec![], std::time::Instant::now()); loop {
+                let Some(n) = w.upgrade() else { return };
+                if n.stop.load(Relaxed) { return; }
+                let a = areas(n.store.seg());
+                // DHT nodes forget in half an hour
+                if !a.is_empty() && (a != last.0 || last.1.elapsed() > Duration::from_secs(1500)) {
+                    let mut keys: Vec<[u8; 20]> = a.iter().map(|m| area(*m)).collect();
+                    if n.keep.known() < SMALL { keys.insert(0, meeting()); }
+                    for k in keys { let found = n.dht.as_ref().unwrap().find(k, true, Duration::from_secs(8)).await; if n.net.peers().len() < 4 { for x in found { n.keep.add(x); } } }
+                    last = (a, std::time::Instant::now());
+                }
+                drop(n);
+                tokio::time::sleep(Duration::from_secs(if last.0.is_empty() { 1 } else { 10 })).await;
+            } });
+        }
+        let w = Arc::downgrade(&n);
+        tokio::spawn(async move { loop {
+            tokio::time::sleep(Duration::from_secs(300)).await;
+            let Some(n) = w.upgrade() else { return };
+            if n.stop.load(Relaxed) { return; }
+            n.save();
+        } });
+        if o.open {
+            let w = Arc::downgrade(&n);
+            tokio::spawn(async move { loop {
+                let Some(port) = w.upgrade().filter(|n| !n.stop.load(Relaxed)).map(|n| n.net.port()) else { return };
+                if let Ok((a, _)) = bdx_net::router::open(port).await { if let Some(n) = w.upgrade() { n.net.add_addr(a); } }
+                tokio::time::sleep(Duration::from_secs(bdx_net::router::LEASE as u64 / 2)).await;
+            } });
+        }
+        Ok(n)
+    }
+
+    /// Looks for anyone at all: a few areas at random.
+    async fn enter(&self) {
+        let d = self.dht.as_ref().unwrap();
+        let mut run = tokio::task::JoinSet::new();
+        for i in 0..9 { let d = d.clone(); let k = if i == 0 { meeting() } else { area(rand::random()) }; run.spawn(async move { d.find(k, false, Duration::from_secs(6)).await }); }
+        while let Some(r) = run.join_next().await { for a in r.unwrap_or_default().into_iter().take(16) { self.keep.add(a); } }
+    }
+
+    fn save(&self) {
+        let c = self.keep.worth();
+        if c.is_empty() { return; }
+        let (p, t) = (self.dir.join("nodes"), self.dir.join("nodes.new"));
+        if std::fs::write(&t, B::List(c.iter().map(|c| c.encode()).collect()).encode()).is_ok() { let _ = std::fs::rename(t, p); }
+    }
+
+    pub async fn find(&self, text: &str, limit: usize) -> Answer { self.ask.find(&Query::parse(text), limit).await }
+
+    pub fn stop(&self) {
+        self.stop.store(true, Relaxed);
+        self.save();
+        if let Some(d) = &self.dht { d.save(); }
+        self.keep.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn where_announced() {
+        assert_eq!(areas(Seg { from: 65400, len: 400 }), vec![0]);
+        assert_eq!(areas(Seg { from: 0, len: 65536 }), vec![16, 48, 80, 112, 144, 176, 208, 240]);
+        assert_eq!(areas(Seg { from: 256, len: 768 }), vec![1, 2, 3]);
+        assert!(areas(Seg::default()).is_empty());
+    }
+}

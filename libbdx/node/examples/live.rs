@@ -12,7 +12,7 @@ struct Node { net: Arc<Net>, store: Arc<Store>, keep: Arc<Keeper>, _s: Arc<Serve
 
 fn rules(k: u32) -> Rules {
     // a day is 40 seconds; every node lives in a network of its own
-    Rules { limit: 1 << 40, links: 60, every: Duration::from_secs(2), day: Duration::from_secs(40), calm: Duration::from_secs(3), ip: Some(std::net::Ipv4Addr::from(0x0b00_0000 + k * 7919 * 13).into()) }
+    Rules { limit: 1 << 40, links: 60, every: Duration::from_secs(2), day: Duration::from_secs(40), calm: Duration::from_secs(3), ip: Some(std::net::Ipv4Addr::from(0x0b00_0000 + k * 7919 * 13).into()), alone: Duration::ZERO }
 }
 fn start(dir: &PathBuf, k: u32, first: &[u16]) -> Node {
     let mut key = [9u8; 32];

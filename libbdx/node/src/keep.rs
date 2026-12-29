@@ -30,10 +30,12 @@ pub struct Rules {
     pub calm: Duration,
     /// Our address as the place on the circle sees it, when it is not the one others see.
     pub ip: Option<IpAddr>,
+    /// Without neighbours the circle looks empty: no place is taken before this has passed.
+    pub alone: Duration,
 }
 
 impl Default for Rules {
-    fn default() -> Rules { Rules { limit: 1 << 30, links: 400, every: Duration::from_secs(60), day: Duration::from_secs(86400), calm: Duration::from_secs(300), ip: None } }
+    fn default() -> Rules { Rules { limit: 1 << 30, links: 400, every: Duration::from_secs(60), day: Duration::from_secs(86400), calm: Duration::from_secs(300), ip: None, alone: Duration::from_secs(120) } }
 }
 
 /// Bytes of one part until our own are there to measure.
@@ -54,11 +56,12 @@ pub struct Keeper {
     /// Records that differ from ours: someone has a wrong one.
     pub differ: Mutex<HashSet<Ih>>,
     stop: AtomicBool,
+    born: Instant,
 }
 
 impl Keeper {
     pub fn start(net: Arc<Net>, store: Arc<Store>, rules: Rules, first: Vec<SocketAddr>) -> Arc<Keeper> {
-        let k = Arc::new(Keeper { net, store, rules, known: Default::default(), first: Mutex::new(first), raw: Default::default(), moved: Default::default(), fetched: Default::default(), differ: Default::default(), stop: Default::default() });
+        let k = Arc::new(Keeper { net, store, rules, known: Default::default(), first: Mutex::new(first), raw: Default::default(), moved: Default::default(), fetched: Default::default(), differ: Default::default(), stop: Default::default(), born: Instant::now() });
         k.net.set_seg(k.store.seg());
         let w = Arc::downgrade(&k);
         tokio::spawn(async move { loop {
@@ -86,7 +89,10 @@ impl Keeper {
     }
 
     pub fn stop(&self) { self.stop.store(true, Relaxed); self.net.close(); }
-    pub fn add(&self, a: SocketAddr) { self.first.lock().unwrap().push(a); }
+    pub fn add(&self, a: SocketAddr) { let mut f = self.first.lock().unwrap(); if !f.contains(&a) { f.push(a); if f.len() > 64 { f.remove(0); } } }
+    /// Those worth remembering until the next run.
+    pub fn worth(&self) -> Vec<Card> { let k = self.known.lock().unwrap(); let mut v: Vec<&Known> = k.values().filter(|k| k.failed == 0).collect(); v.sort_by_key(|k| std::cmp::Reverse(k.heard)); v.iter().take(2000).map(|k| k.card.clone()).collect() }
+    pub fn recall(&self, c: Vec<Card>) { for c in c { self.hear(c); } }
     pub fn known(&self) -> usize { self.known.lock().unwrap().len() }
     /// Parts not compared with anyone yet.
     pub fn raw(&self) -> usize { self.raw.lock().unwrap().len() }
@@ -188,7 +194,7 @@ impl Keeper {
         let mut rng = rand::rngs::OsRng;
         if now.len == 0 {
             // without neighbours the circle looks empty everywhere
-            if self.net.peers().is_empty() && !self.first.lock().unwrap().is_empty() { return Ok(()); }
+            if self.net.peers().is_empty() && (self.born.elapsed() < self.rules.alone || !self.first.lock().unwrap().is_empty()) { return Ok(()); }
             let c = place::copies(&alive);
             let ip = self.ip();
             let len = place::LEAST.min(most);

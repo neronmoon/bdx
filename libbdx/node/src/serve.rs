@@ -1,8 +1,10 @@
 //! Answers to the neighbours.
 use crate::store::{pack, Ih, Store};
+use crate::meter::Meter;
 use crate::wire;
 use bdx_index::bencode::B;
 use bdx_net::{Net, Peer, Refusal, Seg};
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 
@@ -13,7 +15,7 @@ const ROWS: usize = 200;
 
 pub struct Served { /// Takes new torrents, if this node does it.
     pub gather: std::sync::OnceLock<Arc<crate::gather::Gather>>, /// Releases, chats and subscriptions.
-    pub social: std::sync::OnceLock<Arc<crate::social::Social>>, store: Arc<Store>, turn: Semaphore, waiting: Semaphore }
+    pub social: std::sync::OnceLock<Arc<crate::social::Social>>, store: Arc<Store>, turn: Semaphore, waiting: Semaphore, pub meter: Meter }
 
 fn seg_of(b: &B, k: &str) -> Result<Seg, Refusal> { Seg::read(b.get(k).ok_or_else(|| Refusal::Bad(format!("no {k}")))?).map_err(Refusal::bad) }
 fn ihs(b: &B, k: &str, most: usize) -> Result<Vec<Ih>, Refusal> {
@@ -33,8 +35,8 @@ pub fn common(a: Seg, b: Seg) -> Seg {
 }
 
 impl Served {
-    pub fn start(net: &Net, store: Arc<Store>) -> Arc<Served> {
-        let s = Arc::new(Served { gather: Default::default(), social: Default::default(), store, turn: Semaphore::new(AT_ONCE), waiting: Semaphore::new(WAITING) });
+    pub fn start(net: &Net, store: Arc<Store>, upload: u64) -> Arc<Served> {
+        let s = Arc::new(Served { gather: Default::default(), social: Default::default(), store, turn: Semaphore::new(AT_ONCE), waiting: Semaphore::new(WAITING), meter: Meter::new(upload) });
         let me = s.clone();
         net.serve(Arc::new(move |p, b| { let me = me.clone(); Box::pin(async move { me.answer(p, b).await }) }));
         s
@@ -49,6 +51,15 @@ impl Served {
     }
 
     async fn answer(&self, p: Arc<Peer>, b: B) -> Result<B, Refusal> {
+        // the home network is not the way out
+        let counted = self.meter.rate.load(Relaxed) > 0 && (bdx_net::global(p.addr().ip()) || self.meter.all.load(Relaxed));
+        if counted && b.get("q").and_then(|q| q.text()) == Some("get") { tokio::time::sleep(self.meter.wait().ok_or(Refusal::Busy)?).await; }
+        let r = self.reply(p, b, if counted { self.meter.most() } else { 8 << 20 }).await?;
+        if counted { self.meter.sent(r.encode().len()); }
+        Ok(r)
+    }
+
+    async fn reply(&self, p: Arc<Peer>, b: B, most: usize) -> Result<B, Refusal> {
         let n = |k: &str, most: i64| b.get(k).and_then(|n| n.int()).unwrap_or(0).clamp(0, most) as usize;
         match b.get("q").and_then(|q| q.text()).unwrap_or("") {
             "find" => {
@@ -70,7 +81,7 @@ impl Served {
                 self.work(move |s| {
                     let (mut out, mut bytes) = (vec![], 0);
                     // as many as fit into an answer; the rest is asked for again
-                    for k in keys { if let Some(t) = s.get(&k)? { bytes += t.body().len() + 100; if bytes > 8 << 20 && !out.is_empty() { break; } out.push(pack(&t)); } }
+                    for k in keys { if let Some(t) = s.get(&k)? { bytes += t.body().len() + 100; if bytes > most && !out.is_empty() { break; } out.push(pack(&t)); } }
                     Ok(B::dict([("docs", B::List(out))]))
                 }).await
             }

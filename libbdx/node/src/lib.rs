@@ -4,6 +4,7 @@ pub mod docs;
 pub mod gather;
 pub mod keep;
 pub mod meta;
+pub mod meter;
 pub mod node;
 pub mod place;
 pub mod release;

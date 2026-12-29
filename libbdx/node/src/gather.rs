@@ -114,6 +114,8 @@ pub struct Gather {
     done: Mutex<(u32, HashSet<Short>)>,
     /// Found by ourselves, taken from others' words, refused, forged, removed as dead.
     pub found: AtomicU64, pub given: AtomicU64, pub forged: AtomicU64, pub buried: AtomicU64, pub seen: AtomicU64,
+    /// DHT packets in 1000 seconds: may change while we work.
+    pub rate: AtomicU64, rest: Arc<AtomicBool>,
     stop: AtomicBool,
 }
 
@@ -126,8 +128,8 @@ fn address(ip: IpAddr) -> [u8; 9] {
 fn hash(parts: &[&[u8]]) -> u64 { let mut h = Sha256::new(); for p in parts { h.update(p); } u64::from_be_bytes(h.finalize()[..8].try_into().unwrap()) }
 
 impl Gather {
-    pub fn start(net: Arc<Net>, store: Arc<Store>, dht: Arc<Dht>, work: Work, file: PathBuf) -> Arc<Gather> {
-        let g = Arc::new(Gather { net, store, dht, work, file, pool: Default::default(), jobs: Default::default(), busy: Default::default(), ready: Default::default(), tried: Default::default(), single: Default::default(), turn: Default::default(), read: Default::default(),
+    pub fn start(net: Arc<Net>, store: Arc<Store>, dht: Arc<Dht>, work: Work, file: PathBuf, rest: Arc<AtomicBool>) -> Arc<Gather> {
+        let g = Arc::new(Gather { rate: AtomicU64::new((work.packets * 1000.0) as u64), rest, net, store, dht, work, file, pool: Default::default(), jobs: Default::default(), busy: Default::default(), ready: Default::default(), tried: Default::default(), single: Default::default(), turn: Default::default(), read: Default::default(),
             dead: Default::default(), counts: Default::default(), done: Default::default(), found: Default::default(), given: Default::default(), forged: Default::default(), buried: Default::default(), seen: Default::default(), stop: Default::default() });
         g.load();
         macro_rules! forever { ($wait:expr, |$g:ident| $body:expr) => {{
@@ -137,7 +139,7 @@ impl Gather {
                 tokio::time::sleep(wait).await;
             } });
         }} }
-        if g.work.packets > 0.0 { forever!(Duration::from_millis(20), |g| g.walk().await); }
+        forever!(Duration::from_millis(20), |g| if g.packets() > 0.0 { g.walk().await } else { tokio::time::sleep(Duration::from_millis(500)).await });
         for _ in 0..WORKERS { forever!(Duration::ZERO, |g| {
             let next = g.jobs.lock().unwrap().pop_front();
             match next {
@@ -145,8 +147,8 @@ impl Gather {
                 None => { let _ = tokio::time::timeout(Duration::from_secs(1), g.ready.notified()).await; }
             }
         }); }
-        if !g.work.lists.is_empty() { forever!(g.work.hour / 20, |g| g.lists().await); }
-        if g.work.packets > 0.0 { forever!((g.work.week / 5000).min(Duration::from_secs(60)), |g| g.count().await); }
+        if !g.work.lists.is_empty() { forever!(g.work.hour / 20, |g| if !g.rest.load(Relaxed) { g.lists().await }); }
+        forever!((g.work.week / 5000).min(Duration::from_secs(60)), |g| if g.packets() > 0.0 { g.count().await });
         forever!((g.work.week / 2000).min(Duration::from_secs(300)), |g| { let g = g.clone(); let _ = tokio::task::spawn_blocking(move || g.settle()).await; });
         g
     }
@@ -196,6 +198,8 @@ impl Gather {
     pub fn add(&self, ih: Ih, peers: Vec<SocketAddr>) { let why = if self.store.seg().has(part_of(&ih)) { Why::Ours } else { Why::Theirs }; if self.store.has(&ih).is_none() { self.tried.lock().unwrap().remove(&short(&ih)); self.push(Job { ih, why, node: From::Nobody, peers }, true); } }
 
     /// Not more often than the user allows, whatever the packets were sent for.
+    fn packets(&self) -> f64 { if self.rest.load(Relaxed) { 0.0 } else { self.rate.load(Relaxed) as f64 / 1000.0 } }
+
     /// Nodes in the network: ten copies of everything, and what a neighbour keeps on average.
     fn nodes(&self) -> f64 {
         let kept: Vec<f64> = self.net.peers().iter().map(|p| p.card().seg.len as f64).filter(|l| *l > 0.0).collect();
@@ -224,7 +228,7 @@ impl Gather {
 
     async fn pace(&self, before: u64) {
         let nodes = self.nodes();
-        let rate = self.work.packets.min(TOGETHER / nodes).max(0.1);
+        let rate = self.packets().min(TOGETHER / nodes).max(0.1);
         let sent = self.dht.sent.load(Relaxed).saturating_sub(before);
         tokio::time::sleep(Duration::from_secs_f64((sent as f64 / rate).min(600.0))).await;
     }

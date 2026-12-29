@@ -52,6 +52,10 @@ pub struct Keeper {
     pub net: Arc<Net>,
     pub store: Arc<Store>,
     pub rules: Rules,
+    /// Bytes on the disk, as the user wants it now.
+    pub limit: AtomicU64,
+    /// Nothing is done that nobody waits for: the battery, or traffic that costs money.
+    pub rest: Arc<AtomicBool>,
     known: Mutex<HashMap<Id, Known>>,
     first: Mutex<Vec<SocketAddr>>,
     /// Parts of our segment that were never compared with anyone since we took them.
@@ -73,7 +77,7 @@ pub struct Keeper {
 
 impl Keeper {
     pub fn start(net: Arc<Net>, store: Arc<Store>, rules: Rules, first: Vec<SocketAddr>) -> Arc<Keeper> {
-        let k = Arc::new(Keeper { net, store, rules, known: Default::default(), first: Mutex::new(first), raw: Default::default(), moved: Default::default(), fetched: Default::default(), differ: Default::default(), bulk: Default::default(), bulk_failed: Default::default(), unsure: Default::default(), gather: Default::default(), social: Default::default(), stop: Default::default(), born: Instant::now() });
+        let k = Arc::new(Keeper { net, store, limit: AtomicU64::new(rules.limit), rest: Default::default(), rules, known: Default::default(), first: Mutex::new(first), raw: Default::default(), moved: Default::default(), fetched: Default::default(), differ: Default::default(), bulk: Default::default(), bulk_failed: Default::default(), unsure: Default::default(), gather: Default::default(), social: Default::default(), stop: Default::default(), born: Instant::now() });
         k.net.set_seg(k.store.seg());
         // what was not finished in the last run
         { let (s, r) = (k.store.seg(), k.store.ready()); let mut raw = k.raw.lock().unwrap(); for i in 0..s.len { let p = s.from.wrapping_add(i as u16); if !r.has(p) { raw.insert(p); } } }
@@ -178,12 +182,17 @@ impl Keeper {
     fn most(&self) -> u32 {
         let (seg, bytes) = (self.store.seg(), self.store.size());
         let one = if seg.len > 0 && self.store.len() > 5000 { (bytes / seg.len as u64).max(1) } else { PART_BYTES };
-        (self.rules.limit / one).min(PARTS as u64) as u32
+        (self.limit.load(Relaxed) / one).min(PARTS as u64) as u32
     }
 
     /// One round of work; true: there is more to do at once.
     async fn tend(self: &Arc<Self>) -> Result<bool> {
-        if self.rules.limit == 0 { return Ok(false); }
+        if self.limit.load(Relaxed) == 0 {
+            // it was not so before: what we kept is given up
+            if self.store.seg().len > 0 { self.go(Seg::default())?; let s = self.store.clone(); tokio::task::spawn_blocking(move || s.compact(true)).await??; }
+            return Ok(false);
+        }
+        if self.rest.load(Relaxed) { return Ok(false); }
         if self.store.full() { let s = self.store.clone(); tokio::task::spawn_blocking(move || s.compact(false)).await??; }
         self.settle().await?;
         // new parts first, then a comparison with someone at random

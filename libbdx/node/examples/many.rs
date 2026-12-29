@@ -41,7 +41,7 @@ async fn main() -> anyhow::Result<()> {
     drop(tors);
     let mut nets = vec![];
     let mut served = vec![];
-    for (i, s) in stores.iter().enumerate() { let n = net(i as u32, s.seg(), 800); served.push(Served::start(&n, s.clone())); nets.push(n); }
+    for (i, s) in stores.iter().enumerate() { let n = net(i as u32, s.seg(), 800); served.push(Served::start(&n, s.clone(), 0)); nets.push(n); }
     let t = Instant::now();
     let mut askers = vec![];
     for c in 0..clients {

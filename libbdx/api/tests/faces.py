@@ -108,6 +108,10 @@ def checks(n):
     refused(n.call, "search", where=[["season", "is", 1]])
     assert r["hits"][0]["fields"]["title"] == "Big Buck Bunny", r
     assert [h["ih"] for h in n.call("same", size=700000000)["hits"]] == [ih]
+    r = n.call("configure", upload=50000, battery=True)
+    assert r["upload"] == 50000 and r["resting"] and not n.call("configure", battery=False)["resting"], r
+    refused(n.call, "configure", port=5)
+    refused(n.call, "configure", disk=-1)
     f = n.call("parse_name", name="Show.S01E02.1080p.WEB-DL.H.264.mkv")["fields"]
     assert f == {"kind": "series", "title": "Show", "season": 1, "episodes": [2], "res": "1080p", "source": "web-dl", "vcodec": "h264", "container": "mkv"}, f
     assert n.call("search", text="гарри поттер")["hits"][0]["name"] == "Гарри Поттер 1"

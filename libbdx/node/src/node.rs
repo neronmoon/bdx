@@ -45,7 +45,7 @@ impl Options {
     pub fn new(dir: &Path) -> Options { Options { dir: dir.into(), port: 0, most: 800, upload: 100_000, rules: Rules::default(), work: Work::default(), mirrors: vec![], join: vec![], dht: true, routers: vec![], open: true } }
 }
 
-pub struct Node { pub net: Arc<Net>, pub store: Arc<Store>, pub keep: Arc<Keeper>, pub ask: Asker, pub dht: Option<Arc<Dht>>, pub gather: Option<Arc<Gather>>, pub social: Arc<Social>, dir: PathBuf, stop: AtomicBool, pub served: Arc<Served> }
+pub struct Node { pub net: Arc<Net>, pub store: Arc<Store>, pub keep: Arc<Keeper>, pub ask: Asker, pub dht: Option<Arc<Dht>>, pub gather: Option<Arc<Gather>>, pub social: Arc<Social>, pub mirrors: Vec<(String, Option<[u8; 32]>)>, dir: PathBuf, stop: AtomicBool, pub served: Arc<Served> }
 
 /// The invented torrent of one area of the circle: 256 parts.
 pub fn area(m: u8) -> [u8; 20] { Sha1::digest(format!("bdx1/area/{m}")).into() }
@@ -127,11 +127,12 @@ impl Node {
         let social = Social::start(net.clone(), store.clone(), dht.clone(), o.dir.clone(), every, local)?;
         if let Some(g) = &gather { let _ = social.gather.set(g.clone()); }
         let _ = (served.social.set(social.clone()), keep.social.set(social.clone()));
+        let mirrors = o.mirrors.clone();
         let (w, near) = match whole(o.mirrors) { Some((w, n, b)) => { let _ = keep.bulk.set(b); (Some(w), Some(n)) } None => (None, None) };
         let mut ask = Asker::new(net.clone(), w);
         ask.near_whole = near;
         ask.own = Some(store.clone());
-        let n = Arc::new(Node { ask, net, store, keep, dht, gather, social, dir: o.dir, stop: Default::default(), served });
+        let n = Arc::new(Node { ask, net, store, keep, dht, gather, social, mirrors, dir: o.dir, stop: Default::default(), served });
         if n.dht.is_some() {
             let w = Arc::downgrade(&n);
             tokio::spawn(async move { let mut wait = 5; loop {

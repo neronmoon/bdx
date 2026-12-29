@@ -48,6 +48,33 @@ class Line:
         assert self.p.wait(20) == 0, "the program ended badly"
 
 
+def catalogue():
+    """A Wikidata of three pages, so that the checks need no network. It counts what it was asked."""
+    import http.server, urllib.parse
+    s = lambda v: [{"mainsnak": {"datavalue": {"value": v}}, "rank": "normal"}]
+    name = lambda **l: {k: {"value": v} for k, v in l.items()}
+    pages = {"Q1": {"labels": name(ru="Матрица", en="The Matrix"), "claims": {"P345": s("tt0133093"), "P4947": s("603"), "P1476": s({"text": "The Matrix", "language": "en"}), "P577": s({"time": "+1999-07-14T00:00:00Z"}) + s({"time": "+1999-03-31T00:00:00Z"}), "P136": s({"id": "Q2"}), "P495": s({"id": "Q3"})}},
+             "Q2": {"labels": name(en="Action film"), "claims": {}}, "Q3": {"labels": name(en="United States"), "claims": {"P297": s("US")}}}
+
+    class One(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            q = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(self.path).query))
+            if q["action"] == "query":
+                r = {"query": {"search": [{"title": "Q1"}] if q["srsearch"] == "haswbstatement:P345=tt0133093" else []}}
+            else:
+                r = {"entities": {i: pages[i] for i in q["ids"].split("|")}}
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps(r).encode())
+
+        def log_message(self, *a):
+            pass
+
+    h = http.server.ThreadingHTTPServer(("127.0.0.1", 0), One)
+    threading.Thread(target=h.serve_forever, daemon=True).start()
+    os.environ["BDX_WIKIDATA"] = "http://127.0.0.1:%d" % h.server_port
+
+
 class Http:
     """The same over HTTP; the node itself is started from Python."""
 
@@ -108,6 +135,20 @@ def checks(n):
     refused(n.call, "search", where=[["season", "is", 1]])
     assert r["hits"][0]["fields"]["title"] == "Big Buck Bunny", r
     assert [h["ih"] for h in n.call("same", size=700000000)["hits"]] == [ih]
+    here = tempfile.mkdtemp()
+    try:
+        with open(os.path.join(here, "The.Matrix.1080p.BluRay.mkv"), "wb") as f:
+            f.write(b"not a film at all")
+        r = n.call("inspect", path=here + "/The.Matrix.1080p.BluRay.mkv")
+        assert r["fields"]["res"] == "1080p" and r["files"] == [["The.Matrix.1080p.BluRay.mkv", 17]], r
+        r = n.call("release_draft", path=here + "/The.Matrix.1080p.BluRay.mkv", lang="ru", **{"from": "https://www.imdb.com/title/tt0133093/"})["fields"]
+        assert r == {"kind": "movie", "title": "Матрица", "title_orig": "The Matrix", "year": 1999, "genre": ["action"], "country": ["US"], "ids": {"imdb": "tt0133093", "tmdb-movie": "603", "wikidata": "Q1"},
+                     "res": "1080p", "source": "bluray", "container": "mkv"}, r
+    finally:
+        shutil.rmtree(here)
+    assert n.call("release_draft", **{"from": "tt0000001"})["fields"] == {"ids": {"imdb": "tt0000001"}}
+    refused(n.call, "release_draft", **{"from": "https://evil.example/title/tt0133093"})
+    assert n.call("mirrors")["mirrors"] == []
     assert n.call("suggest", text="big bu")["texts"] == ["big buck", "big bunny"], n.call("suggest", text="big bu")
     assert n.call("suggest", text="ujh")["texts"] == [] and n.call("suggest", text="ufh")["texts"] == ["гарри"], n.call("suggest", text="ufh")
     r = n.call("configure", upload=50000, battery=True)
@@ -221,6 +262,7 @@ def main():
     for k in ("XDG_DATA_HOME", "LOCALAPPDATA", "HOME"):
         os.environ[k] = d
     bad = 0
+    catalogue()
     try:
         example = lambda n: os.path.join(OUT, "examples", n)
         line = os.path.join(d, "line")

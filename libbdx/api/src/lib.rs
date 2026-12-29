@@ -1,6 +1,7 @@
 //! One set of methods, parameters and answers in JSON. C (c.rs), Python and local HTTP (http.rs) only carry them.
 pub mod c;
 pub mod http;
+mod draft;
 mod inspect;
 mod json;
 mod make;
@@ -243,6 +244,15 @@ impl Api {
                 o["no"] = json!(no);
                 o
             }
+            // a number or a link of a catalogue, and the files if they are here: what is known of the work goes over what the files say
+            "release_draft" => {
+                let mut b = B::dict([]);
+                if let Some(f) = p["path"].as_str() { let f = PathBuf::from(f); b = tokio::task::spawn_blocking(move || inspect::inspect(&f)).await??.2; }
+                if let B::Dict(d) = draft::draft(s(p, "from")?, p["lang"].as_str().unwrap_or("en")).await? { for (k, v) in d { let k = std::str::from_utf8(&k)?; b.set(k, v); } }
+                json!({ "fields": fields_out(&b) })
+            }
+            // copies of the index that the application gave
+            "mirrors" => json!({ "mirrors": n.mirrors.iter().map(|m| json!({ "url": m.0, "key": m.1.map(|k| hex(&k)) })).collect::<Vec<_>>() }),
             "release_get" => release(&n.social.release(id(p, "rid")?).await.context("not found")?),
             "releases" => { let (v, checked) = n.social.find(&want(p)?, limit).await; json!({ "releases": v.iter().map(release).collect::<Vec<_>>(), "checked": checked as f64 / 65536.0 }) }
             "subscribe" => json!({ "sid": n.social.subscribe(topic(p)?) }),

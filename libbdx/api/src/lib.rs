@@ -142,6 +142,8 @@ impl Api {
             "http" => {
                 let token = http::token(&self.dir)?;
                 let at = http::serve(self.clone(), p["port"].as_u64().unwrap_or(0).try_into()?, token.clone())?;
+                // so that the plugin of qBittorrent finds this node
+                if p["announce"].as_bool() == Some(true) { http::announce(at, &token)?; }
                 json!({ "address": format!("http://{at}"), "token": token })
             }
             "torrent" => self.torrent(id(p, "ih")?).await?,

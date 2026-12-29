@@ -29,6 +29,27 @@ pub fn token(dir: &Path) -> Result<String> {
     Ok(t)
 }
 
+/// Where a program of the same user finds the address and the token, whatever the data folder is.
+pub fn card() -> Option<std::path::PathBuf> {
+    let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
+    let base = if cfg!(windows) { var("LOCALAPPDATA")? } else if cfg!(target_os = "macos") { var("HOME")?.join("Library/Application Support") } else { var("XDG_DATA_HOME").or_else(|| Some(var("HOME")?.join(".local/share")))? };
+    Some(base.join("bdx").join("node.json"))
+}
+
+/// Leaves the address and the token there, readable by this user only.
+pub fn announce(at: SocketAddr, token: &str) -> Result<()> {
+    let p = card().context("no home folder")?;
+    std::fs::create_dir_all(p.parent().unwrap())?;
+    let new = p.with_extension("new");
+    let _ = std::fs::remove_file(&new);
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    std::io::Write::write_all(&mut o.open(&new)?, json!({ "address": format!("http://{at}"), "token": token }).to_string().as_bytes())?;
+    Ok(std::fs::rename(new, p)?)
+}
+
 /// port 0: any. Returns where it listens.
 pub fn serve(api: Arc<Api>, port: u16, token: String) -> Result<SocketAddr> {
     let l = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
@@ -92,7 +113,7 @@ async fn one(mut s: TcpStream, api: Arc<Api>, token: &str, at: SocketAddr) -> Re
         ("GET", "/search") => search(&api, &q).await.map(|b| ("application/x-ndjson", b)),
         ("GET", "/events") => return events(s, &api).await,
         ("GET", "/torznab/api" | "/torznab") => torznab(&api, &q, &base).await.map(|b| ("application/xml", b)),
-        ("GET", p) if p.starts_with("/rss/") => rss(&api, p[5..].parse().unwrap_or(0), &base).map(|b| ("application/rss+xml", b)),
+        ("GET", p) if p.starts_with("/rss/") => rss(&api, p[5..].parse().unwrap_or(0), &base).await.map(|b| ("application/rss+xml", b)),
         ("GET", p) if p.starts_with("/t/") => api.call("torrent", &json!({ "ih": &p[3..] })).await.map(|v| ("text/html", page(&v))),
         ("POST", p) if p.starts_with("/call/") => {
             let v = if body.is_empty() { Ok(json!({})) } else { serde_json::from_slice(&body[..n]).context("the body is not JSON") };
@@ -174,7 +195,14 @@ fn of_release(r: &bdx_node::release::Release) -> Vec<Item> {
     }).collect()
 }
 
-fn rss(api: &Api, sid: u64, base: &str) -> Result<String> {
+/// A card does not say how large its torrents are and who shares them: those who keep them do.
+async fn fill(api: &Arc<Api>, items: &mut [Item]) {
+    let mut run = tokio::task::JoinSet::new();
+    for (n, i) in items.iter().enumerate().filter(|x| x.1.peers.is_none()).take(100) { let (api, ih) = (api.clone(), i.ih); run.spawn(async move { (n, api.torrent(ih).await) }); }
+    while let Some(r) = run.join_next().await { if let Ok((n, Ok(t))) = r { (items[n].size, items[n].peers) = (t["size"].as_u64().unwrap_or(0), t["peers"].as_u64().map(|p| p as u32)); } }
+}
+
+async fn rss(api: &Arc<Api>, sid: u64, base: &str) -> Result<String> {
     if !api.node.social.subscriptions().iter().any(|s| s.0 == sid) { bail!("no such subscription"); }
     let mut v: Vec<Item> = vec![];
     for e in api.node.social.since(0).iter().rev().filter(|e| e.sid == sid) {
@@ -186,10 +214,12 @@ fn rss(api: &Api, sid: u64, base: &str) -> Result<String> {
     }
     let mut had = std::collections::HashSet::new();
     v.retain(|i| had.insert(i.ih));
+    v.truncate(100);
+    fill(api, &mut v).await;
     Ok(feed("bdx", base, &v, 8000))
 }
 
-async fn torznab(api: &Api, q: &HashMap<String, String>, base: &str) -> Result<String> {
+async fn torznab(api: &Arc<Api>, q: &HashMap<String, String>, base: &str) -> Result<String> {
     let get = |k: &str| q.get(k).map(|v| v.trim()).filter(|v| !v.is_empty());
     let t = get("t").unwrap_or("search");
     if t == "caps" {
@@ -219,6 +249,7 @@ async fn torznab(api: &Api, q: &HashMap<String, String>, base: &str) -> Result<S
     let mut had = std::collections::HashSet::new();
     items.retain(|i| had.insert(i.ih));
     items.truncate(limit);
+    fill(api, &mut items).await;
     Ok(feed("bdx", base, &items, category))
 }
 

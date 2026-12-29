@@ -162,11 +162,33 @@ def feeds(n, sid):
     assert items("/torznab/api?t=search&" + key) == []
     r = items("/torznab/api?t=movie&imdbid=1254207&" + key)
     attrs = {a.get("name"): a.get("value") for a in r[0].findall("{http://torznab.com/schemas/2015/feed}attr")}
-    assert len(r) == 1 and attrs["infohash"] == "01" * 20, attrs
+    assert len(r) == 1 and attrs["infohash"] == "01" * 20 and attrs["size"] == "700090000" and attrs["seeders"] == "10", attrs
+
+
+def plugin(n, d):
+    """The plugin of qBittorrent asks the node on this computer when there is one."""
+    where = os.path.join(HERE, "..", "..", "plugin")
+    subprocess.run([sys.executable, os.path.join(where, "make.py")], check=True, stdout=subprocess.DEVNULL)
+
+    def ask():
+        # its copies are out of reach
+        code = "import sys; sys.path.insert(0, sys.argv[1]); import bdx; bdx.COPIES = ['http://127.0.0.1:1']; bdx.bdx().search('buck%20bunny', 'movies')"
+        return subprocess.run([sys.executable, "-c", code, where], capture_output=True, text=True, encoding="utf-8", timeout=60).stdout.splitlines()
+
+    assert ask() == []
+    n.call("http", announce=True)
+    card = os.path.join(d, "bdx", "node.json")
+    if sys.platform == "linux":
+        assert os.stat(card).st_mode & 0o777 == 0o600
+    r = ask()
+    assert len(r) == 2 and "Big Buck Bunny 1080p" in r[0] and "magnet:?xt=urn:btih:" + "01" * 20 in r[0], r
 
 
 def main():
     d = tempfile.mkdtemp(prefix="bdx-faces-")
+    # where the address of a node is left for others
+    for k in ("XDG_DATA_HOME", "LOCALAPPDATA", "HOME"):
+        os.environ[k] = d
     bad = 0
     try:
         example = lambda n: os.path.join(OUT, "examples", n)
@@ -182,6 +204,7 @@ def main():
                 sid, rid = checks(n)
                 if name == "HTTP":
                     feeds(n, sid)
+                    plugin(n, d)
                 n.stop()
                 # nothing is lost when it starts again
                 n = start({"dir": home, **QUIET})
@@ -205,4 +228,5 @@ def main():
     return bad
 
 
-sys.exit(main())
+if __name__ == "__main__":
+    sys.exit(main())

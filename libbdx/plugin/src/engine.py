@@ -1,7 +1,8 @@
 """The plugin itself."""
-import sys, tempfile, threading
+import json, os, sys, tempfile, threading
 from concurrent.futures import ThreadPoolExecutor
-from urllib.parse import quote, unquote
+from urllib.parse import quote, unquote, urlsplit
+from urllib.request import ProxyHandler, Request, build_opener
 
 
 def bdecode(b, i=0):
@@ -81,6 +82,30 @@ def title(q, h):
     return f"{f['path'].rsplit('/', 1)[-1]}  [{len(h['files'])} of {h['total']} files in {h['name']}]", h["size"]
 
 
+def card():
+    """Where a node on this computer leaves its address: api/src/http.rs."""
+    env = os.environ.get
+    if sys.platform == "win32": base = env("LOCALAPPDATA") or ""
+    elif sys.platform == "darwin": base = os.path.expanduser("~/Library/Application Support")
+    else: base = env("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+    return os.path.join(base, "bdx", "node.json")
+
+
+def nearby(what, limit, tell):
+    """Asks a node on this computer, which asks others and its own copies. True: it has looked through the whole index."""
+    with open(card(), encoding="utf-8") as f: c = json.load(f)
+    # only this computer, and never through a proxy: the token goes with the request
+    if urlsplit(c["address"]).hostname != "127.0.0.1": raise ValueError("not this computer")
+    ask = Request(f"{c['address']}/search?q={quote(what)}&limit={limit}", headers={"Authorization": "Bearer " + c["token"]})
+    with build_opener(ProxyHandler({})).open(ask, timeout=5) as r:
+        for l in r:
+            h = json.loads(l)
+            if "done" in h: return h["checked"] >= 0.999
+            h["ih"], h["total"] = bytes.fromhex(h["ih"]), h["files_total"]
+            tell(h)
+    return False
+
+
 class bdx:
     url = "https://github.com/neronmoon/bdx"
     name = "bdx"
@@ -100,6 +125,9 @@ class bdx:
             prettyPrinter({"link": f"magnet:?xt=urn:btih:{h['ih'].hex()}&dn={quote(h['name'])}", "name": name.replace("|", " "), "size": f"{size} B",
                            "seeds": h["peers"], "leech": -1, "engine_url": self.url, "desc_link": "", "pub_date": h["time"] or -1})
             sys.stdout.flush()
+        try:
+            if nearby(what, 200, show): return
+        except (OSError, ValueError, KeyError): pass
         for base in COPIES:
             try: return Copy(base).search(what, 200, show) and None
             except (OSError, ValueError) as e: last = e

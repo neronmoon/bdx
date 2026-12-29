@@ -31,7 +31,7 @@ fn s<'a>(p: &'a Value, k: &str) -> Result<&'a str> { p[k].as_str().with_context(
 fn id(p: &Value, k: &str) -> Result<Ih> { key_in(s(p, k)?).with_context(|| format!("a bad {k}")) }
 
 /// {"dir": …, "disk": bytes, "upload": bytes/s, "role": auto|node|helper (keeps nothing)|client (only asks), "port": n, "mirrors": [address or {url, key}], "join": [address], "connections": n, "crawl": packets/s, "trackers": [http://host:port that show all they have], "dht": bool, "router": bool,
-///  "publish": {"to": folder or https://host/bucket/prefix, "id", "secret", "region": for S3, "url": how others reach it, "every": s}}
+///  "publish": {"to": folder or https://host/bucket/prefix, "id", "secret", "region": for S3, "url": how others reach it, "every": s, "records": s an area of the records may lag behind (a week), 0: without records}}
 pub fn options(c: &Value) -> Result<Options> {
     let mut o = Options::new(s(c, "dir")?.as_ref());
     let n = |k: &str| -> Result<Option<u64>> { match &c[k] { Value::Null => Ok(None), v => Ok(Some(v.as_u64().with_context(|| format!("a bad {k}"))?)) } };
@@ -45,7 +45,7 @@ pub fn options(c: &Value) -> Result<Options> {
     if let p @ Value::Object(_) = &c["publish"] {
         let to = s(p, "to")?;
         let to = if to.contains("://") { Where::Store { url: to.into(), id: s(p, "id")?.into(), secret: s(p, "secret")?.into(), region: p["region"].as_str().unwrap_or("auto").into() } } else { Where::Folder(to.into()) };
-        o.publish = Some(Publish { to, url: s(p, "url")?.into(), every: Duration::from_secs(p["every"].as_u64().unwrap_or(3600).max(60)), keep: Duration::from_secs(86400) });
+        o.publish = Some(Publish { to, url: s(p, "url")?.into(), every: Duration::from_secs(p["every"].as_u64().unwrap_or(3600).max(60)), keep: Duration::from_secs(86400), records: match p["records"].as_u64() { Some(0) => None, v => Some(Duration::from_secs(v.unwrap_or(7 * 86400))) } });
     }
     if let Some(v) = c["dht"].as_bool() { o.dht = v; }
     if let Some(v) = c["router"].as_bool() { o.open = v; }

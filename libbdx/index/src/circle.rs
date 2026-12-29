@@ -57,7 +57,7 @@ impl Circle {
             ])
         }).collect();
         let mut b = B::dict([("key", B::str(key.verifying_key().as_bytes())), ("parts", B::List(list)), ("t", B::Int(time)), ("v", B::Int(1))]);
-        if let Some(r) = records { b.set("records", B::dict([("heads", B::Bytes(r.heads.concat())), ("path", B::str(r.path))])); }
+        if let Some(r) = records { let mut d = B::dict([("heads", B::Bytes(r.heads.concat()))]); if !r.path.is_empty() { d.set("path", B::str(r.path)); } b.set("records", d); }
         if !gone.is_empty() { b.set("gone", B::Bytes(gone.concat())); }
         b.set("sig", B::str(key.sign(&b.encode()).to_bytes()));
         b.encode()
@@ -81,7 +81,7 @@ impl Circle {
         }).collect::<Result<_>>()?;
         let records = b.get("records").map(|r| {
             let heads = r.get("heads").and_then(|h| h.bytes()).filter(|h| h.len() == 256 * 32).context("bad heads")?;
-            Ok::<_, anyhow::Error>(Records { path: r.get("path").and_then(|p| p.text()).context("no path")?.into(), heads: heads.chunks(32).map(|h| h.try_into().unwrap()).collect() })
+            Ok::<_, anyhow::Error>(Records { path: r.get("path").map_or(Some(""), |p| p.text()).context("a bad path")?.into(), heads: heads.chunks(32).map(|h| h.try_into().unwrap()).collect() })
         }).transpose()?;
         Ok(Circle { gone: b.get("gone").and_then(|g| g.bytes()).unwrap_or(&[]).chunks_exact(20).map(|g| g.try_into().unwrap()).collect(), records, time: b.get("t").and_then(|t| t.int()).context("no time")?, key, parts })
     }

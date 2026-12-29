@@ -18,6 +18,7 @@ fn web(dir: PathBuf, log: Log) -> SocketAddr {
     let at = l.local_addr().unwrap();
     std::thread::spawn(move || for s in l.incoming() {
         let (mut s, dir, log) = (s.unwrap(), dir.clone(), log.clone());
+        s.set_nodelay(true).unwrap();
         std::thread::spawn(move || {
             let mut had = vec![];
             loop {
@@ -115,7 +116,7 @@ async fn copy(name: &str, store: bool) {
     a.stop();
     drop(a);
     tokio::time::sleep(Duration::from_secs(2)).await;
-    let a = node(&d, 0, at, 1 << 40, Some(Publish { to, url: url.clone(), every: Duration::from_secs(2), keep: Duration::from_secs(4) }));
+    let a = node(&d, 0, at, 1 << 40, Some(Publish { to, url: url.clone(), every: Duration::from_secs(2), keep: Duration::from_secs(4), records: None }));
     until("a copy is there", 60, || d.join("www/net/mirrors.bin").exists()).await;
     // another program finds it knowing only the DHT, and keeps nothing itself
     let b = node(&d, 1, at, 0, None);
@@ -171,3 +172,58 @@ async fn in_a_folder() { copy("folder", false).await; }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn in_a_store() { copy("store", true).await; }
+
+/// A copy laid out by a node is enough to begin with: a newcomer who knows nobody takes the records from there.
+#[tokio::test(flavor = "multi_thread")]
+async fn records() {
+    let d = std::env::temp_dir().join(format!("bdx-copies-records-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let www = d.join("www");
+    std::fs::create_dir_all(&www).unwrap();
+    let at = dht().await;
+    let url = format!("http://{}", web(www.clone(), Log::default()));
+    let a = node(&d, 0, at, 1 << 40, None);
+    until("the first keeps the whole circle", 60, || a.store.ready().len == 65536).await;
+    // a third of the areas stays empty
+    let some: Vec<_> = (0..3000).map(film).filter(|t| t.ih[0] % 3 > 0).collect();
+    for t in &some { a.store.put(t.clone()).unwrap(); }
+    a.stop();
+    drop(a);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let how = Publish { to: Where::Folder(www.clone()), url: url.clone(), every: Duration::from_secs(2), keep: Duration::from_secs(4), records: Some(Duration::from_secs(1)) };
+    let a = node(&d, 0, at, 1 << 40, Some(how));
+    let list = |u: &str| tokio::task::block_in_place(|| bdx_cdn::Cdn::open(u, None).ok().map(|c| c.circle.clone()));
+    until("the records are in the copy", 60, || list(&url).is_some_and(|c| c.records.is_some())).await;
+    let new = |k: u8| {
+        let mut o = Options::new(&d.join(k.to_string()));
+        (o.open, o.dht, o.mirrors) = (false, false, vec![(url.clone(), None)]);
+        (o.rules.every, o.rules.alone, o.rules.limit) = (Duration::from_secs(1), Duration::ZERO, 1 << 40);
+        (o.work.packets, o.work.local) = (0.0, true);
+        Node::start(o).unwrap()
+    };
+    let b = new(1);
+    until("the newcomer has taken everything", 60, || b.store.ready().len == 65536 && b.store.len() == some.len()).await;
+    assert!(b.net.peers().is_empty());
+    // the number of peers and the time are rounded in an index
+    for t in &some { let (x, y) = (b.store.get(&t.ih).unwrap().unwrap(), a.store.get(&t.ih).unwrap().unwrap()); assert_eq!((x.body(), x.np, x.time), (t.body(), y.np, y.time)); }
+    b.stop();
+    // one more and one less: two areas are replaced, the rest is not touched
+    let heads = list(&url).unwrap().records.unwrap().heads;
+    let more = (5000..).map(film).find(|t| t.ih[0] != some[7].ih[0]).unwrap();
+    a.store.remove(&[some[7].ih]).unwrap();
+    a.store.put(more.clone()).unwrap();
+    let changed = |h: &[[u8; 32]]| -> Vec<u8> { (0..256).filter(|i| h[*i] != heads[*i]).map(|i| i as u8).collect() };
+    let mut want = vec![some[7].ih[0], more.ih[0]];
+    want.sort();
+    until("both areas are replaced", 60, || list(&url).and_then(|c| c.records).is_some_and(|r| changed(&r.heads) == want)).await;
+    let now = list(&url).unwrap().records.unwrap();
+    let there = || std::fs::read_dir(www.join("parts")).unwrap().filter(|f| std::fs::read_dir(f.as_ref().unwrap().path()).unwrap().next().is_some()).count();
+    let paths: std::collections::HashSet<String> = (0..=255).map(|i| now.at(i)).collect();
+    until("the old ones are deleted", 30, || there() == paths.len()).await;
+    let c = new(2);
+    until("the next newcomer has the new state", 60, || c.store.ready().len == 65536 && c.store.len() == some.len()).await;
+    assert!(c.store.has(&some[7].ih).is_none() && c.store.has(&more.ih).is_some());
+    c.stop();
+    a.stop();
+    let _ = std::fs::remove_dir_all(&d);
+}

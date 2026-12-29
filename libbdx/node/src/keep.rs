@@ -216,20 +216,26 @@ impl Keeper {
         let waits = |id: &Id| self.silent.lock().unwrap().get(id).is_some_and(|s| s.1.elapsed() < self.rules.every * (1 << s.0.min(8)));
         let holders: Vec<Arc<Peer>> = self.net.peers().into_iter().filter(|p| !waits(&p.id)).filter(|p| { let s = p.card().seg; raw.map_or(common(seg, s).len > 0, |x| s.has(x)) }).collect();
         if let (Some(x), Some(b)) = (raw, self.bulk.get()) {
+            let mut failed = false;
             if holders.len() < HOLDERS && self.bulk_failed.lock().unwrap().is_none_or(|t| t.elapsed() > self.rules.every * 10) {
-                let n = { let r = self.raw.lock().unwrap(); (0..64u32).take_while(|i| r.contains(&x.wrapping_add(*i as u16)) && seg.has(x.wrapping_add(*i as u16))).count() as u32 };
-                match b(x, n).await {
-                    Ok(v) => {
-                        let s = self.store.clone();
-                        let g = self.gather.get().cloned();
-                        let new = tokio::task::spawn_blocking(move || { let mut new = 0; for t in v { if g.as_ref().is_some_and(|g| !g.trust([0; 32], &t.ih)) { continue; } if s.has(&t.ih).is_none() && s.put(t)? == Put::New { new += 1; } if s.full() { s.compact(false)?; } } Ok::<_, anyhow::Error>(new) }).await??;
-                        self.fetched.fetch_add(new, Relaxed);
-                        let mut r = self.raw.lock().unwrap();
-                        for i in 0..n { r.remove(&x.wrapping_add(i as u16)); }
-                        return Ok(!r.is_empty());
-                    }
-                    Err(_) => *self.bulk_failed.lock().unwrap() = Some(Instant::now()),
+                // as many parts as a neighbour is asked for at once, but not all of them in memory
+                let mut x = x;
+                for turn in 0..16 {
+                    let n = { let r = self.raw.lock().unwrap(); (0..64u32).take_while(|i| r.contains(&x.wrapping_add(*i as u16)) && seg.has(x.wrapping_add(*i as u16))).count() as u32 };
+                    if n == 0 || self.stop.load(Relaxed) { break; }
+                    let v = match b(x, n).await {
+                        Ok(v) => v,
+                        Err(_) => { *self.bulk_failed.lock().unwrap() = Some(Instant::now()); if turn == 0 { failed = true; } break; }
+                    };
+                    let s = self.store.clone();
+                    let g = self.gather.get().cloned();
+                    let new = tokio::task::spawn_blocking(move || { let mut new = 0; for t in v { if g.as_ref().is_some_and(|g| !g.trust([0; 32], &t.ih)) { continue; } if s.has(&t.ih).is_none() && s.put(t)? == Put::New { new += 1; } if s.full() { s.compact(false)?; } } Ok::<_, anyhow::Error>(new) }).await??;
+                    self.fetched.fetch_add(new, Relaxed);
+                    let mut r = self.raw.lock().unwrap();
+                    for i in 0..n { r.remove(&x.wrapping_add(i as u16)); }
+                    x = x.wrapping_add(n as u16);
                 }
+                if !failed { return Ok(!self.raw.lock().unwrap().is_empty()); }
             }
         }
         if let (Some(x), true, None) = (raw, holders.is_empty(), self.bulk.get()) {

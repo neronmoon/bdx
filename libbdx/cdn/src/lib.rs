@@ -156,7 +156,7 @@ impl Cdn {
                 let (mut at, end) = (at, at + n as u64);
                 while at < end {
                     let k = (end - at).min(PIECE - at % PIECE).min(4 << 20) as usize;
-                    out.extend(self.net.clone().read(format!("{}/{}/{}", self.base, r.path, piece(&format!("{area:03}"), at)), Some((at % PIECE, k))).await?);
+                    out.extend(self.net.clone().read(format!("{}/{}/{}", self.base, r.at(area), piece(&format!("{area:03}"), at)), Some((at % PIECE, k))).await?);
                     at += k as u64;
                 }
                 Ok(out)
@@ -174,6 +174,7 @@ impl Cdn {
             for (k, h) in head[first..first + n].iter().enumerate() { out.extend(records::part(&b[(h.0 - a) as usize..][..h.1], &h.2, p + k as u16)?); }
             i += n as u32;
         }
+        out.retain(|t| !self.circle.gone.contains(&t.ih));
         Ok(out)
     }
 

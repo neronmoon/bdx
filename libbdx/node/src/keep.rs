@@ -235,7 +235,8 @@ impl Keeper {
         let mut rng = rand::rngs::OsRng;
         if now.len == 0 {
             // without neighbours the circle looks empty everywhere
-            if self.net.peers().is_empty() && (self.born.elapsed() < self.rules.alone || !self.first.lock().unwrap().is_empty()) { return Ok(()); }
+            // addresses that nobody answers at may come from a DHT node that names peers for any hash: a longer wait, not an endless one
+            if self.net.peers().is_empty() && self.born.elapsed() < self.rules.alone * if self.first.lock().unwrap().is_empty() { 1 } else { 3 } { return Ok(()); }
             let c = place::copies(&alive);
             let ip = self.ip();
             let len = place::LEAST.min(most);

@@ -16,12 +16,15 @@ const CHAT: usize = 256;
 const ONE: usize = 16;
 const HIDES: usize = 512;
 const DAY: u64 = 86400;
+pub const ABOUT_MAX: usize = 64 << 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Kind { Release, Msg, Del, Hide }
+pub enum Kind { Release, Msg, Del, Hide, /// the description of one torrent
+    About }
+const KINDS: [Kind; 5] = [Kind::Release, Kind::Msg, Kind::Del, Kind::Hide, Kind::About];
 impl Kind {
-    pub fn name(self) -> &'static str { match self { Kind::Release => "release", Kind::Msg => "msg", Kind::Del => "del", Kind::Hide => "hide" } }
-    pub fn read(s: &str) -> Option<Kind> { [Kind::Release, Kind::Msg, Kind::Del, Kind::Hide].into_iter().find(|k| k.name() == s) }
+    pub fn name(self) -> &'static str { match self { Kind::Release => "release", Kind::Msg => "msg", Kind::Del => "del", Kind::Hide => "hide", Kind::About => "about" } }
+    pub fn read(s: &str) -> Option<Kind> { KINDS.into_iter().find(|k| k.name() == s) }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,7 +33,9 @@ pub enum Put { New, Updated, Same, /// there is a newer one
 
 /// Any document, checked.
 #[derive(Clone, Debug)]
-pub enum Doc { Release(Release), Msg(Msg), Del { to: Ih, id: Ih, k: [u8; 32], doc: B }, Hide { to: Ih, id: Ih, k: [u8; 32], on: bool, v: i64, doc: B } }
+pub enum Doc { Release(Release), Msg(Msg), Del { to: Ih, id: Ih, k: [u8; 32], doc: B }, Hide { to: Ih, id: Ih, k: [u8; 32], on: bool, v: i64, doc: B },
+    /// d: what the torrent itself must say, in info.bdx.d
+    About { ih: Ih, d: [u8; 32], doc: B } }
 
 impl Doc {
     pub fn read(kind: Kind, doc: B) -> Result<Doc> {
@@ -38,6 +43,12 @@ impl Doc {
         Ok(match kind {
             Kind::Release => Doc::Release(Release::read(doc)?),
             Kind::Msg => Doc::Msg(Msg::read(doc)?),
+            Kind::About => {
+                ensure!(matches!(&doc, B::Dict(d) if d.len() == 2), "a bad document");
+                let t = doc.get("text").and_then(|t| t.text()).context("no text")?;
+                ensure!(!t.trim().is_empty() && t.len() <= ABOUT_MAX && !bdx_index::banned::name(t), "a text that cannot be kept");
+                Doc::About { ih: id("ih")?, d: Sha256::digest(t).into(), doc }
+            }
             Kind::Del | Kind::Hide => {
                 ensure!(matches!(&doc, B::Dict(d) if d.len() <= 6), "a bad document");
                 let k: [u8; 32] = doc.get("k").and_then(|k| k.bytes()).context("no key")?.try_into()?;
@@ -47,10 +58,10 @@ impl Doc {
             }
         })
     }
-    pub fn kind(&self) -> Kind { match self { Doc::Release(_) => Kind::Release, Doc::Msg(_) => Kind::Msg, Doc::Del { .. } => Kind::Del, Doc::Hide { .. } => Kind::Hide } }
+    pub fn kind(&self) -> Kind { match self { Doc::Release(_) => Kind::Release, Doc::Msg(_) => Kind::Msg, Doc::Del { .. } => Kind::Del, Doc::Hide { .. } => Kind::Hide, Doc::About { .. } => Kind::About } }
     /// Decides who keeps it.
-    pub fn part(&self) -> u16 { part_of(match self { Doc::Release(r) => &r.id, Doc::Msg(m) => &m.to, Doc::Del { to, .. } | Doc::Hide { to, .. } => to }) }
-    pub fn b(&self) -> &B { match self { Doc::Release(r) => &r.doc, Doc::Msg(m) => &m.doc, Doc::Del { doc, .. } | Doc::Hide { doc, .. } => doc } }
+    pub fn part(&self) -> u16 { part_of(match self { Doc::Release(r) => &r.id, Doc::Msg(m) => &m.to, Doc::Del { to, .. } | Doc::Hide { to, .. } => to, Doc::About { ih, .. } => ih }) }
+    pub fn b(&self) -> &B { match self { Doc::Release(r) => &r.doc, Doc::Msg(m) => &m.doc, Doc::Del { doc, .. } | Doc::Hide { doc, .. } | Doc::About { doc, .. } => doc } }
 }
 
 /// What a neighbour needs to see whether it has the same: kind, key, version, hash.
@@ -62,8 +73,11 @@ struct Card { k: [u8; 32], v: i64, sum: [u8; 8], items: Vec<Ih>, words: Vec<u32>
 #[derive(Default)]
 struct Chat { msgs: BTreeMap<Ih, (Msg, u64)>, dels: HashMap<Ih, B>, hides: HashMap<Ih, (i64, bool, B)>, read: u64 }
 
+/// sure: the torrent itself was asked, and this is its text.
+struct About { sum: [u8; 8], sure: bool, seen: u64, at: u64, len: u32 }
+
 #[derive(Default)]
-struct State { cards: BTreeMap<Ih, Card>, chats: BTreeMap<Ih, Chat>, /// no longer wanted here: a neighbour must not bring them back
+struct State { abouts: BTreeMap<Ih, About>, cards: BTreeMap<Ih, Card>, chats: BTreeMap<Ih, Chat>, /// no longer wanted here: a neighbour must not bring them back
     graves: HashMap<Ih, (u64, i64)>, end: u64, used: u64 }
 
 pub struct Docs { path: PathBuf, state: Mutex<State>, log: Mutex<std::fs::File> }
@@ -101,6 +115,13 @@ impl State {
                 if let Some(o) = over { c.msgs.remove(&o); self.graves.insert(o, (seen, 0)); }
                 Put::New
             }
+            Doc::About { ih, d, .. } => {
+                let sum = d[..8].try_into().unwrap();
+                match self.abouts.get(ih) { Some(a) if a.sum == sum => return Put::Same, Some(_) => return Put::Old, None => {} }
+                self.abouts.insert(*ih, About { sum, sure: false, seen, at, len });
+                self.used += len as u64;
+                Put::New
+            }
             Doc::Del { to, id, k, doc } => {
                 let c = self.chats.entry(*to).or_default();
                 if c.dels.contains_key(id) { return Put::Same; }
@@ -126,6 +147,7 @@ impl State {
         a[..2].copy_from_slice(&part.to_be_bytes());
         b[..2].copy_from_slice(&part.to_be_bytes());
         let mut v: Vec<Line> = self.cards.range(a..=b).map(|(id, c)| (Kind::Release, *id, c.v, c.sum)).collect();
+        v.extend(self.abouts.range(a..=b).map(|(id, c)| (Kind::About, *id, 0, c.sum)));
         for (_, c) in self.chats.range(a..=b) {
             v.extend(c.msgs.keys().map(|i| (Kind::Msg, *i, 0, [0; 8])));
             v.extend(c.dels.keys().map(|i| (Kind::Del, *i, 0, [0; 8])));
@@ -148,7 +170,12 @@ impl Docs {
             match b.get("k").and_then(|k| k.text()).unwrap_or("") {
                 "gone" => { let id: Ih = d.get("id").and_then(|i| i.bytes()).context("no id")?.try_into()?; s.bury(&id, t); }
                 "read" => { let id: Ih = d.bytes().context("no id")?.try_into()?; if let Some(c) = s.chats.get_mut(&id) { c.read = c.read.max(t); } }
-                k => { s.put(&Doc::read(Kind::read(k).context("an unknown kind")?, d.clone())?, t, at as u64, n as u32 + 8); }
+                k => {
+                    let d = Doc::read(Kind::read(k).context("an unknown kind")?, d.clone())?;
+                    // a second text of one torrent was written because the first had turned out to be false
+                    if let Doc::About { ih, .. } = &d { s.forget(ih); }
+                    s.put(&d, t, at as u64, n as u32 + 8);
+                }
             }
             at += 8 + n;
         }
@@ -167,11 +194,24 @@ impl Docs {
         Ok(r)
     }
 
-    fn load(&self, at: u64, len: u32) -> Result<Release> {
+    pub fn about(&self, ih: &Ih) -> Result<Option<B>> { let s = self.state.lock().unwrap(); s.abouts.get(ih).map(|a| self.raw(a.at, a.len)).transpose() }
+    pub fn abouts(&self) -> Vec<(Ih, u64)> { self.state.lock().unwrap().abouts.iter().map(|(i, a)| (*i, a.seen)).collect() }
+    /// The torrent is gone, and its text with it.
+    pub fn forget(&self, ih: &Ih) { self.state.lock().unwrap().forget(ih); }
+    /// The torrent itself has been asked which text is its own: this one, or the one that we have.
+    pub fn settle(&self, d: &Doc, true_: bool, now: u64) -> Result<Put> {
+        let Doc::About { ih, .. } = d else { bail!("not a text") };
+        if true_ && self.state.lock().unwrap().abouts.get(ih).is_some_and(|a| !a.sure) { let same = matches!(self.put(d, now)?, Put::Same); if !same { self.forget(ih); } }
+        let r = if true_ { self.put(d, now)? } else { Put::Old };
+        if let Some(a) = self.state.lock().unwrap().abouts.get_mut(ih) { a.sure = true; }
+        Ok(r)
+    }
+
+    fn load(&self, at: u64, len: u32) -> Result<Release> { Release::read(self.raw(at, len)?) }
+    fn raw(&self, at: u64, len: u32) -> Result<B> {
         let mut b = vec![0; len as usize];
         { let mut f = self.log.lock().unwrap(); f.seek(SeekFrom::Start(at))?; f.read_exact(&mut b)?; }
-        let b = B::decode(&b[8..])?;
-        Release::read(b.get("d").context("a broken journal")?.clone())
+        Ok(B::decode(&b[8..])?.get("d").context("a broken journal")?.clone())
     }
 
     pub fn release(&self, id: &Ih) -> Result<Option<Release>> { let s = self.state.lock().unwrap(); s.cards.get(id).map(|c| self.load(c.at, c.len)).transpose() }
@@ -242,7 +282,7 @@ impl Docs {
         let s = self.state.lock().unwrap();
         let ours: HashMap<(Kind, Ih), (i64, [u8; 8])> = s.lines(part).into_iter().map(|l| ((l.0, l.1), (l.2, l.3))).collect();
         let gone: HashSet<&Ih> = s.chats.iter().filter(|c| part_of(c.0) == part).flat_map(|c| c.1.dels.keys()).collect();
-        theirs.iter().filter(|l| match ours.get(&(l.0, l.1)) { Some(o) => (l.2, std::cmp::Reverse(l.3)) > (o.0, std::cmp::Reverse(o.1)), None => !(l.0 == Kind::Msg && gone.contains(&l.1)) && s.graves.get(&l.1).is_none_or(|g| l.0 == Kind::Release && l.2 > g.1) }).map(|l| (l.0, l.1)).collect()
+        theirs.iter().filter(|l| if l.0 == Kind::About && ours.contains_key(&(l.0, l.1)) { s.abouts.get(&l.1).is_some_and(|a| !a.sure && a.sum != l.3) } else { true }).filter(|l| match ours.get(&(l.0, l.1)) { Some(_) if l.0 == Kind::About => true, Some(o) => (l.2, std::cmp::Reverse(l.3)) > (o.0, std::cmp::Reverse(o.1)), None => !(l.0 == Kind::Msg && gone.contains(&l.1)) && s.graves.get(&l.1).is_none_or(|g| l.0 == Kind::Release && l.2 > g.1) }).map(|l| (l.0, l.1)).collect()
     }
 
     pub fn get(&self, part: u16, want: &[(Kind, Ih)]) -> Result<Vec<(Kind, B)>> {
@@ -254,6 +294,7 @@ impl Docs {
             for (k, id) in want {
                 match k {
                     Kind::Release => if let Some(c) = s.cards.get(id) { rel.push((c.at, c.len)); },
+                    Kind::About => if let Some(a) = s.abouts.get(id) { out.push((*k, self.raw(a.at, a.len)?)); },
                     Kind::Msg => out.extend(chats.iter().find_map(|c| c.msgs.get(id)).map(|m| (*k, m.0.doc.clone()))),
                     Kind::Del => out.extend(chats.iter().find_map(|c| c.dels.get(id)).map(|m| (*k, m.clone()))),
                     Kind::Hide => out.extend(chats.iter().find_map(|c| c.hides.get(id)).map(|m| (*k, m.2.clone()))),
@@ -274,6 +315,7 @@ impl Docs {
         let mut n = State { graves: std::mem::take(&mut s.graves), ..Default::default() };
         let mut add = |n: &mut State, d: Doc, seen: u64| -> Result<()> { let l = line(d.kind().name(), seen, d.b()); let at = n.end; if matches!(n.put(&d, seen, at, l.len() as u32), Put::New | Put::Updated) { out.write_all(&l)?; n.end += l.len() as u64; } Ok(()) };
         for (id, c) in &s.cards { if seg.has(part_of(id)) { add(&mut n, Doc::Release(self.load(c.at, c.len)?), c.seen)?; } }
+        for (id, a) in &s.abouts { if seg.has(part_of(id)) { add(&mut n, Doc::read(Kind::About, self.raw(a.at, a.len)?)?, a.seen)?; if let Some(x) = n.abouts.get_mut(id) { x.sure = a.sure; } } }
         let mut rest = vec![];
         for (to, c) in &s.chats {
             if !seg.has(part_of(to)) { continue; }
@@ -294,6 +336,7 @@ impl Docs {
 }
 
 impl State {
+    fn forget(&mut self, ih: &Ih) { if let Some(a) = self.abouts.remove(ih) { self.used -= a.len as u64; } }
     fn bury(&mut self, id: &Ih, now: u64) {
         let v = self.cards.remove(id).map_or(0, |c| { self.used -= c.len as u64; c.v });
         self.graves.insert(*id, (now, v));
@@ -305,11 +348,12 @@ impl State {
 pub fn put_lines(v: &[Line]) -> B { B::Bytes(v.iter().flat_map(|l| [&[l.0 as u8][..], &l.1, &l.2.to_be_bytes(), &l.3].concat()).collect()) }
 pub fn read_lines(b: &[u8]) -> Result<Vec<Line>> {
     if b.len() % 37 != 0 { bail!("a broken list"); }
-    b.chunks_exact(37).map(|c| Ok((kind_of(c[0])?, c[1..21].try_into()?, i64::from_be_bytes(c[21..29].try_into()?), c[29..].try_into()?))).collect()
+    // kinds of a later version are passed over
+    b.chunks_exact(37).filter_map(|c| Some((kind_of(c[0])?, c))).map(|(k, c)| Ok((k, c[1..21].try_into()?, i64::from_be_bytes(c[21..29].try_into()?), c[29..].try_into()?))).collect()
 }
 pub fn put_keys(v: &[(Kind, Ih)]) -> B { B::Bytes(v.iter().flat_map(|l| [&[l.0 as u8][..], &l.1].concat()).collect()) }
-pub fn read_keys(b: &[u8]) -> Result<Vec<(Kind, Ih)>> { if b.len() % 21 != 0 { bail!("a broken list"); } b.chunks_exact(21).map(|c| Ok((kind_of(c[0])?, c[1..].try_into()?))).collect() }
-fn kind_of(n: u8) -> Result<Kind> { [Kind::Release, Kind::Msg, Kind::Del, Kind::Hide].get(n as usize).copied().context("an unknown kind") }
+pub fn read_keys(b: &[u8]) -> Result<Vec<(Kind, Ih)>> { if b.len() % 21 != 0 { bail!("a broken list"); } b.chunks_exact(21).filter_map(|c| Some((kind_of(c[0])?, c))).map(|(k, c)| Ok((k, c[1..].try_into()?))).collect() }
+fn kind_of(n: u8) -> Option<Kind> { KINDS.get(n as usize).copied() }
 
 #[cfg(test)]
 mod tests {

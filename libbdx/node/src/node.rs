@@ -123,6 +123,7 @@ impl Node {
         let gather = dht.clone().map(|d| Gather::start(net.clone(), store.clone(), d, o.work, o.dir.join("dead")));
         if let Some(g) = &gather { let _ = served.gather.set(g.clone()); let _ = keep.gather.set(g.clone()); }
         let social = Social::start(net.clone(), store.clone(), dht.clone(), o.dir.clone(), every, local)?;
+        if let Some(g) = &gather { let _ = social.gather.set(g.clone()); }
         let _ = (served.social.set(social.clone()), keep.social.set(social.clone()));
         let (w, near) = match whole(o.mirrors) { Some((w, n, b)) => { let _ = keep.bulk.set(b); (Some(w), Some(n)) } None => (None, None) };
         let mut ask = Asker::new(net.clone(), w);

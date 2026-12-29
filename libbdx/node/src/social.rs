@@ -67,6 +67,8 @@ struct Told { had: HashSet<[u8; 8]>, order: VecDeque<[u8; 8]>, events: VecDeque<
 
 pub struct Social {
     net: Arc<Net>, store: Arc<Store>, pub docs: Arc<Docs>, dht: Option<Arc<Dht>>, dir: PathBuf,
+    /// Asks the torrents themselves.
+    pub gather: std::sync::OnceLock<Arc<crate::gather::Gather>>,
     /// Between looks at our own subscriptions.
     pub every: Duration,
     /// Peers at home addresses count; only for tests.
@@ -99,7 +101,7 @@ impl Social {
         if let Some(B::List(l)) = std::fs::read(dir.join("subs")).ok().and_then(|b| B::decode(&b).ok()) {
             for x in &l { if let (Some(sid), Some(good), Some(Ok(topic))) = (x.get("sid").and_then(|n| n.int()), x.get("good").and_then(|n| n.int()), x.get("q").map(Topic::read)) { ours.insert(sid as u64, Ours { topic, from: vec![], good: good as u64 }); } }
         }
-        let s = Arc::new(Social { net, store, docs, dht, dir, every, local, theirs: Default::default(), ours: Mutex::new(ours), told: Default::default(), events: broadcast::channel(EVENTS).0, recent: Mutex::new(recent), empty: Default::default(), rt: tokio::runtime::Handle::current(), stop: Default::default() });
+        let s = Arc::new(Social { net, store, docs, dht, dir, gather: Default::default(), every, local, theirs: Default::default(), ours: Mutex::new(ours), told: Default::default(), events: broadcast::channel(EVENTS).0, recent: Mutex::new(recent), empty: Default::default(), rt: tokio::runtime::Handle::current(), stop: Default::default() });
         let w = Arc::downgrade(&s);
         let _ = s.store.tell.set(Box::new(move |t| if let Some(s) = w.upgrade() { s.came(t); }));
         let w = Arc::downgrade(&s);
@@ -155,7 +157,9 @@ impl Social {
                 // from its author, not from another holder
                 let first = b.get("fwd").is_none();
                 self.may(p, &d, first).await?;
-                let r = self.keep(&d).map_err(own)?;
+                // one word against another: the torrent decides
+                let r = if matches!(d, Doc::About { .. }) && first { self.docs.settle(&d, true, now()).map_err(own)? } else { self.keep(&d).map_err(own)? };
+                if r == Put::Old && !first && matches!(d, Doc::About { .. }) { self.judge(d.clone()); }
                 if first && matches!(r, Put::New | Put::Updated) { self.spread(&d, Some(p.id)); }
                 Ok(B::dict([("r", B::str(match r { Put::Old => "old", _ => "ok" }))]))
             }
@@ -210,6 +214,12 @@ impl Social {
                 let ip = p.addr().ip();
                 if dht.find(ih, false, Duration::from_secs(8)).await.iter().any(|a| a.ip() == ip || self.local) { Ok(()) } else { no("only those who download it may write") }
             }
+            Doc::About { ih, d, .. } => {
+                if self.store.has(ih).is_none() { return no("no such torrent here"); }
+                if !first { return Ok(()); }
+                let Some(g) = self.gather.get() else { return Err(Refusal::NotMine) };
+                match g.says(*ih).await { Some(s) if s == Some(*d) => Ok(()), Some(_) => no("the torrent does not name this text"), None => Err(Refusal::Busy) }
+            }
             Doc::Hide { to, k, .. } => match self.docs.author(to) { Some(c) if c.0 == *k => Ok(()), Some(_) => no("not the author of the release"), None => Err(Refusal::NotMine) },
             _ => Ok(()),
         }
@@ -229,6 +239,13 @@ impl Social {
             }, |_| Some((d.kind().name().to_string(), d.b().clone())));
         }
         Ok(r)
+    }
+
+    /// Two texts of one torrent: finds out in the background which is true.
+    fn judge(self: &Arc<Self>, d: Doc) {
+        let (Some(g), Doc::About { ih, d: h, .. }) = (self.gather.get().cloned(), &d) else { return };
+        let (me, ih, h) = (self.clone(), *ih, *h);
+        self.rt.spawn(async move { if let Some(s) = g.says(ih).await { let _ = me.docs.settle(&d, s == Some(h), now()); } });
     }
 
     fn spread(&self, d: &Doc, but: Option<Id>) {
@@ -371,6 +388,11 @@ impl Social {
             }
         }
         if mine {
+            if let Doc::About { ih, d: h, .. } = &d {
+                if took == 0 { match self.gather.get() { Some(g) => ensure!(g.says(*ih).await.context("nobody shares this torrent now")? == Some(*h), "the torrent does not name this text"), None => bail!("the DHT is off: the torrent cannot be asked") } }
+                self.docs.settle(&d, true, now())?;
+                return Ok(());
+            }
             // the marks of a chat are the business of the author of the release, here too
             if let Doc::Hide { to, k, .. } = &d { ensure!(self.docs.author(to).is_none_or(|a| a.0 == *k), "not the author of the release"); }
             ensure!(self.keep(&d)? != Put::Old, "there is a newer one");
@@ -380,6 +402,18 @@ impl Social {
     }
 
     pub async fn publish(self: &Arc<Self>, r: Release) -> Result<()> { self.give(Doc::Release(r)).await }
+    /// The text of one torrent, which must name it in info.bdx.d and be shared by someone.
+    pub async fn describe(self: &Arc<Self>, ih: Ih, text: &str) -> Result<()> { self.give(Doc::read(Kind::About, B::dict([("ih", B::str(ih)), ("text", B::str(text))]))?).await }
+    /// Texts that holders have for a torrent. Whoever has the torrent takes the one whose SHA-256 it names.
+    pub async fn about(self: &Arc<Self>, ih: Ih) -> Vec<String> {
+        let part = part_of(&ih);
+        let mut v: Vec<B> = self.docs.about(&ih).ok().flatten().into_iter().collect();
+        let b = B::dict([("keys", put_keys(&[(Kind::About, ih)])), ("part", B::Int(part as i64))]);
+        for p in self.holders(part).into_iter().take(3) { if let Ok(r) = p.ask("dget", b.clone(), WAIT).await { v.extend(r.get("docs").and_then(|d| d.list()).unwrap_or(&[]).iter().filter_map(|d| Some(d.list()?.get(1)?.clone()))); } }
+        let mut out: Vec<String> = vec![];
+        for d in v { if let Ok(Doc::About { ih: i, doc, .. }) = Doc::read(Kind::About, d) { let t = doc.get("text").and_then(|t| t.text()).unwrap_or("").to_string(); if i == ih && !out.contains(&t) { out.push(t); } } }
+        out
+    }
     pub async fn say(self: &Arc<Self>, m: Msg) -> Result<()> { self.give(Doc::Msg(m)).await }
     pub async fn mark(self: &Arc<Self>, kind: Kind, b: B) -> Result<()> { self.give(Doc::read(kind, b)?).await }
 
@@ -485,7 +519,7 @@ impl Social {
                     if d.part() != part { continue; }
                     // marks of the author of a release are signed by the author of the release
                     if let Doc::Hide { to, k, .. } = &d { if me.docs.author(to).is_none_or(|a| a.0 != *k) { continue; } }
-                    let _ = me.keep(&d);
+                    if let (Ok(Put::Old), Doc::About { .. }) = (me.keep(&d), &d) { me.judge(d); }
                 }).await?;
                 want.drain(..took);
             }
@@ -502,6 +536,7 @@ impl Social {
             for p in self.holders(part_of(&to)) { alive |= p.ask("read", B::dict([("to", B::str(to))]), WAIT).await.ok().and_then(|r| r.get("t")?.int()).is_some_and(|a| (a as u64) < MONTH); }
             if alive { self.docs.chat(&to, u64::MAX, t)?; } else { self.docs.remove(&to, t)?; }
         }
+        for (ih, seen) in self.docs.abouts() { if seen + 24 * HOUR < t && self.store.ready().has(part_of(&ih)) && self.store.has(&ih).is_none() { self.docs.forget(&ih); } }
         let mut empty = std::mem::take(&mut *self.empty.lock().unwrap());
         let mut still = HashMap::new();
         for (id, items) in self.docs.cards() {

@@ -2,6 +2,7 @@
 
     cargo build --release -p bdx-api --examples && python3 api/tests/faces.py
 """
+import hashlib
 import json
 import os
 import shutil
@@ -104,6 +105,21 @@ def checks(n):
     refused(n.call, "torrent", ih="00" * 20)
     refused(n.call, "torrent", ih="nothing")
     refused(n.call, "fly")
+
+    with tempfile.TemporaryDirectory() as t:
+        os.makedirs(t + "/show/b")
+        for f, size in (("b/2.bin", 300000), ("a.bin", 5), (".hidden", 9)):
+            open(t + "/show/" + f, "wb").write(b"x" * size)
+        r = n.call("create", path=t + "/show", out=t + "/show.torrent", text="О раздаче", trackers=["udp://tracker.example:1"])
+        raw = open(t + "/show.torrent", "rb").read()
+        info = raw[raw.index(b"4:info") + 6:-1]
+        assert r == {"ih": hashlib.sha1(info).hexdigest(), "size": 300005}, r
+        assert info.startswith(b"d3:bdxd1:d32:" + hashlib.sha256("О раздаче".encode()).digest() + b"e5:filesld6:lengthi5e4:pathl5:a.bineed6:lengthi300000e4:pathl1:b5:2.bineee")
+        data = b"x" * 300005
+        assert info.endswith(b"6:pieces40:" + hashlib.sha1(data[:1 << 18]).digest() + hashlib.sha1(data[1 << 18:]).digest() + b"e")
+    assert n.call("description", ih=ih)["texts"] == []
+    # this node has no DHT to ask the torrent through
+    refused(n.call, "describe", ih=ih, text="О раздаче")
 
     me = n.call("author_new")["author"]
     secret = n.call("author_export", author=me)["secret"]

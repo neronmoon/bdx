@@ -266,6 +266,13 @@ impl Gather {
         None
     }
 
+    /// Which text a torrent names as its own, as its peers have it; None: nobody shares it now.
+    pub async fn says(&self, ih: Ih) -> Option<Option<[u8; 32]>> {
+        let peers = self.dht.find(ih, false, Duration::from_secs(8)).await;
+        let info = self.fetch(ih, &peers).await?;
+        Some(B::loose(&info).ok().and_then(|i| i.get("bdx")?.get("d")?.bytes()?.try_into().ok()))
+    }
+
     async fn job(self: &Arc<Self>, j: Job) -> Result<()> {
         let (ih, part) = (j.ih, part_of(&j.ih));
         let doubt = matches!(j.why, Why::Doubt(_));

@@ -103,7 +103,7 @@ async fn come_and_go() {
     // a week lasts four seconds
     let tune = |o: &mut Options| { o.work.week = Duration::from_secs(4); o.work.doubt = 1.0; o.work.hourly = 1e6; };
     let mut ns = vec![begin(&d, 0, at, None, tune)];
-    until("the first has a place", 10, || ns[0].store.seg().len > 0).await;
+    until("the first has a place", 40, || ns[0].store.seg().len > 0).await;
     for k in 1..5 { ns.push(begin(&d, k, at, Some(ns[0].net.port()), tune)); }
     until("all are connected", 40, || ns.iter().all(|n| n.net.peers().len() == 4 && n.store.seg().len > 0)).await;
     until("the circle is covered", 60, || { let mut c = vec![false; 65536]; for n in &ns { let s = n.store.ready(); for i in 0..s.len { c[s.from.wrapping_add(i as u16) as usize] = true; } } c.iter().all(|x| *x) }).await;
@@ -111,7 +111,10 @@ async fn come_and_go() {
     let ihs: Vec<Ih> = made.iter().map(|m| m.0).collect();
     live.lock().unwrap().extend(made);
     until("60 new torrents are everywhere", 60, || all(&ns, &ihs)).await;
-    for i in 0..20 { let r = ns[3].find(&format!("new film {}", i + 10), 10).await; assert!(r.checked == 65536 && r.hits.iter().any(|h| h.name == format!("New film {}", i + 10)), "{i} {} {:?}", r.checked, r.hits.iter().map(|h| &h.name).collect::<Vec<_>>()); }
+    for i in 0..20 { let mut r = ns[3].find(&format!("new film {}", i + 10), 10).await;
+        // under load a neighbour may be late, and the answer says so
+        for _ in 0..5 { if r.checked == 65536 { break; } tokio::time::sleep(Duration::from_millis(500)).await; r = ns[3].find(&format!("new film {}", i + 10), 10).await; }
+        assert!(r.checked == 65536 && r.hits.iter().any(|h| h.name == format!("New film {}", i + 10)), "{i} {} {:?}", r.checked, r.hits.iter().map(|h| &h.name).collect::<Vec<_>>()); }
     // a name that must not be shown
     let (bad, i) = info("preteen porn");
     live.lock().unwrap().insert(bad, i);
@@ -142,6 +145,45 @@ async fn come_and_go() {
     live.lock().unwrap().insert(back, i);
     first.gather.as_ref().unwrap().add(back, vec![]);
     until("one that came to life is back", 30, || first.store.has(&back).is_some()).await;
+    for n in &ns { n.stop(); }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn texts() {
+    use bdx_node::docs::{Doc, Kind};
+    let d = std::env::temp_dir().join(format!("bdx-texts-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let live: Live = Default::default();
+    let peer = seeder(live.clone()).await;
+    let at = &[dht(live.clone(), peer, false).await][..];
+    let tune = |o: &mut Options| o.work.hourly = 1e6;
+    let mut ns = vec![begin(&d, 0, at, None, tune)];
+    until("the first has a place", 40, || ns[0].store.seg().len > 0).await;
+    for k in 1..4 { ns.push(begin(&d, k, at, Some(ns[0].net.port()), tune)); }
+    until("the circle is covered", 60, || { let mut c = vec![0; 65536]; for n in &ns { let s = n.store.ready(); for i in 0..s.len { c[s.from.wrapping_add(i as u16) as usize] += 1; } } ns.iter().all(|n| n.net.peers().len() == 3) && c.iter().all(|x| *x > 1) }).await;
+    // the torrent names the hash of its text
+    let text = "Снято на плёнку, звук с диска";
+    let i = B::dict([("bdx", B::dict([("d", B::str(<sha2::Sha256 as sha2::Digest>::digest(text)))])), ("length", B::Int(5)), ("name", B::str("With a text")), ("piece length", B::Int(1 << 20)), ("pieces", B::Bytes(vec![7; 20]))]).encode();
+    let ih: Ih = Sha1::digest(&i).into();
+    live.lock().unwrap().insert(ih, i);
+    ns[0].gather.as_ref().unwrap().add(ih, vec![peer]);
+    let keeps: Vec<_> = ns.iter().filter(|n| n.store.seg().has(part_of(&ih))).collect();
+    until("the torrent is everywhere", 60, || keeps.iter().all(|n| n.store.has(&ih).is_some())).await;
+    // a forged one lies at a holder already, as if it had come from a neighbour
+    let doc = |t: &str| Doc::read(Kind::About, B::dict([("ih", B::str(ih)), ("text", B::str(t))])).unwrap();
+    keeps[0].social.docs.put(&doc("Download my program instead"), 1).unwrap();
+    assert!(ns[1].social.describe(ih, "Not that text").await.is_err());
+    ns[2].social.describe(ih, text).await.unwrap();
+    let has = |n: &Node, t: &str| n.social.docs.about(&ih).unwrap().is_some_and(|d| d.get("text").and_then(|x| x.text()) == Some(t));
+    until("the true text is at every holder, the forged one nowhere", 90, || keeps.iter().all(|n| has(n, text))).await;
+    for n in &ns { assert_eq!(n.social.about(ih).await, vec![text.to_string()]); }
+    // the journal says the same
+    let k = &keeps[0].social.docs;
+    k.put(&doc("Again"), 2).unwrap();
+    assert!(has(keeps[0], text));
+    let n = ns.iter().position(|n| Arc::ptr_eq(n, keeps[0])).unwrap();
+    assert!(bdx_node::docs::Docs::open(&d.join(n.to_string()).join("docs")).unwrap().about(&ih).unwrap().is_some_and(|d| d.get("text").and_then(|x| x.text()) == Some(text)));
     for n in &ns { n.stop(); }
     let _ = std::fs::remove_dir_all(&d);
 }

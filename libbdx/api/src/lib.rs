@@ -2,6 +2,7 @@
 pub mod c;
 pub mod http;
 mod json;
+mod make;
 
 use anyhow::{bail, ensure, Context, Result};
 use bdx_index::bencode::B;
@@ -147,6 +148,17 @@ impl Api {
                 json!({ "address": format!("http://{at}"), "token": token })
             }
             "torrent" => self.torrent(id(p, "ih")?).await?,
+            // a .torrent of a file or a folder; whoever shares it then calls describe with the same text
+            "create" => {
+                let (path, out) = (PathBuf::from(s(p, "path")?), PathBuf::from(s(p, "out")?));
+                let text = p["text"].as_str().map(String::from);
+                let trackers = p["trackers"].as_array().into_iter().flatten().map(|t| Ok(t.as_str().context("a bad tracker")?.to_string())).collect::<Result<Vec<_>>>()?;
+                let (ih, size) = tokio::task::spawn_blocking(move || -> Result<_> { let (b, ih, size) = make::make(&path, text.as_deref(), &trackers)?; std::fs::write(out, b)?; Ok((ih, size)) }).await??;
+                json!({ "ih": hex(&ih), "size": size })
+            }
+            "describe" => { n.social.describe(id(p, "ih")?, s(p, "text")?).await?; json!({}) }
+            // usually one; the true one is that whose SHA-256 is info.bdx.d of the torrent
+            "description" => json!({ "texts": n.social.about(id(p, "ih")?).await.iter().map(|t| json!({ "text": t, "sha256": hex(&<sha2::Sha256 as sha2::Digest>::digest(t)) })).collect::<Vec<_>>() }),
             "offer" => {
                 let g = n.gather.as_ref().context("this node does not take new torrents: the DHT is off")?;
                 let peers = p["peers"].as_array().into_iter().flatten().map(|a| Ok(a.as_str().context("a bad peer")?.parse()?)).collect::<Result<_>>()?;

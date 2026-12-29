@@ -1,0 +1,200 @@
+//! One set of methods, parameters and answers in JSON. C (c.rs), Python and local HTTP (http.rs) only carry them.
+pub mod c;
+pub mod http;
+mod json;
+
+use anyhow::{bail, ensure, Context, Result};
+use bdx_index::bencode::B;
+use bdx_index::search::Hit;
+use bdx_net::Seg;
+use bdx_node::docs::Kind;
+use bdx_node::node::{Node, Options};
+use bdx_node::release::{self, Cond, Msg, Op, Release, Want};
+use bdx_node::social::{now, Event, News, Topic};
+use bdx_node::store::{part_of, Ih};
+use ed25519_dalek::SigningKey;
+use json::{fields_in, fields_out, hex, key_in};
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+pub struct Api { pub node: Arc<Node>, dir: PathBuf }
+
+fn s<'a>(p: &'a Value, k: &str) -> Result<&'a str> { p[k].as_str().with_context(|| format!("no {k}")) }
+fn id(p: &Value, k: &str) -> Result<Ih> { key_in(s(p, k)?).with_context(|| format!("a bad {k}")) }
+
+/// {"dir": …, "disk": bytes, "port": n, "mirrors": [address or {url, key}], "join": [address], "connections": n, "crawl": packets/s, "dht": bool, "router": bool}
+pub fn options(c: &Value) -> Result<Options> {
+    let mut o = Options::new(s(c, "dir")?.as_ref());
+    let n = |k: &str| -> Result<Option<u64>> { match &c[k] { Value::Null => Ok(None), v => Ok(Some(v.as_u64().with_context(|| format!("a bad {k}"))?)) } };
+    if let Some(v) = n("disk")? { o.rules.limit = v; }
+    if let Some(v) = n("port")? { o.port = v.try_into()?; }
+    if let Some(v) = n("connections")? { o.most = v as usize; o.rules.links = o.rules.links.min(v as usize / 2); }
+    if let Some(v) = c["crawl"].as_f64() { o.work.packets = v; }
+    if let Some(v) = c["dht"].as_bool() { o.dht = v; }
+    if let Some(v) = c["router"].as_bool() { o.open = v; }
+    for m in c["mirrors"].as_array().into_iter().flatten() {
+        let (u, k) = match m { Value::String(u) => (u.clone(), None), m => (s(m, "url")?.to_string(), m["key"].as_str().map(|k| json::unhex(k).and_then(|k| k.try_into().ok()).context("a bad key of a mirror")).transpose()?) };
+        o.mirrors.push((u, k));
+    }
+    for a in c["join"].as_array().into_iter().flatten() { o.join.push(a.as_str().context("a bad join")?.parse()?); }
+    Ok(o)
+}
+
+fn hit(h: &Hit) -> Value {
+    json!({ "ih": hex(&h.ih), "name": h.name, "size": h.size, "peers": h.peers, "time": h.time, "files_total": h.total,
+        "files": h.files.iter().map(|f| json!({ "no": f.no, "path": f.path, "size": f.size })).collect::<Vec<_>>(), "magnet": magnet(&h.ih, &h.name) })
+}
+
+pub fn magnet(ih: &Ih, name: &str) -> String {
+    let n: String = name.bytes().map(|c| if c.is_ascii_alphanumeric() || b"-_.~".contains(&c) { (c as char).to_string() } else { format!("%{c:02X}") }).collect();
+    format!("magnet:?xt=urn:btih:{}&dn={n}", hex(ih))
+}
+
+pub fn release(r: &Release) -> Value {
+    let f = |k: &str| r.doc.get(k).map_or(json!({}), fields_out);
+    json!({ "rid": hex(&r.id), "author": hex(&r.k), "version": r.v, "time": r.t, "fields": f("fields"), "extra": f("extra"), "items": r.doc.get("items").map_or(json!([]), fields_out) })
+}
+
+fn message(m: &Msg, hidden: bool) -> Value { json!({ "id": hex(&m.id), "to": hex(&m.to), "author": hex(&m.k), "time": m.t, "text": m.text, "hidden": hidden }) }
+
+pub fn event(e: &Event) -> Value {
+    let (kind, v) = match &e.news { News::Torrent(h) => ("torrent", hit(h)), News::Release(r) => ("release", release(r)), News::Msg(m) => ("message", message(m, false)), News::Mark(k, i) => (k.name(), json!({ "id": hex(i) })) };
+    json!({ "no": e.no, "sid": e.sid, "kind": kind, "doc": v })
+}
+
+/// {"text": …, "where": [["res", "least", "1080p"]], "author": hex, "item": hex, "rid": hex}
+fn want(p: &Value) -> Result<Want> {
+    let mut w = Want::text(p["text"].as_str().unwrap_or(""));
+    for c in p["where"].as_array().into_iter().flatten() {
+        let (Some(f), Some(op)) = (c[0].as_str(), c[1].as_str()) else { bail!("a condition is [field, is|least|most, value]") };
+        w.conds.push(Cond { field: f.into(), op: match op { "is" => Op::Is, "least" => Op::Least, "most" => Op::Most, _ => bail!("no such condition: {op}") }, value: fields_in(&c[2])? });
+    }
+    if !p["author"].is_null() { w.author = Some(json::unhex(s(p, "author")?).and_then(|k| k.try_into().ok()).context("a bad author")?); }
+    if !p["item"].is_null() { w.item = Some(id(p, "item")?); }
+    if !p["rid"].is_null() { w.key = Some(id(p, "rid")?); }
+    ensure!(w != Want::default(), "an empty query");
+    Ok(w)
+}
+
+fn topic(p: &Value) -> Result<Topic> {
+    Ok(match p["in"].as_str().unwrap_or("torrent") {
+        "torrent" => { let q = bdx_index::vary::written(s(p, "text")?); ensure!(!q.terms.is_empty(), "an empty query"); Topic::Torrents(q) }
+        "release" => Topic::Releases(want(p)?),
+        "message" => Topic::Chat(id(p, "to")?),
+        x => bail!("no such documents: {x}"),
+    })
+}
+
+impl Api {
+    /// Must be called inside a tokio runtime.
+    pub fn start(c: &Value) -> Result<Arc<Api>> { let o = options(c)?; let dir = o.dir.clone(); Ok(Api::over(Node::start(o)?, dir)) }
+    pub fn over(node: Arc<Node>, dir: PathBuf) -> Arc<Api> { Arc::new(Api { node, dir }) }
+
+    fn author(&self, a: &str) -> Result<SigningKey> {
+        ensure!(a.len() == 64 && json::unhex(a).is_some(), "a bad author");
+        let b = std::fs::read(self.dir.join("authors").join(a)).context("no key of this author here")?;
+        Ok(SigningKey::from_bytes(&b[..].try_into().context("a broken key")?))
+    }
+
+    fn keep_author(&self, k: &SigningKey) -> Result<Value> {
+        let d = self.dir.join("authors");
+        std::fs::create_dir_all(&d)?;
+        let name = hex(k.verifying_key().as_bytes());
+        let p = d.join(&name);
+        if !p.exists() {
+            let mut o = std::fs::OpenOptions::new();
+            o.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+            std::io::Write::write_all(&mut o.open(&p)?, &k.to_bytes())?;
+        }
+        Ok(json!({ "author": name }))
+    }
+
+    /// The torrent with all its files, from here or from those who keep it.
+    async fn torrent(&self, ih: Ih) -> Result<Value> {
+        let mut t = self.node.store.get(&ih)?;
+        for p in self.node.net.peers().into_iter().filter(|p| p.card().seg.has(part_of(&ih))).take(5) {
+            if t.is_some() { break; }
+            let Ok(r) = p.ask("get", B::dict([("keys", B::str(ih))]), std::time::Duration::from_secs(5)).await else { continue };
+            t = r.get("docs").and_then(|d| d.list()).and_then(|d| d.first()).and_then(|d| bdx_node::store::unpack(d).ok()).filter(|t| t.ih == ih);
+        }
+        let g = t.context("not found")?.group();
+        Ok(json!({ "ih": hex(&ih), "name": g.name, "size": g.size, "peers": g.peers, "time": g.time, "piece": g.plen, "magnet": magnet(&ih, &g.name), "files": g.files.iter().map(|f| json!({ "no": f.no, "path": f.path, "size": f.size })).collect::<Vec<_>>() }))
+    }
+
+    pub async fn call(self: &Arc<Self>, method: &str, p: &Value) -> Result<Value> {
+        let n = &self.node;
+        let limit = p["limit"].as_u64().unwrap_or(100).clamp(1, 1000) as usize;
+        Ok(match method {
+            "status" => {
+                let Seg { from, len } = n.store.seg();
+                let (releases, messages) = n.social.docs.len();
+                json!({ "version": env!("CARGO_PKG_VERSION"), "node": hex(&n.net.id), "port": n.net.port(), "connected": n.net.peers().len(), "known": n.keep.known(), "router": format!("{:?}", n.net.nat()).to_lowercase(),
+                    "segment": [from, len], "ready": n.store.ready().len, "torrents": n.store.len(), "disk": n.store.size(), "releases": releases, "messages": messages })
+            }
+            "search" => {
+                let (a, said) = n.ask.search(s(p, "text")?, limit, None).await;
+                json!({ "hits": a.hits.iter().map(hit).collect::<Vec<_>>(), "more": a.more, "checked": if a.whole { 1.0 } else { a.checked as f64 / 65536.0 }, "corrected": said })
+            }
+            // the port stays open until the program ends
+            "http" => {
+                let token = http::token(&self.dir)?;
+                let at = http::serve(self.clone(), p["port"].as_u64().unwrap_or(0).try_into()?, token.clone())?;
+                json!({ "address": format!("http://{at}"), "token": token })
+            }
+            "torrent" => self.torrent(id(p, "ih")?).await?,
+            "offer" => {
+                let g = n.gather.as_ref().context("this node does not take new torrents: the DHT is off")?;
+                let peers = p["peers"].as_array().into_iter().flatten().map(|a| Ok(a.as_str().context("a bad peer")?.parse()?)).collect::<Result<_>>()?;
+                g.add(id(p, "ih")?, peers);
+                json!({})
+            }
+            "author_new" => self.keep_author(&SigningKey::from_bytes(&rand::random()))?,
+            "author_export" => json!({ "secret": hex(&self.author(s(p, "author")?)?.to_bytes()) }),
+            "author_import" => self.keep_author(&SigningKey::from_bytes(&json::unhex(s(p, "secret")?).and_then(|k| k.try_into().ok()).context("a bad secret")?))?,
+            "authors" => { let mut v: Vec<String> = std::fs::read_dir(self.dir.join("authors")).into_iter().flatten().flatten().filter_map(|f| f.file_name().into_string().ok()).collect(); v.sort(); json!({ "authors": v }) }
+            "release_put" => {
+                let k = self.author(s(p, "author")?)?;
+                // which of the author's releases: a new one unless told
+                let no = match &p["no"] { Value::Null => rand::random::<u32>() as i64, v => v.as_i64().filter(|n| *n >= 0).context("a bad no")? };
+                let had = n.social.release(release::rid(k.verifying_key().as_bytes(), no)).await;
+                let v = p["version"].as_i64().unwrap_or(had.map_or(1, |r| r.v + 1));
+                let items = match fields_in(&p["items"])? { B::List(l) => l, _ => bail!("no items") };
+                let extra = if p["extra"].is_null() { B::dict([]) } else { fields_in(&p["extra"])? };
+                let r = Release::make(&k, no, v, now() as i64, fields_in(&p["fields"])?, extra, items)?;
+                n.social.publish(r.clone()).await?;
+                let mut o = release(&r);
+                o["no"] = json!(no);
+                o
+            }
+            "release_get" => release(&n.social.release(id(p, "rid")?).await.context("not found")?),
+            "releases" => { let (v, checked) = n.social.find(&want(p)?, limit).await; json!({ "releases": v.iter().map(release).collect::<Vec<_>>(), "checked": checked as f64 / 65536.0 }) }
+            "subscribe" => json!({ "sid": n.social.subscribe(topic(p)?) }),
+            "unsubscribe" => { n.social.unsubscribe(p["sid"].as_u64().context("no sid")?); json!({}) }
+            "subscriptions" => json!({ "sids": n.social.subscriptions().iter().map(|x| x.0).collect::<Vec<_>>() }),
+            "events" => json!({ "events": n.social.since(p["since"].as_u64().unwrap_or(0)).iter().map(event).collect::<Vec<_>>() }),
+            "messages" => json!({ "messages": n.social.chat(id(p, "to")?).await.iter().map(|m| message(&m.0, m.1)).collect::<Vec<_>>() }),
+            "say" => {
+                let to = id(p, "to")?;
+                let via = if p["via"].is_null() { None } else { Some(id(p, "via")?) };
+                let k = self.voice(p, &to)?;
+                let text = s(p, "text")?.to_string();
+                let m = tokio::task::spawn_blocking(move || Msg::make(&k, to, via, now() as i64, &text)).await??;
+                n.social.say(m.clone()).await?;
+                message(&m, false)
+            }
+            "delete" => { let (to, i) = (id(p, "to")?, id(p, "id")?); n.social.mark(Kind::Del, release::del(&self.voice(p, &to)?, to, i)).await?; json!({}) }
+            "hide" => { let (to, i) = (id(p, "to")?, id(p, "id")?); n.social.mark(Kind::Hide, release::hide(&self.author(s(p, "author")?)?, to, i, p["on"].as_bool().unwrap_or(true), now() as i64)).await?; json!({}) }
+            _ => bail!("no such method: {method}"),
+        })
+    }
+
+    /// Who speaks in a chat: the author of the release, or a key of its own for each chat, so that one person cannot be followed.
+    fn voice(&self, p: &Value, to: &Ih) -> Result<SigningKey> {
+        if !p["author"].is_null() { return self.author(s(p, "author")?); }
+        let secret = std::fs::read(self.dir.join("node.key"))?;
+        Ok(SigningKey::from_bytes(&sha2::Digest::finalize(sha2::Digest::chain_update(sha2::Digest::chain_update(<sha2::Sha256 as sha2::Digest>::new_with_prefix(b"bdx1/voice"), &secret), to)).into()))
+    }
+}

@@ -1,0 +1,208 @@
+"""One set of checks through every way into the library: Rust, C, Python and HTTP, then RSS and Torznab.
+
+    cargo build --release -p bdx-api --examples && python3 api/tests/faces.py
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import urllib.error
+import urllib.request
+import xml.etree.ElementTree as ET
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+OUT = os.path.join(HERE, "..", "..", "target", "release")
+sys.path.insert(0, os.path.join(HERE, ".."))
+import bdx  # noqa: E402
+
+LIB = os.path.join(OUT, {"darwin": "libbdx.dylib", "win32": "bdx.dll"}.get(sys.platform, "libbdx.so"))
+QUIET = {"dht": False, "router": False, "crawl": 0, "disk": 1 << 40}
+
+
+class Line:
+    """A program that takes a method and its parameters in a line."""
+
+    def __init__(self, program, config):
+        self.p = subprocess.Popen([program, json.dumps(config)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8")
+
+    def _ask(self, line):
+        self.p.stdin.write(line + "\n")
+        self.p.stdin.flush()
+        return json.loads(self.p.stdout.readline())
+
+    def call(self, method, **p):
+        r = self._ask(method + " " + json.dumps(p))
+        if "error" in r:
+            raise bdx.Error(r["error"])
+        return r
+
+    def next(self, timeout):
+        return self._ask("next %d" % (timeout * 1000))
+
+    def stop(self):
+        self.p.stdin.close()
+        assert self.p.wait(20) == 0, "the program ended badly"
+
+
+class Http:
+    """The same over HTTP; the node itself is started from Python."""
+
+    def __init__(self, config):
+        self.node = bdx.Node(LIB, **config)
+        r = self.node.http()
+        self.base, self.token = r["address"], r["token"]
+        self.sse = self.get("/events")
+
+    def get(self, path, token=None, **heads):
+        return urllib.request.urlopen(urllib.request.Request(self.base + path, headers={"Authorization": "Bearer " + (token or self.token), **heads}), timeout=20)
+
+    def call(self, method, **p):
+        q = urllib.request.Request(self.base + "/call/" + method, json.dumps(p).encode(), {"Authorization": "Bearer " + self.token})
+        r = json.load(urllib.request.urlopen(q, timeout=20))
+        if "error" in r:
+            raise bdx.Error(r["error"])
+        return r
+
+    def next(self, timeout):
+        got = []
+
+        def read():
+            for l in self.sse:
+                if l.startswith(b"data: "):
+                    got.append(json.loads(l[6:]))
+                    return
+
+        t = threading.Thread(target=read, daemon=True)
+        t.start()
+        t.join(timeout)
+        return got[0] if got else None
+
+    def stop(self):
+        self.node.stop()
+
+
+def refused(f, *a, **k):
+    try:
+        f(*a, **k)
+    except bdx.Error as e:
+        return str(e)
+    raise AssertionError("was not refused")
+
+
+def checks(n):
+    s = n.call("status")
+    assert s["torrents"] == 4 and s["ready"] == 65536, s
+    r = n.call("search", text="big buck bunny")
+    assert [h["name"] for h in r["hits"]] == ["Big Buck Bunny 1080p", "Big Buck Bunny 720p"] and r["checked"] == 1, r
+    ih = r["hits"][0]["ih"]
+    t = n.call("torrent", ih=ih)
+    assert t["files"][1] == {"no": 1, "path": "cover.jpg", "size": 90000} and t["magnet"].startswith("magnet:?xt=urn:btih:" + ih), t
+    assert n.call("search", text="гарри поттер")["hits"][0]["name"] == "Гарри Поттер 1"
+    refused(n.call, "torrent", ih="00" * 20)
+    refused(n.call, "torrent", ih="nothing")
+    refused(n.call, "fly")
+
+    me = n.call("author_new")["author"]
+    secret = n.call("author_export", author=me)["secret"]
+    assert n.call("author_import", secret=secret)["author"] == me and me in n.call("authors")["authors"]
+    sid = n.call("subscribe", **{"in": "release", "text": "bunny", "where": [["res", "least", "1080p"]]})["sid"]
+    card = {"author": me, "no": 1, "fields": {"kind": "movie", "title": "Big Bunny", "year": 2008, "res": "1080p", "ids": {"imdb": "tt1254207"}},
+            "extra": {"mood": "весело"}, "items": [{"ih": ih, "name": "Фильм"}]}
+    a = n.call("release_put", **card)
+    assert a["version"] == 1 and a["items"][0]["ih"] == ih and a["extra"] == card["extra"], a
+    e = n.next(10)
+    assert e and e["sid"] == sid and e["kind"] == "release" and e["doc"]["rid"] == a["rid"], e
+    b = n.call("release_put", **card)
+    assert b["version"] == 2 and b["rid"] == a["rid"], b
+    assert n.next(10)["doc"]["version"] == 2
+    refused(n.call, "release_put", version=1, **card)
+    refused(n.call, "release_put", **{**card, "fields": {"kind": "movie"}})
+    assert n.call("release_get", rid=a["rid"])["version"] == 2
+    find = lambda **p: [r["rid"] for r in n.call("releases", **p)["releases"]]
+    assert find(where=[["ids.imdb", "is", "tt1254207"]], author=me) == [a["rid"]] == find(item=ih, author=me)
+    assert find(text="bunny", where=[["year", "least", 2009]]) == []
+    assert [e["doc"]["version"] for e in n.call("events", since=0)["events"] if e["sid"] == sid] == [1, 2]
+
+    m = n.call("say", to=a["rid"], text="привет", author=me)
+    # that others may not write is for the other holders to say: node/tests/social.rs
+    refused(n.call, "say", to=a["rid"], text="")
+    n.call("hide", to=a["rid"], id=m["id"], author=me)
+    assert [(x["text"], x["hidden"]) for x in n.call("messages", to=a["rid"])["messages"]] == [("привет", True)]
+    n.call("delete", to=a["rid"], id=m["id"], author=me)
+    assert n.call("messages", to=a["rid"])["messages"] == []
+    assert sid in n.call("subscriptions")["sids"]
+    return sid, a["rid"]
+
+
+def feeds(n, sid):
+    """What ready-made programs read."""
+    def status(path, token=None, **h):
+        try:
+            return n.get(path, token, **h).status
+        except urllib.error.HTTPError as e:
+            return e.code
+
+    assert status("/search?q=bunny", token="0" * 32) == 401
+    assert status("/search?q=bunny", Host="evil.example") == 403
+    assert status("/nothing") == 404 and status("/search") == 400
+    lines = [json.loads(l) for l in n.get("/search?q=big+buck%20bunny&limit=1")]
+    assert len(lines) == 2 and lines[1]["done"] and lines[1]["more"], lines
+    assert b"&lt;2010&gt; &amp; friends" in n.get("/t/" + "79" * 20).read()
+    key = "apikey=" + n.token
+    items = lambda path: ET.fromstring(urllib.request.urlopen(n.base + path, timeout=20).read()).findall("./channel/item")
+    r = items("/rss/%d?token=%s" % (sid, n.token))
+    assert len(r) == 1 and r[0].find("title").text == "Big Bunny 2008 1080p Фильм", [ET.tostring(x) for x in r]
+    assert r[0].find("enclosure").get("url").startswith("magnet:?xt=urn:btih:")
+    caps = ET.fromstring(urllib.request.urlopen(n.base + "/torznab/api?t=caps&" + key).read())
+    assert caps.find("searching/tv-search").get("available") == "yes"
+    assert len(items("/torznab/api?t=search&q=bunny&" + key)) == 2
+    assert items("/torznab/api?t=search&" + key) == []
+    r = items("/torznab/api?t=movie&imdbid=1254207&" + key)
+    attrs = {a.get("name"): a.get("value") for a in r[0].findall("{http://torznab.com/schemas/2015/feed}attr")}
+    assert len(r) == 1 and attrs["infohash"] == "01" * 20, attrs
+
+
+def main():
+    d = tempfile.mkdtemp(prefix="bdx-faces-")
+    bad = 0
+    try:
+        example = lambda n: os.path.join(OUT, "examples", n)
+        line = os.path.join(d, "line")
+        subprocess.run(["cc", "-Wall", "-Wextra", "-Werror", "-o", line, os.path.join(HERE, "line.c"), LIB, "-Wl,-rpath," + os.path.dirname(os.path.abspath(LIB))], check=True)
+        subprocess.run([example("seed"), os.path.join(d, "seed")], check=True)
+        ways = {"Rust": lambda c: Line(example("line"), c), "C": lambda c: Line(line, c), "Python": lambda c: bdx.Node(LIB, **c), "HTTP": Http}
+        for name, start in ways.items():
+            home = os.path.join(d, name)
+            shutil.copytree(os.path.join(d, "seed"), home)
+            n = start({"dir": home, **QUIET})
+            try:
+                sid, rid = checks(n)
+                if name == "HTTP":
+                    feeds(n, sid)
+                n.stop()
+                # nothing is lost when it starts again
+                n = start({"dir": home, **QUIET})
+                assert n.call("release_get", rid=rid)["version"] == 2 and sid in n.call("subscriptions")["sids"]
+                print("PASS", name)
+            except Exception as e:
+                import traceback
+                traceback.print_exc()
+                print("FAIL", name, repr(e))
+                bad = 1
+            finally:
+                n.stop()
+        try:
+            bdx.Node(LIB, disk=1)
+            print("FAIL a node without a folder")
+            bad = 1
+        except bdx.Error as e:
+            print("PASS no folder:", e)
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+    return bad
+
+
+sys.exit(main())

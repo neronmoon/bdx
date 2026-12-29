@@ -1,5 +1,6 @@
 //! circle.bin: what a copy of the index consists of, signed. The only file besides mirrors.bin that changes in place.
 use crate::bencode::B;
+use crate::records::Records;
 use crate::search::Meta;
 use anyhow::{bail, Context, Result};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
@@ -14,7 +15,7 @@ pub struct Piece { pub name: String, pub size: u64, pub sha256: [u8; 32] }
 pub struct Part { pub path: String, pub meta: Meta, pub pieces: Vec<Piece> }
 
 #[derive(Clone, Debug)]
-pub struct Circle { pub time: i64, pub key: [u8; 32], pub parts: Vec<Part> }
+pub struct Circle { pub time: i64, pub key: [u8; 32], pub parts: Vec<Part>, pub records: Option<Records> }
 
 const META: [&str; 9] = ["dict", "files", "groups", "hint_pages", "rules", "sectors", "term_pages", "torrents", "v"];
 
@@ -39,7 +40,7 @@ pub fn part(dir: &Path) -> Result<Part> {
 }
 
 impl Circle {
-    pub fn sign(parts: Vec<Part>, time: i64, key: &SigningKey) -> Vec<u8> {
+    pub fn sign(parts: Vec<Part>, records: Option<Records>, time: i64, key: &SigningKey) -> Vec<u8> {
         let list = parts.iter().map(|p| {
             let m = &p.meta;
             let vals = [m.dict as i64, m.files as i64, m.groups as i64, m.hint_pages as i64, crate::text::RULES as i64, m.sectors as i64, m.term_pages as i64, m.torrents as i64, 1];
@@ -50,6 +51,7 @@ impl Circle {
             ])
         }).collect();
         let mut b = B::dict([("key", B::str(key.verifying_key().as_bytes())), ("parts", B::List(list)), ("t", B::Int(time)), ("v", B::Int(1))]);
+        if let Some(r) = records { b.set("records", B::dict([("heads", B::Bytes(r.heads.concat())), ("path", B::str(r.path))])); }
         b.set("sig", B::str(key.sign(&b.encode()).to_bytes()));
         b.encode()
     }
@@ -70,7 +72,11 @@ impl Circle {
             }).collect::<Result<_>>()?;
             Ok(Part { path: p.get("path").and_then(|p| p.text()).context("no path")?.into(), meta, pieces })
         }).collect::<Result<_>>()?;
-        Ok(Circle { time: b.get("t").and_then(|t| t.int()).context("no time")?, key, parts })
+        let records = b.get("records").map(|r| {
+            let heads = r.get("heads").and_then(|h| h.bytes()).filter(|h| h.len() == 256 * 32).context("bad heads")?;
+            Ok::<_, anyhow::Error>(Records { path: r.get("path").and_then(|p| p.text()).context("no path")?.into(), heads: heads.chunks(32).map(|h| h.try_into().unwrap()).collect() })
+        }).transpose()?;
+        Ok(Circle { records, time: b.get("t").and_then(|t| t.int()).context("no time")?, key, parts })
     }
 }
 
@@ -82,9 +88,10 @@ mod tests {
     fn signature() {
         let k = SigningKey::from_bytes(&[7; 32]);
         let meta = Meta { dict: crate::codec::dict_id(), torrents: 5, term_pages: 64, ..Default::default() };
-        let raw = Circle::sign(vec![Part { path: "ix/a".into(), meta, pieces: vec![Piece { name: "rec.000.bin".into(), size: 9, sha256: [1; 32] }] }], 100, &k);
+        let raw = Circle::sign(vec![Part { path: "ix/a".into(), meta, pieces: vec![Piece { name: "rec.000.bin".into(), size: 9, sha256: [1; 32] }] }], Some(Records::new(vec![[3; 32]; 256])), 100, &k);
         let c = Circle::read(&raw).unwrap();
         assert_eq!((c.time, c.parts[0].meta.torrents, c.parts[0].pieces[0].size), (100, 5, 9));
+        assert_eq!(c.records.unwrap().heads[255], [3; 32]);
         for i in (0..raw.len()).step_by(7) { let mut x = raw.clone(); x[i] ^= 1; assert!(Circle::read(&x).is_err(), "byte {i}"); }
     }
 }

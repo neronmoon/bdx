@@ -1,5 +1,5 @@
 //! Many real nodes on one machine: builds their segments, joins them, runs queries and compares with one store that has everything.
-//!   many DIR DUMP QUERIES NODES COPIES CLIENTS CONNECTIONS [dead%]
+//!   many DIR DUMP QUERIES NODES COPIES CLIENTS CONNECTIONS [dead% [copy ms]]
 use bdx_index::bencode::B;
 use bdx_index::search::Query;
 use bdx_net::{Config, Net, Seg};
@@ -26,7 +26,7 @@ async fn main() -> anyhow::Result<()> {
     let len = (65536 * copies / nodes).min(65536) as u32;
     let t = Instant::now();
     let tors = bdx_index::build::load(&[a[1].clone().into()])?;
-    let whole = Store::open(&dir.join("whole"))?;
+    let whole = Arc::new(Store::open(&dir.join("whole"))?);
     let all = Seg { from: 0, len: 65536 };
     if whole.is_empty() { whole.set_seg(all)?; for t in &tors { whole.put(t.clone())?; } whole.compact(true)?; }
     // places as in 4.2: half at random, half evenly
@@ -54,7 +54,9 @@ async fn main() -> anyhow::Result<()> {
             while run.join_next().await.is_some() {}
         }
         println!("client {c}: {} connections, {:.1?}", n.peers().len(), t.elapsed());
-        askers.push(Asker::new(n, None));
+        // the whole index answers after so long, like a copy on a CDN
+        let copy = a.get(8).map(|ms| { let (w, ms) = (whole.clone(), ms.parse::<u64>().unwrap()); Arc::new(move |q: Query, k: usize| { let w = w.clone(); Box::pin(async move { tokio::time::sleep(Duration::from_millis(ms)).await; let f = tokio::task::spawn_blocking(move || w.find(&q, Seg { from: 0, len: 65536 }, k)).await??; Ok((f.hits, f.more)) }) as std::pin::Pin<Box<dyn Future<Output = anyhow::Result<_>> + Send>> }) as bdx_node::ask::Whole });
+        askers.push(Asker::new(n, copy));
     }
     if dead > 0 { for i in 0..nodes * dead / 100 { nets[i * 100 / dead].send_dht(([127, 0, 0, 1], 9).into(), b"x")?; nets[i * 100 / dead].serve(Arc::new(|_, _| Box::pin(std::future::pending::<Result<B, _>>()))); } println!("{dead}% of nodes are silent"); }
     let qs: Vec<Query> = std::fs::read_to_string(&a[2])?.lines().map(Query::parse).filter(|q| !q.terms.is_empty()).collect();

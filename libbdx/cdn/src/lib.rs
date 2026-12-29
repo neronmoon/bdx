@@ -1,6 +1,7 @@
 //! A copy of the index on a CDN. A query is a few rounds of small reads at once, over a few HTTP/2 connections;
 //! a read that hangs is asked again over another one.
 use anyhow::{bail, Context, Result};
+use bdx_index::build::{piece, Tor, PIECE};
 use bdx_index::circle::Circle;
 use bdx_index::search::{split, Files, Found, Hit, Query, Search, F};
 use std::collections::{HashMap, VecDeque};
@@ -137,6 +138,37 @@ impl Cdn {
             jobs.into_iter().map(|j| j.join().ok().context("a search failed")?).collect::<Result<_>>()
         })?;
         Ok(merge(got, limit))
+    }
+
+    /// Records of these parts of the circle, for a node that has nobody else to take them from.
+    pub fn records(&self, from: u16, len: u32) -> Result<Vec<Tor>> {
+        use bdx_index::records::{self, HEAD};
+        let r = self.circle.records.as_ref().context("this copy has no records")?;
+        let read = |area: u8, at: u64, n: usize| -> Result<Vec<u8>> {
+            self.rt.block_on(async {
+                let mut out = Vec::with_capacity(n);
+                let (mut at, end) = (at, at + n as u64);
+                while at < end {
+                    let k = (end - at).min(PIECE - at % PIECE).min(4 << 20) as usize;
+                    out.extend(self.net.clone().read(format!("{}/{}/{}", self.base, r.path, piece(&format!("{area:03}"), at)), Some((at % PIECE, k))).await?);
+                    at += k as u64;
+                }
+                Ok(out)
+            })
+        };
+        let mut out = vec![];
+        let mut i = 0;
+        while i < len {
+            let p = from.wrapping_add(i as u16);
+            let (area, first) = ((p >> 8) as u8, (p & 255) as usize);
+            let n = (256 - first).min((len - i) as usize);
+            let head = records::head(&read(area, 0, HEAD)?, &r.heads[area as usize])?;
+            let (a, z) = (head[first].0, head[first + n - 1].0 + head[first + n - 1].1 as u64);
+            let b = read(area, a, (z - a) as usize)?;
+            for (k, h) in head[first..first + n].iter().enumerate() { out.extend(records::part(&b[(h.0 - a) as usize..][..h.1], &h.2, p + k as u16)?); }
+            i += n as u32;
+        }
+        Ok(out)
     }
 
     /// The query as a person typed it: when little is found, also in another layout, transliterated, with typos corrected.

@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
@@ -44,6 +44,8 @@ pub struct Asker {
     pub own: Option<Arc<Store>>,
     /// How long the copy took lately, in ms; on a slow line it is asked only for what nodes have not answered.
     pace: AtomicU32,
+    /// Who was silent lately, and how many times in a row: others are asked first.
+    silent: Mutex<HashMap<Id, u32>>,
     count: AtomicU32,
 }
 
@@ -115,7 +117,7 @@ pub fn cover(peers: &[(Arc<Peer>, Seg, Duration)], s: Seg, avoid: &HashSet<Id>) 
 }
 
 impl Asker {
-    pub fn new(net: Arc<Net>, whole: Option<Whole>) -> Asker { Asker { near_whole: None, net, whole, limit: Duration::from_secs(1), doubt: 5, own: None, pace: Default::default(), count: Default::default() } }
+    pub fn new(net: Arc<Net>, whole: Option<Whole>) -> Asker { Asker { near_whole: None, net, whole, limit: Duration::from_secs(1), doubt: 5, own: None, silent: Default::default(), pace: Default::default(), count: Default::default() } }
 
     pub async fn find(&self, q: &Query, limit: usize) -> Answer { self.watch(q, limit, None).await }
 
@@ -126,7 +128,8 @@ impl Asker {
         let mut a = Answer::default();
         if q.terms.is_empty() { return a; }
         let body = wire::query(q);
-        let peers: Vec<(Arc<Peer>, Seg, Duration)> = self.net.peers().into_iter().map(|p| { let (s, r) = (p.card().seg, p.rtt()); (p, s, r) }).filter(|x| x.1.len > 0).collect();
+        let silent = self.silent.lock().unwrap().clone();
+        let peers: Vec<(Arc<Peer>, Seg, Duration)> = self.net.peers().into_iter().map(|p| { let (s, r) = (p.card().seg, p.rtt() + Duration::from_millis(500) * silent.get(&p.id).map_or(0, |n| (*n).min(10))); (p, s, r) }).filter(|x| x.1.len > 0).collect();
         let mut run: JoinSet<Got> = JoinSet::new();
         let mut jobs: Vec<Option<Job>> = vec![];
         let mut seen: Vec<Seen> = vec![];
@@ -195,6 +198,7 @@ impl Asker {
             match got {
                 Some(Ok(Got::Node(i, r))) => {
                     let Some(j) = jobs[i].take() else { continue };
+                    if r.is_ok() { self.silent.lock().unwrap().remove(&j.peer.id); }
                     match r.ok().and_then(|r| Some((Seg::read(r.get("parts")?).ok()?, self.rows(&r, j.parts, &mut rows), r))) {
                         Some((parts, Some((n, last)), r)) => {
                             circle.mark(crate::serve::common(j.parts, parts));
@@ -236,7 +240,7 @@ impl Asker {
                 _ => {}
             }
             let now = Instant::now();
-            for j in jobs.iter_mut().flatten() { if !j.late && now >= j.since + j.wait { j.late = true; redo.push(j.parts); } }
+            for j in jobs.iter_mut().flatten() { if !j.late && now >= j.since + j.wait { j.late = true; redo.push(j.parts); let mut s = self.silent.lock().unwrap(); if s.len() > 5000 { s.clear(); } *s.entry(j.peer.id).or_default() += 1; } }
             if a.whole { if jobs.iter().flatten().all(|j| j.late) { break; } continue; }
             for s in redo {
                 for s in circle.open(s) {

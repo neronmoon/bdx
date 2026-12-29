@@ -10,6 +10,7 @@ const USAGE: &str = "bdx-index split OUTDIR PARTS LIST       cuts dumps (names o
 bdx-index train OUT DUMP...            makes the dictionary for deflate
 bdx-index build OUTDIR DUMP...         builds a segment
 bdx-index circle KEY OUT DIR...        circle.bin of these indexes, signed with the key in the file KEY (32 bytes, or hex); prints their paths
+bdx-index records OUTDIR DUMP...       writes the records by area, for new nodes; a dump must have whole areas; OUTDIR may go to circle too
 bdx-index find DIR QUERY...            searches it
 bdx-index queries N DUMP...            N queries made of the names in the dumps
 bdx-index time DIR QUERIES LIMIT       times them, each with nothing in the system's cache
@@ -23,6 +24,21 @@ fn main() -> Result<()> {
         Some("train") if a.len() > 2 => Ok(std::fs::write(&a[1], build::train(&build::load(&paths(&a[2..]))?)?)?),
         Some("build") if a.len() > 2 => make(&a[1], &paths(&a[2..])),
         Some("circle") if a.len() > 3 => circle(&a[1], &a[2], &paths(&a[3..])),
+        Some("records") if a.len() > 2 => {
+            let dir = Path::new(&a[1]);
+            std::fs::create_dir_all(dir)?;
+            // may be done dump by dump, and the files of the areas taken away meanwhile
+            let mut heads = std::fs::read(dir.join("heads")).unwrap_or_else(|_| vec![0; 256 * 32]);
+            for d in &a[2..] {
+                for (area, h) in bdx_index::records::write(&build::load(&paths(std::slice::from_ref(d)))?, dir)? {
+                    let at = &mut heads[area as usize * 32..][..32];
+                    if at.iter().any(|b| *b != 0) && *at != h { bail!("area {area} is in two dumps"); }
+                    at.copy_from_slice(&h);
+                }
+                std::fs::write(dir.join("heads"), &heads)?;
+            }
+            Ok(())
+        }
         Some("find") if a.len() > 2 => find(&a[1], &a[2..].join(" ")),
         Some("queries") if a.len() > 2 => queries(a[1].parse()?, &paths(&a[2..])),
         Some("time") if a.len() == 4 => time(&a[1], &a[2], a[3].parse()?),
@@ -253,8 +269,10 @@ fn circle(key: &str, out: &str, dirs: &[PathBuf]) -> Result<()> {
         Ok(k) => k,
         Err(_) => { let s = String::from_utf8(raw)?; (0..32).map(|i| Ok(u8::from_str_radix(s.trim().get(i * 2..i * 2 + 2).unwrap_or("?"), 16)?)).collect::<Result<Vec<u8>>>()?.try_into().expect("32 bytes") }
     };
+    let (rec, dirs): (Vec<&PathBuf>, Vec<&PathBuf>) = dirs.iter().partition(|d| d.join("heads").exists());
+    let records = match rec.first() { Some(d) => { let h = std::fs::read(d.join("heads"))?; if h.len() != 8192 || h.chunks(32).any(|h| h == [0; 32]) { bail!("areas are missing"); } let r = bdx_index::records::Records::new(h.chunks(32).map(|h| h.try_into().unwrap()).collect()); println!("{} {}", d.display(), r.path); Some(r) } None => None };
     let parts = dirs.iter().map(|d| bdx_index::circle::part(d)).collect::<Result<Vec<_>>>()?;
     for (d, p) in dirs.iter().zip(&parts) { println!("{} {}", d.display(), p.path); }
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64;
-    Ok(std::fs::write(out, bdx_index::circle::Circle::sign(parts, now, &ed25519_dalek::SigningKey::from_bytes(&seed)))?)
+    Ok(std::fs::write(out, bdx_index::circle::Circle::sign(parts, records, now, &ed25519_dalek::SigningKey::from_bytes(&seed)))?)
 }

@@ -41,6 +41,11 @@ impl Default for Rules {
 /// Bytes of one part until our own are there to measure.
 const PART_BYTES: u64 = 500_000;
 
+/// Records of these parts from a copy on a CDN.
+pub type Bulk = Arc<dyn Fn(u16, u32) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<bdx_index::build::Tor>>> + Send>> + Send + Sync>;
+/// With fewer holders a part is taken from the copy: newcomers must not all wait for one node.
+const HOLDERS: usize = 3;
+
 struct Known { card: Card, heard: Instant, failed: u32, tried: Option<Instant> }
 
 pub struct Keeper {
@@ -55,13 +60,16 @@ pub struct Keeper {
     pub fetched: AtomicU64,
     /// Records that differ from ours: someone has a wrong one.
     pub differ: Mutex<HashSet<Ih>>,
+    /// Set once, right after the start.
+    pub bulk: std::sync::OnceLock<Bulk>,
+    bulk_failed: Mutex<Option<Instant>>,
     stop: AtomicBool,
     born: Instant,
 }
 
 impl Keeper {
     pub fn start(net: Arc<Net>, store: Arc<Store>, rules: Rules, first: Vec<SocketAddr>) -> Arc<Keeper> {
-        let k = Arc::new(Keeper { net, store, rules, known: Default::default(), first: Mutex::new(first), raw: Default::default(), moved: Default::default(), fetched: Default::default(), differ: Default::default(), stop: Default::default(), born: Instant::now() });
+        let k = Arc::new(Keeper { net, store, rules, known: Default::default(), first: Mutex::new(first), raw: Default::default(), moved: Default::default(), fetched: Default::default(), differ: Default::default(), bulk: Default::default(), bulk_failed: Default::default(), stop: Default::default(), born: Instant::now() });
         k.net.set_seg(k.store.seg());
         let w = Arc::downgrade(&k);
         tokio::spawn(async move { loop {
@@ -176,6 +184,22 @@ impl Keeper {
         let seg = self.store.seg();
         if seg.len == 0 { return Ok(true); }
         let holders: Vec<Arc<Peer>> = self.net.peers().into_iter().filter(|p| { let s = p.card().seg; raw.map_or(common(seg, s).len > 0, |x| s.has(x)) }).collect();
+        if let (Some(x), Some(b)) = (raw, self.bulk.get()) {
+            if holders.len() < HOLDERS && self.bulk_failed.lock().unwrap().is_none_or(|t| t.elapsed() > self.rules.every * 10) {
+                let n = { let r = self.raw.lock().unwrap(); (0..64u32).take_while(|i| r.contains(&x.wrapping_add(*i as u16)) && seg.has(x.wrapping_add(*i as u16))).count() as u32 };
+                match b(x, n).await {
+                    Ok(v) => {
+                        let s = self.store.clone();
+                        let new = tokio::task::spawn_blocking(move || { let mut new = 0; for t in v { if s.has(&t.ih).is_none() && s.put(t)? == Put::New { new += 1; } if s.full() { s.compact(false)?; } } Ok::<_, anyhow::Error>(new) }).await??;
+                        self.fetched.fetch_add(new, Relaxed);
+                        let mut r = self.raw.lock().unwrap();
+                        for i in 0..n { r.remove(&x.wrapping_add(i as u16)); }
+                        return Ok(!r.is_empty());
+                    }
+                    Err(_) => *self.bulk_failed.lock().unwrap() = Some(Instant::now()),
+                }
+            }
+        }
         let Some(p) = holders.choose(&mut rand::thread_rng()).cloned() else { return Ok(false) };
         let theirs = p.card().seg;
         let what = match raw { Some(x) => { let l = theirs.len - x.wrapping_sub(theirs.from) as u32; common(Seg { from: x, len: l.min(1024) }, seg) } None => common(seg, theirs) };

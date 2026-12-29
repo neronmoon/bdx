@@ -101,13 +101,7 @@ pub enum Put { New, Same, /// another record of the same torrent is here already
 
 fn entry(b: &B) -> Vec<u8> { let e = b.encode(); [&(e.len() as u32).to_le_bytes()[..], &crc(&e).to_le_bytes(), &e].concat() }
 
-pub fn pack(t: &Tor) -> B { B::dict([("b", B::str(t.body())), ("ih", B::str(t.ih)), ("s", B::Int(t.np as i64)), ("t", B::Int(t.time as i64))]) }
-
-/// A record from a stranger or from the journal: checked in full.
-pub fn unpack(b: &B) -> Result<Tor> {
-    let n = |k: &str| b.get(k).and_then(|n| n.int()).unwrap_or(0).max(0);
-    Tor::new(b.get("ih").and_then(|i| i.bytes()).context("no ih")?.try_into()?, n("s").min(10_000_000) as u32, n("t") as u64, b.get("b").and_then(|b| b.bytes()).context("no body")?.to_vec())
-}
+pub use bdx_index::records::{pack, unpack};
 
 /// Several layers and fresh torrents as one source for the builder, the most popular first.
 struct Merge { layers: Vec<Arc<Layer>>, fresh: Vec<Arc<Fresh>>, order: Vec<(u32, Ih, u32, u32)> }

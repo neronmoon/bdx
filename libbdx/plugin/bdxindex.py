@@ -39,6 +39,15 @@ def words(s):
     return out
 
 
+_SEASON = re.compile("s[0-9][0-9]e[0-9]")
+
+
+def keys(ws):
+    """Words as they stand in the index."""
+    ws = {w[:WORD_MAX] for w in ws}
+    return ws | {w[:3] for w in ws if _SEASON.match(w)}
+
+
 def kind(path):
     return _KINDS.get(path.rpartition(".")[2].lower()) if "." in path else None
 
@@ -66,14 +75,14 @@ class Query:
     def matches(self, g):
         """Files of a group that answer. The words may stand in the torrent's name and in the path, a phrase in one of them."""
         seq = words(g["name"])
-        has = {w[:WORD_MAX] for w in seq}
+        has = keys(seq)
         if any(w in has for w in self.without): return []
         left = [t for t in self.terms if t not in has]
         if not left and not self.without and not self.phrases: return g["files"]
         out = []
         for f in g["files"]:
             fseq = words(f["path"])
-            fhas = {w[:WORD_MAX] for w in fseq}
+            fhas = keys(fseq)
             if (all(kind(f["path"]) == t[5:] if t.startswith("kind:") else str(f["size"]) == t[5:].lstrip("0") if t.startswith("size:") else t in fhas for t in left)
                     and not any(w in fhas for w in self.without)
                     and all(any(s[i:i + len(p)] == p for s in (seq, fseq) for i in range(len(s) - len(p) + 1)) for p in self.phrases)):
@@ -103,6 +112,8 @@ def group(b, i):
     peers = int(2 ** ((b[i] - 1) / 4) + 0.5) if b[i] else 0
     name, i = _str(b, i + 1)
     plen, i = _var(b, i)
+    whole, i = _var(b, i)
+    hours, i = _var(b, i)
     total, i = _var(b, i)
     no, i = _var(b, i)
     n, i = _var(b, i)
@@ -117,7 +128,7 @@ def group(b, i):
         if gap & 1: root = b[i:i + 32]; i += 32
         files.append({"no": no + (gap >> 1), "path": path.decode("utf-8", "replace"), "size": size, "root": root})
         no += (gap >> 1) + 1
-    return {"ih": ih, "tid": tid, "name": name.decode("utf-8", "replace"), "plen": plen, "total": total, "first": first, "peers": peers, "files": files}
+    return {"ih": ih, "tid": tid, "name": name.decode("utf-8", "replace"), "plen": plen, "size": whole, "time": hours * 3600, "total": total, "first": first, "peers": peers, "files": files}
 
 
 def split(f, at, n):

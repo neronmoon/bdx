@@ -10,7 +10,9 @@
 //!   seg.json   counts and numbers of pages
 //! Torrents are numbered from the most popular one, and groups follow them: the start of any list is what people want.
 pub mod banned;
+pub mod bencode;
 pub mod build;
+pub mod circle;
 pub mod codec;
 pub mod dump;
 pub mod search;

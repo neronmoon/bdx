@@ -16,7 +16,9 @@ const HINT_MIN: usize = 8;
 const PARTS: usize = 64;
 
 /// A torrent packed into one piece of memory: millions of small strings would take several times more.
-pub struct Tor { pub ih: [u8; 20], pub np: u32, body: Vec<u8> }
+pub struct Tor { pub ih: [u8; 20], pub np: u32, /// all files together
+    pub size: u64, /// when it was found, unix time
+    pub time: u64, body: Vec<u8> }
 
 pub struct FileRef<'a> { pub path: &'a [u8], pub size: u64, pub root: Option<&'a [u8]>, pub no: u32 }
 
@@ -41,6 +43,7 @@ impl Tor {
         put_var(&mut body, v["plen"].as_u64().unwrap_or(0));
         put_var(&mut body, files.len() as u64);
         let mut kept = 0;
+        let mut all = 0u64;
         for (i, f) in files.iter().enumerate() {
             let (path, size) = (f[0].as_str()?, f[1].as_u64().unwrap_or(0));
             // padding between files is no file
@@ -49,6 +52,7 @@ impl Tor {
             put_var(&mut body, i as u64);
             put_str(&mut body, cut(path, PATH_MAX).as_bytes());
             put_var(&mut body, size);
+            all = all.saturating_add(size);
             let root = f[2].as_str().filter(|r| r.len() == 64).and_then(unhex);
             body.push(root.is_some() as u8);
             body.extend_from_slice(&root.unwrap_or_default());
@@ -56,7 +60,7 @@ impl Tor {
         }
         if kept == 0 { return None; }
         body.shrink_to_fit();
-        Some(Tor { ih: unhex(v["ih"].as_str()?)?.try_into().ok()?, np: v["np"].as_u64().or(v["seeders"].as_u64()).unwrap_or(0) as u32, body })
+        Some(Tor { ih: unhex(v["ih"].as_str()?)?.try_into().ok()?, np: v["np"].as_u64().or(v["seeders"].as_u64()).unwrap_or(0) as u32, size: all, time: v["t"].as_u64().unwrap_or(0), body })
     }
 
     pub fn read(&self) -> (&[u8], u64, usize, Vec<FileRef<'_>>) {
@@ -108,6 +112,8 @@ fn put_group(t: &Tor, tid: u32, name: &[u8], plen: u64, total: usize, files: &[F
     o.push(peers_byte(t.np));
     put_str(&mut o, name);
     put_var(&mut o, plen);
+    put_var(&mut o, t.size);
+    put_var(&mut o, t.time / 3600);
     put_var(&mut o, total as u64);
     put_var(&mut o, files[0].no as u64);
     put_var(&mut o, files.len() as u64);
@@ -130,7 +136,11 @@ fn put_group(t: &Tor, tid: u32, name: &[u8], plen: u64, total: usize, files: &[F
 fn group_words(name: &[u8], files: &[FileRef], out: &mut std::collections::HashSet<String>) {
     out.clear();
     let mut add = |s: &[u8]| {
-        for w in text::words(&String::from_utf8_lossy(s)) { let k = text::key(&w); if !out.contains(k) { out.insert(k.to_string()); } }
+        for w in text::words(&String::from_utf8_lossy(s)) {
+            let k = text::key(&w);
+            if let Some(s) = text::season(k) { if !out.contains(s) { out.insert(s.to_string()); } }
+            if !out.contains(k) { out.insert(k.to_string()); }
+        }
     };
     add(name);
     let mut dir: &[u8] = b"";
@@ -276,7 +286,7 @@ pub trait Source {
     fn load(&self, range: std::ops::Range<usize>) -> Result<std::borrow::Cow<'_, [Tor]>>;
 }
 
-impl Clone for Tor { fn clone(&self) -> Tor { Tor { ih: self.ih, np: self.np, body: self.body.clone() } } }
+impl Clone for Tor { fn clone(&self) -> Tor { Tor { ih: self.ih, np: self.np, size: self.size, time: self.time, body: self.body.clone() } } }
 
 impl Source for Vec<Tor> {
     fn len(&self) -> usize { self[..].len() }

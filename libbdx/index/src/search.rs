@@ -33,15 +33,19 @@ pub trait Files: Sync {
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct Meta { pub torrents: u32, pub groups: u64, pub files: u64, pub sectors: u32, pub term_pages: u32, pub hint_pages: u32 }
+pub struct Meta { pub dict: u32, pub torrents: u32, pub groups: u64, pub files: u64, pub sectors: u32, pub term_pages: u32, pub hint_pages: u32 }
 
 impl Meta {
     pub fn parse(s: &str) -> Result<Meta> {
         let v: serde_json::Value = serde_json::from_str(s)?;
-        if v["v"] != 1 || v["rules"] != text::RULES { bail!("an index of another version"); }
-        if v["dict"] != dict_id() { bail!("an index with another dictionary"); }
-        let n = |k: &str| v[k].as_u64().with_context(|| format!("no {k}"));
-        Ok(Meta { torrents: n("torrents")? as u32, groups: n("groups")?, files: n("files")?, sectors: n("sectors")? as u32, term_pages: n("term_pages")? as u32, hint_pages: n("hint_pages")? as u32 })
+        Meta::new(|k| v[k].as_u64())
+    }
+
+    pub fn new(get: impl Fn(&str) -> Option<u64>) -> Result<Meta> {
+        let n = |k: &str| get(k).with_context(|| format!("no {k}"));
+        if n("v")? != 1 || n("rules")? != text::RULES as u64 { bail!("an index of another version"); }
+        if n("dict")? != dict_id() as u64 { bail!("an index with another dictionary"); }
+        Ok(Meta { dict: dict_id(), torrents: n("torrents")? as u32, groups: n("groups")?, files: n("files")?, sectors: n("sectors")? as u32, term_pages: n("term_pages")? as u32, hint_pages: n("hint_pages")? as u32 })
     }
 }
 
@@ -103,7 +107,7 @@ pub struct FileRec { pub no: u32, pub path: String, pub size: u64, pub root: Opt
 
 /// Up to 64 files of a torrent.
 #[derive(Clone, Debug)]
-pub struct Group { pub ih: [u8; 20], pub tid: u32, pub name: String, pub plen: u64, pub total: u32, pub first: u32, pub peers: u32, pub files: Vec<FileRec> }
+pub struct Group { pub ih: [u8; 20], pub tid: u32, pub name: String, pub plen: u64, pub size: u64, pub time: u64, pub total: u32, pub first: u32, pub peers: u32, pub files: Vec<FileRec> }
 
 fn group(b: &[u8]) -> Result<Group> {
     let mut c = Cur(b);
@@ -112,7 +116,7 @@ fn group(b: &[u8]) -> Result<Group> {
     let tid = c.var()? as u32;
     let peers = peers_of(c.u8()?);
     let name = String::from_utf8_lossy(c.str()?).into_owned();
-    let (plen, total, first, n) = (c.var()?, c.var()? as u32, c.var()? as u32, c.var()?);
+    let (plen, size, time, total, first, n) = (c.var()?, c.var()?, c.var()?.saturating_mul(3600), c.var()? as u32, c.var()? as u32, c.var()?);
     let mut files = vec![];
     let (mut prev, mut no): (Vec<u8>, u32) = (vec![], first);
     for _ in 0..n {
@@ -120,14 +124,14 @@ fn group(b: &[u8]) -> Result<Group> {
         if same > prev.len() { bail!("a broken path"); }
         prev.truncate(same);
         prev.extend_from_slice(c.str()?);
-        let size = c.var()?;
+        let len = c.var()?;
         let gap = c.var()?;
         no = no.wrapping_add((gap >> 1) as u32);
         let root = if gap & 1 == 1 { Some(c.take(32)?.try_into()?) } else { None };
-        files.push(FileRec { no, path: String::from_utf8_lossy(&prev).into_owned(), size, root });
+        files.push(FileRec { no, path: String::from_utf8_lossy(&prev).into_owned(), size: len, root });
         no = no.wrapping_add(1);
     }
-    Ok(Group { ih, tid, name, plen, total, first, peers, files })
+    Ok(Group { ih, tid, name, plen, size, time, total, first, peers, files })
 }
 
 /// All groups of a sector.
@@ -175,7 +179,7 @@ struct Has { words: std::collections::HashSet<String>, seq: Vec<String> }
 impl Has {
     fn new(s: &str) -> Has {
         let seq = text::words(s);
-        Has { words: seq.iter().map(|w| text::key(w).to_string()).collect(), seq }
+        Has { words: seq.iter().map(|w| text::key(w)).flat_map(|w| [Some(w), text::season(w)]).flatten().map(|w| w.to_string()).collect(), seq }
     }
 }
 
@@ -198,7 +202,9 @@ impl Query {
 /// A torrent that answers a query.
 #[derive(Clone, Debug)]
 pub struct Hit {
-    pub ih: [u8; 20], pub tid: u32, pub name: String, pub plen: u64, pub total: u32,
+    pub ih: [u8; 20], pub tid: u32, pub name: String, pub plen: u64, /// all files together
+    pub size: u64, /// when it was found, unix time
+    pub time: u64, pub total: u32,
     /// When the index was made; live.bin may know better.
     pub peers: u32,
     /// Files that answer, in the torrent's order: those of the first groups that do.
@@ -411,7 +417,7 @@ impl<'a> Search<'a> {
                         last = Some((g.tid, (g.first as usize + g.files.len()) < g.total as usize));
                         let m = q.matches(g);
                         if m.is_empty() { continue; }
-                        let h = hits.entry(g.tid).or_insert_with(|| Hit { ih: g.ih, tid: g.tid, name: g.name.clone(), plen: g.plen, total: g.total, peers: g.peers, files: vec![] });
+                        let h = hits.entry(g.tid).or_insert_with(|| Hit { ih: g.ih, tid: g.tid, name: g.name.clone(), plen: g.plen, size: g.size, time: g.time, total: g.total, peers: g.peers, files: vec![] });
                         h.files.extend(m.into_iter().map(|i| g.files[i].clone()));
                     }
                 }

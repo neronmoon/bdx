@@ -13,7 +13,7 @@ for line in open(sys.argv[2], encoding="utf-8"):
     ms.append((time.perf_counter() - t) * 1000)
     slow.append((ms[-1], q, ix.rounds, ix.reads))
     n += 1
-    same = [[h["ih"].hex(), h["name"], h["peers"], [[f["no"], f["path"], f["size"]] for f in h["files"]]] for h in got] == hits and m == more
+    same = [[h["ih"].hex(), h["name"], h["peers"], h["size"], h["time"], [[f["no"], f["path"], f["size"]] for f in h["files"]]] for h in got] == hits and m == more
     if not same or (ix.rounds, ix.reads) != (rounds, reads):
         bad += not same
         if bad < 6: print("DIFFERS" if not same else "other reads", repr(q), len(got), len(hits), m, more, (ix.rounds, ix.reads), (rounds, reads))

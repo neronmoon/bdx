@@ -1,0 +1,165 @@
+//! A copy of the index on a CDN. A query is a few rounds of small reads at once, over a few HTTP/2 connections;
+//! a read that hangs is asked again over another one.
+use anyhow::{bail, Context, Result};
+use bdx_index::circle::Circle;
+use bdx_index::search::{split, Files, Found, Hit, Query, Search, F};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const CONNS: usize = 4;
+const TRIES: usize = 4;
+const LIMIT: Duration = Duration::from_secs(20);
+
+type Key = (String, u64, usize);
+
+/// Pieces that were read lately: queries share words, and the same query comes again.
+#[derive(Default)]
+struct Lately { map: HashMap<Key, Arc<Vec<u8>>>, order: VecDeque<Key>, bytes: usize }
+
+const KEEP: usize = 64 << 20;
+
+struct Net { conns: Vec<reqwest::Client>, next: AtomicUsize, /// usual time of a read, ms
+    usual: AtomicU64, lately: Mutex<Lately>, pub reads: AtomicU64, pub again: AtomicU64, pub bytes: AtomicU64 }
+
+pub struct Cdn { rt: tokio::runtime::Runtime, net: Arc<Net>, base: String, pub circle: Circle }
+
+impl Net {
+    async fn once(self: Arc<Net>, conn: usize, url: String, range: Option<(u64, usize)>) -> Result<Vec<u8>> {
+        let mut q = self.conns[conn % CONNS].get(&url);
+        if let Some((at, n)) = range { q = q.header("Range", format!("bytes={}-{}", at, at + n as u64 - 1)); }
+        let t = Instant::now();
+        let r = q.send().await?;
+        let want = if range.is_some() { 206 } else { 200 };
+        if r.status().as_u16() != want { bail!("{url}: HTTP {}", r.status()); }
+        let b = r.bytes().await?;
+        if range.is_some_and(|x| x.1 != b.len()) { bail!("{url}: a short read"); }
+        let (ms, u) = (t.elapsed().as_millis() as u64 + 1, self.usual.load(Relaxed));
+        self.usual.store(if u == 0 { ms } else { (7 * u + ms).div_ceil(8) }, Relaxed);
+        Ok(b.to_vec())
+    }
+
+    async fn read(self: Arc<Net>, url: String, range: Option<(u64, usize)>) -> Result<Vec<u8>> {
+        let at = self.next.fetch_add(1, Relaxed);
+        let mut run = tokio::task::JoinSet::new();
+        let (mut n, mut err) = (0, anyhow::anyhow!("no answer"));
+        loop {
+            if n < TRIES { run.spawn(self.clone().once(at + n, url.clone(), range)); n += 1; if n > 1 { self.again.fetch_add(1, Relaxed); } }
+            else if run.is_empty() { return Err(err); }
+            // the size counts too: a slow line is no reason to ask twice
+            let usual = self.usual.load(Relaxed);
+            let wait = if n == TRIES { LIMIT } else { Duration::from_millis(((3 * usual).clamp(250, 3000) + range.map_or(1000, |r| r.1 as u64 / 500)) << (n - 1)) };
+            match tokio::time::timeout(wait, run.join_next()).await {
+                Ok(Some(Ok(Ok(b)))) => { self.reads.fetch_add(1, Relaxed); self.bytes.fetch_add(b.len() as u64, Relaxed); return Ok(b); }
+                Ok(Some(Ok(Err(e)))) => err = e,
+                Ok(_) => {}
+                Err(_) if n == TRIES => return Err(err),
+                Err(_) => {}
+            }
+        }
+    }
+}
+
+struct Part<'a> { cdn: &'a Cdn, path: String }
+
+impl Files for Part<'_> {
+    fn read(&self, what: &[(F, u64, usize)]) -> Result<Vec<Vec<u8>>> {
+        let parts: Vec<Vec<(String, u64, usize)>> = what.iter().map(|&(f, at, n)| split(f, at, n)).collect();
+        let net = &self.cdn.net;
+        self.cdn.rt.block_on(async {
+            let mut jobs = vec![];
+            for p in &parts {
+                for (name, at, n) in p {
+                    let key = (format!("{}/{}/{}", self.cdn.base, self.path, name), *at, *n);
+                    let had = net.lately.lock().unwrap().map.get(&key).cloned();
+                    let net = net.clone();
+                    jobs.push(match had { Some(b) => Err(b), None => Ok(tokio::spawn(async move {
+                        let b = Arc::new(net.clone().read(key.0.clone(), Some((key.1, key.2))).await?);
+                        let mut l = net.lately.lock().unwrap();
+                        l.bytes += b.len();
+                        l.order.push_back(key.clone());
+                        l.map.insert(key, b.clone());
+                        while l.bytes > KEEP { let Some(k) = l.order.pop_front() else { break }; if let Some(b) = l.map.remove(&k) { l.bytes -= b.len(); } }
+                        Ok::<_, anyhow::Error>(b)
+                    })) });
+                }
+            }
+            let mut jobs = jobs.into_iter();
+            let mut out = vec![];
+            for p in &parts {
+                let mut b = vec![];
+                for _ in p { b.extend_from_slice(&match jobs.next().unwrap() { Err(b) => b, Ok(j) => j.await?? }); }
+                out.push(b);
+            }
+            Ok(out)
+        })
+    }
+}
+
+impl Cdn {
+    /// base: the address of the folder with circle.bin; key: who must have signed it, None: anyone.
+    pub fn open(base: &str, key: Option<[u8; 32]>) -> Result<Cdn> {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("bdx-cdn").enable_all().build()?;
+        let conns = (0..CONNS).map(|_| reqwest::Client::builder().user_agent("bdx").connect_timeout(Duration::from_secs(5))
+            .http2_initial_stream_window_size(4 << 20).http2_initial_connection_window_size(32 << 20)
+            .http2_keep_alive_interval(Duration::from_secs(10)).http2_keep_alive_timeout(Duration::from_secs(5))
+            .pool_idle_timeout(Duration::from_secs(300)).build()).collect::<Result<_, _>>()?;
+        let net = Arc::new(Net { conns, next: Default::default(), usual: Default::default(), lately: Default::default(), reads: Default::default(), again: Default::default(), bytes: Default::default() });
+        let base = base.trim_end_matches('/').to_string();
+        // every connection reads it: the first query finds them open
+        let raw = rt.block_on(async {
+            let mut run = tokio::task::JoinSet::new();
+            for i in 0..CONNS { run.spawn(net.clone().once(i, format!("{base}/circle.bin"), None)); }
+            let mut err = None;
+            while let Some(r) = run.join_next().await { match r? { Ok(b) => { run.detach_all(); return Ok(b); } Err(e) => err = Some(e) } }
+            Err(err.unwrap())
+        })?;
+        let circle = Circle::read(&raw)?;
+        if key.is_some_and(|k| k != circle.key) { bail!("a copy signed by another key"); }
+        Ok(Cdn { rt, net, base, circle })
+    }
+
+    /// Reads done, asked again, bytes.
+    pub fn counts(&self) -> (u64, u64, u64) { (self.net.reads.load(Relaxed), self.net.again.load(Relaxed), self.net.bytes.load(Relaxed)) }
+
+    pub fn find(&self, q: &Query, limit: usize) -> Result<Found> {
+        let one = |p: &bdx_index::circle::Part| Search::new(&Part { cdn: self, path: p.path.clone() }, &p.meta).find(q, limit);
+        let got: Vec<Found> = std::thread::scope(|s| {
+            let jobs: Vec<_> = self.circle.parts.iter().map(|p| s.spawn(|| one(p))).collect();
+            jobs.into_iter().map(|j| j.join().ok().context("a search failed")?).collect::<Result<_>>()
+        })?;
+        Ok(merge(got, limit))
+    }
+
+    /// What mistyped words may stand for, from the largest part.
+    pub fn hints(&self, words: &[&str]) -> Result<Vec<Vec<(String, u32)>>> {
+        let Some(p) = self.circle.parts.iter().max_by_key(|p| p.meta.torrents) else { return Ok(vec![vec![]; words.len()]) };
+        Search::new(&Part { cdn: self, path: p.path.clone() }, &p.meta).hints(words)
+    }
+}
+
+/// Answers of several indexes as one: by popularity, each torrent once.
+pub fn merge(all: Vec<Found>, limit: usize) -> Found {
+    let mut o = Found::default();
+    let mut at: HashMap<[u8; 20], usize> = HashMap::new();
+    let mut hits: Vec<Hit> = vec![];
+    for (i, f) in all.into_iter().enumerate() {
+        o.more |= f.more;
+        o.rounds = o.rounds.max(f.rounds);
+        o.reads += f.reads;
+        o.bytes += f.bytes;
+        if i == 0 { o.missing = f.missing } else { o.missing.retain(|m| f.missing.contains(m)); }
+        for h in f.hits {
+            match at.get(&h.ih) {
+                Some(&k) => hits[k].peers = hits[k].peers.max(h.peers),
+                None => { at.insert(h.ih, hits.len()); hits.push(h); }
+            }
+        }
+    }
+    hits.sort_by_key(|h| (std::cmp::Reverse(h.peers), h.ih));
+    o.more |= hits.len() > limit;
+    hits.truncate(limit);
+    o.hits = hits;
+    o
+}

@@ -145,6 +145,12 @@ pub fn key(w: &str) -> &str {
     match w.char_indices().nth(WORD_MAX) { Some((i, _)) => &w[..i], None => w }
 }
 
+/// s01 of s01e02: a season is found by its number too.
+pub fn season(w: &str) -> Option<&str> {
+    let b = w.as_bytes();
+    (b.len() >= 5 && b[0] == b's' && b[3] == b'e' && [1, 2, 4].iter().all(|&i| b[i].is_ascii_digit())).then(|| &w[..3])
+}
+
 /// What a file is by the ending of its name; None for files that say nothing (nfo, sfv).
 pub fn kind(path: &str) -> Option<&'static str> {
     let e = path.rsplit_once('.')?.1;

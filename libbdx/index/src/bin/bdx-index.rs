@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 const USAGE: &str = "bdx-index split OUTDIR PARTS LIST       cuts dumps (names or addresses in the file LIST) into parts by infohash
 bdx-index train OUT DUMP...            makes the dictionary for deflate
 bdx-index build OUTDIR DUMP...         builds a segment
+bdx-index circle KEY OUT DIR...        circle.bin of these indexes, signed with the key in the file KEY (32 bytes, or hex); prints their paths
 bdx-index find DIR QUERY...            searches it
 bdx-index queries N DUMP...            N queries made of the names in the dumps
 bdx-index time DIR QUERIES LIMIT       times them, each with nothing in the system's cache
@@ -21,6 +22,7 @@ fn main() -> Result<()> {
         Some("split") if a.len() == 4 => split(&a[1], a[2].parse()?, &a[3]),
         Some("train") if a.len() > 2 => Ok(std::fs::write(&a[1], build::train(&build::load(&paths(&a[2..]))?)?)?),
         Some("build") if a.len() > 2 => make(&a[1], &paths(&a[2..])),
+        Some("circle") if a.len() > 3 => circle(&a[1], &a[2], &paths(&a[3..])),
         Some("find") if a.len() > 2 => find(&a[1], &a[2..].join(" ")),
         Some("queries") if a.len() > 2 => queries(a[1].parse()?, &paths(&a[2..])),
         Some("time") if a.len() == 4 => time(&a[1], &a[2], a[3].parse()?),
@@ -102,7 +104,7 @@ fn check(dir: &str, queries: &str, dumps: &[PathBuf]) -> Result<()> {
         let mut got = vec![];
         while at < all.len() && all[at].tid as usize == tid {
             let g = &all[at];
-            if g.ih != t.ih || g.name.as_bytes() != name || g.plen != plen || g.total as usize != total { bail!("torrent {tid} differs"); }
+            if g.ih != t.ih || g.name.as_bytes() != name || g.plen != plen || g.size != t.size || g.total as usize != total { bail!("torrent {tid} differs"); }
             got.extend(g.files.iter());
             at += 1;
         }
@@ -115,7 +117,7 @@ fn check(dir: &str, queries: &str, dumps: &[PathBuf]) -> Result<()> {
     let (mut times, mut bad, mut some, mut kb, mut rounds) = (vec![], 0, 0, vec![], vec![]);
     // words of every group, made from records only: a scan of all names for each query would take hours
     let has: Vec<Vec<u32>> = all.par_iter().map(|g| {
-        let mut v: Vec<u32> = std::iter::once(&g.name).chain(g.files.iter().map(|f| &f.path)).flat_map(|s| text::words(s)).map(|w| codec::crc(text::key(&w).as_bytes())).collect();
+        let mut v: Vec<u32> = std::iter::once(&g.name).chain(g.files.iter().map(|f| &f.path)).flat_map(|s| text::words(s)).flat_map(|w| { let k = text::key(&w); [Some(codec::crc(k.as_bytes())), text::season(k).map(|s| codec::crc(s.as_bytes()))] }).flatten().collect();
         v.sort_unstable();
         v.dedup();
         v
@@ -228,8 +230,20 @@ fn answers(dir: &str, queries: &str) -> Result<()> {
     let (d, m) = Disk::open(Path::new(dir))?;
     for q in read_queries(queries)? {
         let f = Search::new(&d, &m).find(&Query::parse(&q), 100)?;
-        let hits: Vec<_> = f.hits.iter().map(|h| serde_json::json!([hex(&h.ih), h.name, h.peers, h.files.iter().map(|f| (f.no, &f.path, f.size)).collect::<Vec<_>>()])).collect();
+        let hits: Vec<_> = f.hits.iter().map(|h| serde_json::json!([hex(&h.ih), h.name, h.peers, h.size, h.time, h.files.iter().map(|f| (f.no, &f.path, f.size)).collect::<Vec<_>>()])).collect();
         println!("{}", serde_json::json!([q, f.more, f.rounds, f.reads, hits]));
     }
     Ok(())
+}
+
+fn circle(key: &str, out: &str, dirs: &[PathBuf]) -> Result<()> {
+    let raw = std::fs::read(key)?;
+    let seed: [u8; 32] = match <[u8; 32]>::try_from(&raw[..]) {
+        Ok(k) => k,
+        Err(_) => { let s = String::from_utf8(raw)?; (0..32).map(|i| Ok(u8::from_str_radix(s.trim().get(i * 2..i * 2 + 2).unwrap_or("?"), 16)?)).collect::<Result<Vec<u8>>>()?.try_into().expect("32 bytes") }
+    };
+    let parts = dirs.iter().map(|d| bdx_index::circle::part(d)).collect::<Result<Vec<_>>>()?;
+    for (d, p) in dirs.iter().zip(&parts) { println!("{} {}", d.display(), p.path); }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64;
+    Ok(std::fs::write(out, bdx_index::circle::Circle::sign(parts, now, &ed25519_dalek::SigningKey::from_bytes(&seed)))?)
 }

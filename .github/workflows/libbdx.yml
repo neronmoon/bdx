@@ -1,0 +1,22 @@
+name: libbdx
+on:
+  push:
+    paths: ["libbdx/**", ".github/workflows/libbdx.yml"]
+  pull_request:
+    paths: ["libbdx/**", ".github/workflows/libbdx.yml"]
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: libbdx
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build --release --locked
+      - run: cargo test --release --locked

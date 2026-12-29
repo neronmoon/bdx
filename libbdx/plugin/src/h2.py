@@ -26,6 +26,7 @@ class Conn:
         ctx.set_alpn_protocols(["h2"])
         self.s = ctx.wrap_socket(s, server_hostname=host)
         if self.s.selected_alpn_protocol() != "h2": self.s.close(); raise OSError("no HTTP/2")
+        self.most, self.wait = 100, []  # answers a server gives at once: more, and it hangs up
         self.host, self.next, self.open, self.lock, self.alive, self.why = host.encode(), 1, {}, threading.Lock(), True, None
         self.s.setblocking(False)
         # one thread does all the reading and writing: OpenSSL does not allow both at once. The pair of sockets wakes it up
@@ -41,18 +42,22 @@ class Conn:
 
     def ask(self, items):
         """items: (path, range or None, function called with (status, body) or None when the connection breaks)"""
-        out = []
         with self.lock:
             if not self.alive: raise OSError("closed")
-            for path, rng, done in items:
-                # first "the table is 0 bytes long": a server that makes it smaller wants to hear that before anything else
-                h = b"\x20\x82\x87" + _lit(4, path.encode()) + _lit(1, self.host) + _lit(58, b"bdx")
-                if rng: h += _lit(50, b"bytes=%d-%d" % (rng[0], rng[0] + rng[1] - 1))
-                self.open[self.next] = [0, [], done]
-                out.append(self._frame(1, 5, self.next, h))
-                self.next += 2
-            self.out += b"".join(out)
+            self.wait += items
+            self._start()
         self.wake.send(b"x")
+
+    def _start(self):
+        """Sends as many of the waiting requests as the server takes; the lock is held."""
+        now, self.wait = self.wait[:max(self.most - len(self.open), 0)], self.wait[max(self.most - len(self.open), 0):]
+        for path, rng, done in now:
+            # first "the table is 0 bytes long": a server that makes it smaller wants to hear that before anything else
+            h = b"\x20\x82\x87" + _lit(4, path.encode()) + _lit(1, self.host) + _lit(58, b"bdx")
+            if rng: h += _lit(50, b"bytes=%d-%d" % (rng[0], rng[0] + rng[1] - 1))
+            self.open[self.next] = [0, [], done]
+            self.out += self._frame(1, 5, self.next, h)
+            self.next += 2
 
     def _exact(self, n):
         while len(self.buf) < n: self._io()
@@ -97,15 +102,18 @@ class Conn:
                     while body and body[0] & 0xe0 == 0x20: body = body[1:] if body[0] & 31 < 31 else body[2 + next(i for i, x in enumerate(body[1:]) if x < 128):]
                     st[0] = {0x88: 200, 0x89: 204, 0x8a: 206, 0x8b: 304, 0x8c: 400, 0x8d: 404, 0x8e: 500}.get(body[0] if body else 0, 599)
                 elif kind == 3 and st: st[0], flags = 0, 1
-                elif kind == 4 and not flags & 1: self._send(self._frame(4, 1, 0, b""))
+                elif kind == 4 and not flags & 1:
+                    for i in range(0, n - 5, 6):
+                        if body[i:i + 2] == b"\0\3": self.most = max(1, min(int.from_bytes(body[i + 2:i + 6], "big"), 100))
+                    self._send(self._frame(4, 1, 0, b""))
                 elif kind == 6 and not flags & 1: self._send(self._frame(6, 1, 0, body))
                 elif kind == 7: raise OSError(f"the server closes: code {int.from_bytes(body[4:8], 'big')} {body[8:80]!r}")
                 if kind in (0, 1, 3) and flags & 1 and st:
-                    self.open.pop(stream, None)
+                    with self.lock: self.open.pop(stream, None); self._start()
                     st[2]((st[0], b"".join(st[1])))
         except Exception as e:
             self.why = e
-        with self.lock: self.alive, left, self.open = False, list(self.open.values()), {}
+        with self.lock: self.alive, left, self.open = False, list(self.open.values()) + [[0, [], w[2]] for w in self.wait], {}
         for s in (self.s, self.wake, self.woken):
             try: s.close()
             except OSError: pass

@@ -244,8 +244,8 @@ class Index:
         n = raw[0] | raw[1] << 8
         return [raw[2 + 2 * i] | raw[3 + 2 * i] << 8 for i in range(n)], raw
 
-    def find(self, q, limit=100, budget=500):
-        """(torrents that answer, the most popular first; whether there may be more)"""
+    def find(self, q, limit=100, budget=500, tell=None):
+        """(torrents that answer, the most popular first; whether there may be more); tell is called with each as soon as it is known"""
         if isinstance(q, str): q = Query(q)
         self.rounds = self.reads = self.bytes = 0
         if not q.terms: return [], False
@@ -267,7 +267,7 @@ class Index:
                     a, z = l.span(k)
                     if t + z > len(b): break
                     l.got[k] = b[t + a:t + z]
-        hits, lo, step, extra, spent = {}, 0, 1, 8, False
+        hits, lo, step, extra, spent, told = {}, 0, 1, 8, False, set()
         while True:
             long = [l for l in sets[0] if l.whole is None]
             hi = LAST
@@ -299,6 +299,7 @@ class Index:
             while left:
                 if self.reads >= budget: spent = True; break
                 n = max(limit - len(hits), 0) + extra
+                if tell and not hits: n = min(n, 64)
                 extra = min(extra * 2, 512)
                 now, left = left[:n], left[n:]
                 secs = sorted({g // SLOTS for g in now})
@@ -311,6 +312,10 @@ class Index:
                     if m:
                         h = hits.setdefault(g["tid"], {**g, "files": []})
                         h["files"] += m
+                if tell:
+                    # the last one may go on in the next records
+                    for t in sorted(hits)[:limit]:
+                        if t not in told and t != last["tid"]: told.add(t); tell(hits[t])
                 if len(hits) > limit: break
                 # a torrent of thousands of files that all answer: go to the one after it
                 if (left and last["first"] + len(last["files"]) < last["total"] and last["tid"] + 1 < self.meta["torrents"]
@@ -321,7 +326,9 @@ class Index:
             lo, step = hi + 1, min(step * 4, 64)
         more = len(hits) > limit or spent
         out = [hits[t] for t in sorted(hits)][:limit]
-        for h in out: h["files"] = h["files"][:64]
+        for h in out:
+            h["files"] = h["files"][:64]
+            if tell and h["tid"] not in told: tell(h)
         return out, more
 
 

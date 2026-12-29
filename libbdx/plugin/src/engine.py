@@ -1,5 +1,5 @@
 """The plugin itself."""
-import sys, tempfile
+import sys, tempfile, threading
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import quote, unquote
 
@@ -47,10 +47,15 @@ class Copy:
         cache = {}
         self.parts = [Index(Cdn(self.http, p[b"path"].decode(), cache), {k.decode(): v for k, v in p[b"meta"].items()}, DICT) for p in c[b"parts"]]
 
-    def find(self, q, limit=100):
-        """Torrents by popularity; whether there may be more."""
+    def find(self, q, limit=100, tell=None):
+        """Torrents by popularity; whether there may be more. tell gets each as it comes, once."""
         q = Query(q) if isinstance(q, str) else q
-        with ThreadPoolExecutor(len(self.parts)) as ex: got = list(ex.map(lambda p: p.find(q, limit, 600), self.parts))
+        lock, told = threading.Lock(), set()
+
+        def once(h):
+            with lock:
+                if h["ih"] not in told: told.add(h["ih"]); tell(h)
+        with ThreadPoolExecutor(len(self.parts)) as ex: got = list(ex.map(lambda p: p.find(q, limit, 600, tell and once), self.parts))
         hits = {}
         for h in (h for g in got for h in g[0]):
             if h["ih"] not in hits or hits[h["ih"]]["peers"] < h["peers"]: hits[h["ih"]] = h
@@ -75,14 +80,16 @@ class bdx:
         what = unquote(what.replace("+", " "))
         kind = self.supported_categories.get(cat, "")
         q = Query(what + (f" kind:{kind}" if kind else ""))
-        last = None
-        for base in COPIES:
-            try: hits, _ = Copy(base).find(q, 200); break
-            except (OSError, ValueError) as e: last = e
-        else:
-            print(f"bdx: {last}", file=sys.stderr)
-            return
-        for h in hits:
+        last, shown = None, set()
+
+        def show(h):
+            if h["ih"] in shown: return
+            shown.add(h["ih"])
             name, size = title(q, h)
             prettyPrinter({"link": f"magnet:?xt=urn:btih:{h['ih'].hex()}&dn={quote(h['name'])}", "name": name.replace("|", " "), "size": f"{size} B",
                            "seeds": h["peers"], "leech": -1, "engine_url": self.url, "desc_link": "", "pub_date": h["time"] or -1})
+            sys.stdout.flush()
+        for base in COPIES:
+            try: return Copy(base).find(q, 200, show) and None
+            except (OSError, ValueError) as e: last = e
+        print(f"bdx: {last}", file=sys.stderr)

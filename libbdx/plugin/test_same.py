@@ -9,7 +9,7 @@ bad, n, ms, slow = 0, 0, [], []
 for line in open(sys.argv[2], encoding="utf-8"):
     q, more, rounds, reads, hits = json.loads(line)
     t = time.perf_counter()
-    got, m = ix.find(q)
+    got, m = ix.find(q, budget=1 << 30)
     ms.append((time.perf_counter() - t) * 1000)
     slow.append((ms[-1], q, ix.rounds, ix.reads))
     n += 1

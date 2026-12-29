@@ -87,4 +87,4 @@ bdx-crawler --duration 86400 --pps 600 --dial-rate 80 --meta-conc 150 --out ih.b
 - Byte ranges read over HTTP inside data files are not hashed (over BitTorrent they are).
 - Not tested yet: finding an index seeder through the DHT alone. In the checks the seeder's address was given in the feed
   (`"peers"`), because it ran behind the same home NAT as the client. Seeders need a port reachable from outside.
-- The client only downloads; the index needs seeders (`dist/seed.py` or any BitTorrent client).
+- The client uploads only while it downloads; the index needs seeders (`dist/seed.py` or any BitTorrent client).

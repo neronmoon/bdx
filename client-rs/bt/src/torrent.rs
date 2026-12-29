@@ -22,6 +22,8 @@ pub fn set_ahead(bytes: u64) { AHEAD.store(bytes, Ordering::Relaxed); }
 /// blocks after a reader position that may be requested again from another peer when late
 const URGENT: u64 = 1 << 20;
 const MAX_CONNS: usize = 120;
+/// peers remembered between runs, per torrent
+const GOOD_PEERS: usize = 20;
 /// A torrent whose metadata nobody asked for this long is not searched for any more.
 const UNUSED: Duration = Duration::from_secs(120);
 /// The same for one joined only for its file list, and the connections that is worth.
@@ -219,7 +221,11 @@ struct PeerRec { fails: u32, next_try: Option<Instant>, connected: bool, dialing
                  hp_n: u8, hp_t: Option<Instant>,
                  knock_t: Option<Instant>, knocked_back: bool,
                  /// was connected at least once; the last failure (diagnostics)
-                 ever: bool, why: Option<peer::Fail> }
+                 ever: bool, why: Option<peer::Fail>,
+                 /// gave data that passed the hash check in an earlier run: dialed before the others
+                 proven: bool,
+                 /// told by PEX before we dialed it: whether with the "reachable" flag
+                 pex: Option<bool> }
 
 impl PeerRec {
     /// Worth asking (another) relay for an introduction.
@@ -287,6 +293,8 @@ pub struct St {
     /// pieces received in full at least once (verified or not): their bytes are on disk and playable
     received: HashSet<u32>,
     pub banned: HashSet<SocketAddr>,
+    /// peers we dialed whose data passed the hash check, the latest last (kept on the disk for the next run)
+    good: Vec<(SocketAddr, bool)>,
     /// for each peer learned by PEX, the connections that told us about it (holepunch relays)
     relays: HashMap<SocketAddr, HashSet<u64>>,
     /// files shared with other torrents: file index -> (group, our member index)
@@ -367,7 +375,7 @@ impl Torrent {
             next_id: AtomicU64::new(1), peek: Default::default(), used: Mutex::new(Instant::now()), peak_c: AtomicU64::new(0), peak_u: AtomicU64::new(0), seeks: AtomicU64::new(0), cap: AtomicU64::new(0), budget: Mutex::new((0.0, None)), have_file: Mutex::new(()), utp,
             st: Mutex::new(St { info: None, meta_size: 0, meta_pieces: vec![], layer: vec![], hash_req: HashMap::new(), hash_no: HashMap::new(), no_proof: HashSet::new(), whole: HashMap::new(), have: vec![], nhave: 0, prog: HashMap::new(),
                 file_want: HashSet::new(), heads: HashSet::new(), limit: HashMap::new(), readers: HashMap::new(), window: HashMap::new(), dropped: HashMap::new(), plist: None, have_log: vec![], choke_t: None, order_t: None, peers: HashMap::new(),
-                conns: HashMap::new(), tracker_seeds: 0, bad_from: HashMap::new(), strikes: HashMap::new(), received: HashSet::new(), banned: HashSet::new(), relays: HashMap::new(), groups: HashMap::new(), down: 0, rate: 0.0, rate_t: Instant::now(), rate_b: 0, last_lookup: None, last_announce: None, nets: HashMap::new() }),
+                conns: HashMap::new(), tracker_seeds: 0, bad_from: HashMap::new(), strikes: HashMap::new(), received: HashSet::new(), banned: HashSet::new(), good: vec![], relays: HashMap::new(), groups: HashMap::new(), down: 0, rate: 0.0, rate_t: Instant::now(), rate_b: 0, last_lookup: None, last_announce: None, nets: HashMap::new() }),
         });
         // a cached torrent: metadata and verified pieces from an earlier run
         if let Ok(b) = std::fs::read(t.dir.join("info")) {
@@ -383,6 +391,7 @@ impl Torrent {
                 }
             }
         }
+        t.load_good();
         crate::share::add(&t);
         let d = t.clone();
         tokio::spawn(async move { d.driver().await });
@@ -538,6 +547,40 @@ impl Torrent {
     }
 
     /// Writes down which pieces are on the disk.
+    /// Peers that gave good data in an earlier run: "address mse" a line.
+    fn load_good(&self) {
+        let Ok(s) = std::fs::read_to_string(self.dir.join("peers")) else { return };
+        let mut st = self.st.lock().unwrap();
+        for l in s.lines().take(GOOD_PEERS) {
+            let mut w = l.split(' ');
+            let Some(a) = w.next().and_then(|x| x.parse::<SocketAddr>().ok()) else { continue };
+            let mse = w.next() == Some("1");
+            st.good.push((a, mse));
+            st.peers.insert(a, PeerRec { proven: true, mse, ..Default::default() });
+        }
+    }
+
+    /// Notes who sent a good piece; true if the list has someone new. Only peers we dialed: the port of the others may
+    /// not be the one they listen on.
+    fn note_good(st: &mut St, from: &HashSet<u64>) -> bool {
+        let mut new = false;
+        for c in from {
+            let Some(a) = st.conns.get(c).map(|c| c.addr) else { continue };
+            let Some(mse) = st.peers.get(&a).filter(|r| r.ever).map(|r| r.mse) else { continue };
+            match st.good.iter().position(|g| g.0 == a) { Some(i) => { st.good.remove(i); } None => new = true }
+            st.good.push((a, mse));
+        }
+        let n = st.good.len().saturating_sub(GOOD_PEERS);
+        st.good.drain(..n);
+        new
+    }
+
+    fn save_good(&self) {
+        let _h = self.have_file.lock().unwrap();
+        let s: String = self.st.lock().unwrap().good.iter().map(|(a, m)| format!("{a} {}\n", *m as u8)).collect();
+        let _ = std::fs::write(self.dir.join("peers"), s);
+    }
+
     fn save_have(&self) {
         let _h = self.have_file.lock().unwrap();
         let h: Vec<u8> = self.st.lock().unwrap().have.iter().map(|x| *x as u8).collect();
@@ -557,7 +600,8 @@ impl Torrent {
         st.plist = None;
         // cut first: a reader may still hold the file open
         if let Some(f) = self.file.lock().unwrap().take() { let _ = f.set_len(0); }
-        for n in ["data", "have"] { let _ = std::fs::remove_file(self.dir.join(n)); }
+        st.good.clear();
+        for n in ["data", "have", "peers"] { let _ = std::fs::remove_file(self.dir.join(n)); }
     }
 
     /// Someone still needs this torrent: without metadata it is searched for only that long after the last call.
@@ -1079,8 +1123,10 @@ impl Torrent {
             st.nhave += 1;
             st.have_log.push(p);
             if let Some(pl) = st.plist.as_mut() { Arc::make_mut(pl).0.retain(|x| *x != p); }
+            let new = Self::note_good(&mut st, &from.iter().copied().collect());
             drop(st);
             self.save_have();
+            if new { self.save_good(); }
         } else {
             let mut who: Vec<_> = from.iter().copied().collect::<HashSet<_>>().into_iter().collect();
             who.sort();
@@ -1247,10 +1293,11 @@ impl Torrent {
     /// Peers a connection knows (BEP 11 PEX): new candidates, and that connection can relay holepunches to them.
     pub fn pex_add(&self, id: u64, v: Vec<(SocketAddr, u8)>) {
         let mut st = self.st.lock().unwrap();
-        for (a, _flags) in v {
+        for (a, flags) in v {
             if a.port() == 0 { continue; }
             if !st.peers.contains_key(&a) { peer::count(9); }
-            st.peers.entry(a).or_default();
+            let r = st.peers.entry(a).or_default();
+            if !r.ever && !r.connected && r.fails == 0 { r.pex = Some(r.pex == Some(true) || flags & 0x10 != 0); }
             st.relays.entry(a).or_default().insert(id);
         }
     }
@@ -1427,9 +1474,9 @@ impl Torrent {
                 let now = Instant::now();
                 let room = if !active { 0 } else if self.peek.load(Ordering::Relaxed) { PEEK_CONNS.saturating_sub(st.conns.len() + st.peers.values().filter(|r| r.dialing).count()) } else { MAX_CONNS.saturating_sub(st.conns.len()) };
                 let mut v: Vec<_> = st.peers.iter().filter(|(a, r)| !r.connected && !r.dialing && r.next_try.map_or(true, |t| t <= now) && !st.banned.contains(*a))
-                    .map(|(a, r)| (st.is_junk(a), r.fails, rand::random::<u32>(), *a)).collect();
+                    .map(|(a, r)| (st.is_junk(a), r.fails, !r.proven, rand::random::<u32>(), *a)).collect();
                 v.sort();
-                let v: Vec<_> = v.into_iter().take(room.min(dials.available_permits())).map(|x| x.3).collect();
+                let v: Vec<_> = v.into_iter().take(room.min(dials.available_permits())).map(|x| x.4).collect();
                 for a in &v { if let Some(r) = st.peers.get_mut(a) { r.dialing = true; } }
                 v
             };
@@ -1468,6 +1515,8 @@ impl Torrent {
                         }
                         if let Some(r) = st.peers.get_mut(&a) {
                             r.dialing = false;
+                            // the first dial only: is a peer flagged reachable by PEX easier to reach?
+                            if let Some(f) = r.pex.take() { peer::count(if f { 18 } else { 20 }); if !matches!(res, Err(peer::Fail::Dial)) { peer::count(if f { 19 } else { 21 }); } }
                             if let Ok((_, _, tr)) = &res { if std::mem::take(&mut r.knocked_back) { peer::count(16); } r.connected = true; r.ever = true; r.mse = used; r.tr = Some(*tr); }
                             else { r.fails += 1; r.tr = None; r.why = res.as_ref().err().copied();
                                 // answers knocks but not a handshake: leave it alone for a while

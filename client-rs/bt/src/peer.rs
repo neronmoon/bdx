@@ -23,14 +23,15 @@ const REQ_TIMEOUT: Duration = Duration::from_secs(15);
 /// Dial and handshake outcomes in this process (for diagnostics): timeout, refused/unreachable, connected;
 /// handshake closed by the peer, handshake timeout, wrong reply, handshake ok.
 /// Then: uTP connected, PEX peers new to us, holepunch rendezvous sent, connect received, holepunch connected;
-/// incoming streams, incoming connections that became peers, answered knocks, connections those led to; KB uploaded.
-pub static STATS: [std::sync::atomic::AtomicU64; 18] = [const { std::sync::atomic::AtomicU64::new(0) }; 18];
+/// incoming streams, incoming connections that became peers, answered knocks, connections those led to; KB uploaded;
+/// peers dialed that PEX called reachable, how many of them connected, and the same for those it did not.
+pub static STATS: [std::sync::atomic::AtomicU64; 22] = [const { std::sync::atomic::AtomicU64::new(0) }; 22];
 pub fn count(i: usize) { STATS[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
 
 pub fn stats() -> String {
     let g = |i: usize| STATS[i].load(std::sync::atomic::Ordering::Relaxed);
-    format!("dial_timeout={} dial_err={} tcp_ok={} hs_closed={} hs_timeout={} hs_bad={} hs_ok={} mse_ok={} utp_ok={} pex_new={} hp_req={} hp_connect={} hp_ok={} in_try={} in_ok={} knock_reply={} knock_ok={} up_kb={}",
-            g(0), g(1), g(2), g(3), g(4), g(5), g(6), g(7), g(8), g(9), g(10), g(11), g(12), g(13), g(14), g(15), g(16), g(17))
+    format!("dial_timeout={} dial_err={} tcp_ok={} hs_closed={} hs_timeout={} hs_bad={} hs_ok={} mse_ok={} utp_ok={} pex_new={} hp_req={} hp_connect={} hp_ok={} in_try={} in_ok={} knock_reply={} knock_ok={} up_kb={} pex_reach={}/{} pex_other={}/{}",
+            g(0), g(1), g(2), g(3), g(4), g(5), g(6), g(7), g(8), g(9), g(10), g(11), g(12), g(13), g(14), g(15), g(16), g(17), g(19), g(18), g(21), g(20))
 }
 
 /// TCP connect; from local port lp when given (our uTP port: with a port-preserving NAT, a holepunch relay

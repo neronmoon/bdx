@@ -268,15 +268,20 @@ impl Asker {
 
     /// The query as a person typed it: when little is found, also in another layout, transliterated, with typos corrected.
     pub async fn search(&self, text: &str, limit: usize, tell: Option<mpsc::UnboundedSender<Vec<Hit>>>) -> (Answer, Option<String>) {
+        self.search_where(text, &[], limit, tell).await
+    }
+
+    /// The same among torrents whose names say what the conditions ask for.
+    pub async fn search_where(&self, text: &str, conds: &[bdx_index::fields::Cond], limit: usize, tell: Option<mpsc::UnboundedSender<Vec<Hit>>>) -> (Answer, Option<String>) {
         use bdx_index::vary;
         let wide = vary::wider(text, limit);
-        let mut a = self.watch(&vary::written(text), wide, tell).await;
+        let mut a = self.watch(&vary::written(text).with(conds), wide, tell).await;
         vary::order(text, &mut a.hits);
         let d = vary::doubts(text);
         let mut said = None;
         if a.hits.len() < vary::FEW.min(limit) && !d.is_empty() {
             if let Some((q, s)) = vary::second(text, &d, &self.near(&d).await) {
-                let b = self.watch(&q, wide, None).await;
+                let b = self.watch(&q.with(conds), wide, None).await;
                 let n = a.hits.len();
                 for h in b.hits { if a.hits.iter().all(|x| x.ih != h.ih) { a.hits.push(h); } }
                 if a.hits.len() > n { said = Some(s); }

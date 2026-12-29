@@ -101,6 +101,15 @@ def checks(n):
     ih = r["hits"][0]["ih"]
     t = n.call("torrent", ih=ih)
     assert t["files"][1] == {"no": 1, "path": "cover.jpg", "size": 90000} and t["magnet"].startswith("magnet:?xt=urn:btih:" + ih), t
+    names = lambda **p: [h["name"] for h in n.call("search", **p)["hits"]]
+    assert names(text="bunny", where=[["res", "least", "1080p"]]) == ["Big Buck Bunny 1080p"] == names(where=[["res", "is", "1080p"]])
+    assert names(text="bunny", where=[["res", "most", "720p"], ["kind", "is", "movie"]]) == ["Big Buck Bunny 720p"]
+    assert names(text="bunny", where=[["year", "is", 2008]]) == []
+    refused(n.call, "search", where=[["season", "is", 1]])
+    assert r["hits"][0]["fields"]["title"] == "Big Buck Bunny", r
+    assert [h["ih"] for h in n.call("same", size=700000000)["hits"]] == [ih]
+    f = n.call("parse_name", name="Show.S01E02.1080p.WEB-DL.H.264.mkv")["fields"]
+    assert f == {"kind": "series", "title": "Show", "season": 1, "episodes": [2], "res": "1080p", "source": "web-dl", "vcodec": "h264", "container": "mkv"}, f
     assert n.call("search", text="гарри поттер")["hits"][0]["name"] == "Гарри Поттер 1"
     refused(n.call, "torrent", ih="00" * 20)
     refused(n.call, "torrent", ih="nothing")

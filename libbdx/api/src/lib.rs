@@ -43,7 +43,7 @@ pub fn options(c: &Value) -> Result<Options> {
 }
 
 fn hit(h: &Hit) -> Value {
-    json!({ "ih": hex(&h.ih), "name": h.name, "size": h.size, "peers": h.peers, "time": h.time, "files_total": h.total,
+    json!({ "ih": hex(&h.ih), "name": h.name, "size": h.size, "peers": h.peers, "time": h.time, "files_total": h.total, "fields": fields_out(&bdx_index::fields::of(&h.name, &h.files.iter().map(|f| (&f.path[..], f.size)).collect::<Vec<_>>())),
         "files": h.files.iter().map(|f| json!({ "no": f.no, "path": f.path, "size": f.size })).collect::<Vec<_>>(), "magnet": magnet(&h.ih, &h.name) })
 }
 
@@ -64,13 +64,18 @@ pub fn event(e: &Event) -> Value {
     json!({ "no": e.no, "sid": e.sid, "kind": kind, "doc": v })
 }
 
+/// "where": [["res", "least", "1080p"]]
+fn conds(p: &Value) -> Result<Vec<Cond>> {
+    p["where"].as_array().into_iter().flatten().map(|c| {
+        let (Some(f), Some(op)) = (c[0].as_str(), c[1].as_str()) else { bail!("a condition is [field, is|least|most, value]") };
+        Ok(Cond { field: f.into(), op: match op { "is" => Op::Is, "least" => Op::Least, "most" => Op::Most, _ => bail!("no such condition: {op}") }, value: fields_in(&c[2])? })
+    }).collect()
+}
+
 /// {"text": …, "where": [["res", "least", "1080p"]], "author": hex, "item": hex, "rid": hex}
 fn want(p: &Value) -> Result<Want> {
     let mut w = Want::text(p["text"].as_str().unwrap_or(""));
-    for c in p["where"].as_array().into_iter().flatten() {
-        let (Some(f), Some(op)) = (c[0].as_str(), c[1].as_str()) else { bail!("a condition is [field, is|least|most, value]") };
-        w.conds.push(Cond { field: f.into(), op: match op { "is" => Op::Is, "least" => Op::Least, "most" => Op::Most, _ => bail!("no such condition: {op}") }, value: fields_in(&c[2])? });
-    }
+    w.conds = conds(p)?;
     if !p["author"].is_null() { w.author = Some(json::unhex(s(p, "author")?).and_then(|k| k.try_into().ok()).context("a bad author")?); }
     if !p["item"].is_null() { w.item = Some(id(p, "item")?); }
     if !p["rid"].is_null() { w.key = Some(id(p, "rid")?); }
@@ -80,7 +85,7 @@ fn want(p: &Value) -> Result<Want> {
 
 fn topic(p: &Value) -> Result<Topic> {
     Ok(match p["in"].as_str().unwrap_or("torrent") {
-        "torrent" => { let q = bdx_index::vary::written(s(p, "text")?); ensure!(!q.terms.is_empty(), "an empty query"); Topic::Torrents(q) }
+        "torrent" => { let q = bdx_index::vary::written(p["text"].as_str().unwrap_or("")).with(&conds(p)?); ensure!(!q.terms.is_empty(), "an empty query"); Topic::Torrents(q) }
         "release" => Topic::Releases(want(p)?),
         "message" => Topic::Chat(id(p, "to")?),
         x => bail!("no such documents: {x}"),
@@ -122,7 +127,7 @@ impl Api {
             t = r.get("docs").and_then(|d| d.list()).and_then(|d| d.first()).and_then(|d| bdx_node::store::unpack(d).ok()).filter(|t| t.ih == ih);
         }
         let g = t.context("not found")?.group();
-        Ok(json!({ "ih": hex(&ih), "name": g.name, "size": g.size, "peers": g.peers, "time": g.time, "piece": g.plen, "magnet": magnet(&ih, &g.name), "files": g.files.iter().map(|f| json!({ "no": f.no, "path": f.path, "size": f.size })).collect::<Vec<_>>() }))
+        Ok(json!({ "ih": hex(&ih), "name": g.name, "size": g.size, "peers": g.peers, "time": g.time, "piece": g.plen, "fields": fields_out(&bdx_index::fields::of(&g.name, &g.files.iter().map(|f| (&f.path[..], f.size)).collect::<Vec<_>>())), "magnet": magnet(&ih, &g.name), "files": g.files.iter().map(|f| json!({ "no": f.no, "path": f.path, "size": f.size })).collect::<Vec<_>>() }))
     }
 
     pub async fn call(self: &Arc<Self>, method: &str, p: &Value) -> Result<Value> {
@@ -136,7 +141,9 @@ impl Api {
                     "segment": [from, len], "ready": n.store.ready().len, "torrents": n.store.len(), "disk": n.store.size(), "releases": releases, "messages": messages })
             }
             "search" => {
-                let (a, said) = n.ask.search(s(p, "text")?, limit, None).await;
+                let (text, conds) = (p["text"].as_str().unwrap_or(""), conds(p)?);
+                ensure!(!bdx_index::vary::written(text).with(&conds).terms.is_empty(), "an empty query");
+                let (a, said) = n.ask.search_where(text, &conds, limit, None).await;
                 json!({ "hits": a.hits.iter().map(hit).collect::<Vec<_>>(), "more": a.more, "checked": if a.whole { 1.0 } else { a.checked as f64 / 65536.0 }, "corrected": said })
             }
             // the port stays open until the program ends
@@ -146,6 +153,18 @@ impl Api {
                 // so that the plugin of qBittorrent finds this node
                 if p["announce"].as_bool() == Some(true) { http::announce(at, &token)?; }
                 json!({ "address": format!("http://{at}"), "token": token })
+            }
+            // everywhere this very file is: its size is a word of the index, from 1 MB on
+            "same" => {
+                let size = p["size"].as_u64().filter(|s| *s >= 1 << 20).context("a size from 1 MB on")?;
+                let a = n.ask.find(&bdx_index::search::Query::parse(&format!("size:{size}")), limit).await;
+                json!({ "hits": a.hits.iter().map(hit).collect::<Vec<_>>(), "more": a.more })
+            }
+            // {"name": …, "files": [[path, size]]}
+            "parse_name" => {
+                let f: Vec<(&str, u64)> = p["files"].as_array().into_iter().flatten().map(|f| Ok((f[0].as_str().context("a bad file")?, f[1].as_u64().unwrap_or(0)))).collect::<Result<_>>()?;
+                let name = s(p, "name")?;
+                json!({ "fields": fields_out(&bdx_index::fields::of(name, &if f.is_empty() { vec![(name, 1)] } else { f })), "version": bdx_index::fields::VERSION })
             }
             "torrent" => self.torrent(id(p, "ih")?).await?,
             // a .torrent of a file or a folder; whoever shares it then calls describe with the same text

@@ -15,13 +15,17 @@ fn texts(b: Option<&B>) -> Result<Vec<String>> {
 }
 
 pub fn query(q: &Query) -> B {
-    B::dict([("in", B::str("torrent")), ("not", strs(&q.not)), ("phrases", B::List(q.phrases.iter().map(|p| strs(p)).collect())), ("terms", B::List(q.terms.iter().map(|t| strs(&t.any)).collect()))])
+    let mut b = B::dict([("in", B::str("torrent")), ("not", strs(&q.not)), ("phrases", B::List(q.phrases.iter().map(|p| strs(p)).collect())), ("terms", B::List(q.terms.iter().map(|t| strs(&t.any)).collect()))]);
+    if !q.conds.is_empty() { b.set("where", B::List(q.conds.iter().map(|c| c.encode()).collect())); }
+    b
 }
 
 pub fn read_query(b: &B) -> Result<Query> {
     if b.get("in").and_then(|i| i.text()) != Some("torrent") { bail!("no such documents here"); }
     let lists = |k: &str| -> Result<Vec<Vec<String>>> { let l = b.get(k).and_then(|l| l.list()).unwrap_or(&[]); if l.len() > WORDS { bail!("too many words"); } l.iter().map(|x| texts(Some(x))).collect() };
-    let q = Query { terms: lists("terms")?.into_iter().map(|any| Term { any }).collect(), not: texts(b.get("not"))?, phrases: lists("phrases")? };
+    let q = Query { terms: lists("terms")?.into_iter().map(|any| Term { any }).collect(), not: texts(b.get("not"))?, phrases: lists("phrases")?,
+        conds: b.get("where").and_then(|w| w.list()).unwrap_or(&[]).iter().take(WORDS + 1).map(|c| bdx_index::fields::Cond::read(c).context("a bad condition")).collect::<Result<_>>()? };
+    if q.conds.len() > WORDS { bail!("too many conditions"); }
     if q.terms.is_empty() || q.terms.iter().any(|t| t.any.is_empty()) { bail!("an empty query"); }
     Ok(q)
 }

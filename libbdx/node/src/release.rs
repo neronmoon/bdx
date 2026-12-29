@@ -2,6 +2,7 @@
 use crate::store::Ih;
 use anyhow::{bail, ensure, Context, Result};
 use bdx_index::bencode::B;
+pub use bdx_index::fields::{Cond, Op};
 use bdx_index::{banned, text};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use sha1::{Digest, Sha1};
@@ -125,31 +126,11 @@ impl Release {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Op { Is, Least, Most }
-
-/// A condition on a field.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Cond { pub field: String, pub op: Op, pub value: B }
-
 /// What is looked for among the releases, once or for good.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Want { /// every one of these words, in any of its forms
     pub terms: Vec<Vec<String>>, pub conds: Vec<Cond>, pub author: Option<[u8; 32]>, pub key: Option<Ih>, /// releases with this torrent
     pub item: Option<Ih> }
-
-/// 1080p, 24: things that have an order.
-fn number(b: &B) -> Option<i64> { b.int().or_else(|| { let t = b.text()?; t.strip_suffix('p').unwrap_or(t).parse().ok() }) }
-
-impl Cond {
-    pub fn holds(&self, have: &B) -> bool {
-        match self.op {
-            Op::Is => match (have.text(), self.value.text()) { (Some(a), Some(b)) => text::norm(a) == text::norm(b), _ => number(have).is_some() && number(have) == number(&self.value) || *have == self.value },
-            Op::Least => number(have).zip(number(&self.value)).is_some_and(|(a, b)| a >= b),
-            Op::Most => number(have).zip(number(&self.value)).is_some_and(|(a, b)| a <= b),
-        }
-    }
-}
 
 impl Want {
     pub fn text(t: &str) -> Want { Want { terms: bdx_index::vary::written(t).terms.into_iter().map(|t| t.any).collect(), ..Default::default() } }
@@ -161,7 +142,7 @@ impl Want {
 
     pub fn encode(&self) -> B {
         let mut b = B::dict([("in", B::str("release")), ("terms", B::List(self.terms.iter().map(|t| B::List(t.iter().map(B::str).collect())).collect())),
-            ("where", B::List(self.conds.iter().map(|c| B::List(vec![B::str(&c.field), B::str(match c.op { Op::Is => "is", Op::Least => "least", Op::Most => "most" }), c.value.clone()])).collect()))]);
+            ("where", B::List(self.conds.iter().map(|c| c.encode()).collect()))]);
         if let Some(a) = self.author { b.set("author", B::str(a)); }
         if let Some(a) = self.key { b.set("key", B::str(a)); }
         if let Some(a) = self.item { b.set("item", B::str(a)); }
@@ -175,7 +156,7 @@ impl Want {
         let id = |k: &str| b.get(k).map(|a| a.bytes().and_then(|a| Ih::try_from(a).ok()).with_context(|| format!("a bad {k}"))).transpose();
         let w = Want {
             terms: l("terms")?.iter().map(|t| t.list().filter(|t| !t.is_empty() && t.len() <= 64).context("a bad word")?.iter().map(word).collect()).collect::<Result<_>>()?,
-            conds: l("where")?.iter().map(|c| { let c = c.list().filter(|c| c.len() == 3).context("a bad condition")?; Ok(Cond { field: word(&c[0])?, op: match c[1].text() { Some("is") => Op::Is, Some("least") => Op::Least, Some("most") => Op::Most, _ => bail!("a bad condition") }, value: c[2].clone() }) }).collect::<Result<_>>()?,
+            conds: l("where")?.iter().map(|c| Cond::read(c).context("a bad condition")).collect::<Result<_>>()?,
             author: b.get("author").map(|a| a.bytes().and_then(|a| a.try_into().ok()).context("a bad author")).transpose()?, key: id("key")?, item: id("item")?,
         };
         ensure!(w != Want::default(), "an empty query");

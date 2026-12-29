@@ -1,4 +1,5 @@
 //! Queries. The same code reads a disk and HTTP: everything it needs next is asked for in one batch.
+use crate::fields::Cond;
 use crate::codec::*;
 use crate::build::{piece, PIECE};
 use crate::text;
@@ -149,9 +150,17 @@ pub fn sector(b: &[u8]) -> Result<Vec<Group>> {
 pub struct Term { pub any: Vec<String> }
 
 #[derive(Clone, Debug, Default)]
-pub struct Query { pub terms: Vec<Term>, pub not: Vec<String>, pub phrases: Vec<Vec<String>> }
+pub struct Query { pub terms: Vec<Term>, pub not: Vec<String>, pub phrases: Vec<Vec<String>>, /// fields that a name must have: see fields.rs
+    pub conds: Vec<Cond> }
 
 impl Query {
+    /// Adds conditions; words that they imply go to the index together with the others.
+    pub fn with(mut self, conds: &[Cond]) -> Query {
+        for c in conds { if let Some(any) = c.words() { self.terms.push(Term { any }); } }
+        self.conds = conds.to_vec();
+        self
+    }
+
     /// words, "a phrase", -without, kind:video, size:N (exact, for files from 1 MB on)
     pub fn parse(s: &str) -> Query {
         let mut q = Query::default();
@@ -189,10 +198,13 @@ impl Query {
         let name = Has::new(&g.name);
         if self.not.iter().any(|w| name.words.contains(text::key(w))) { return vec![]; }
         let left: Vec<&Term> = self.terms.iter().filter(|t| !t.any.iter().any(|w| name.words.contains(w))).collect();
+        let conds = (!self.conds.is_empty()).then(|| crate::fields::of(&g.name, &g.files.iter().map(|f| (&f.path[..], f.size)).collect::<Vec<_>>()));
         g.files.iter().enumerate().filter(|(_, f)| {
-            if left.is_empty() && self.not.is_empty() && self.phrases.is_empty() { return true; }
+            if conds.is_none() && left.is_empty() && self.not.is_empty() && self.phrases.is_empty() { return true; }
             let p = Has::new(&f.path);
-            left.iter().all(|t| t.any.iter().any(|w| match w.strip_prefix("kind:") { Some(k) => text::kind(&f.path) == Some(k), None => match w.strip_prefix("size:") { Some(n) => n.parse() == Ok(f.size), None => p.words.contains(w) } }))
+            // a word of the torrent or of the file, then what they say together
+            (conds.is_none() || self.conds.iter().all(|c| c.among(&crate::fields::of_file(conds.as_ref().unwrap(), &f.path))))
+                && left.iter().all(|t| t.any.iter().any(|w| match w.strip_prefix("kind:") { Some(k) => text::kind(&f.path) == Some(k), None => match w.strip_prefix("size:") { Some(n) => n.parse() == Ok(f.size), None => p.words.contains(w) } }))
                 && !self.not.iter().any(|w| p.words.contains(text::key(w)))
                 && self.phrases.iter().all(|ph| [&name, &p].iter().any(|h| h.seq.windows(ph.len()).any(|s| s == ph)))
         }).map(|x| x.0).collect()

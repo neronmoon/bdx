@@ -15,6 +15,7 @@ pub mod build;
 pub mod circle;
 pub mod codec;
 pub mod dump;
+pub mod fields;
 pub mod records;
 pub mod search;
 pub mod text;

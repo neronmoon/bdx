@@ -19,5 +19,6 @@ pub mod fields;
 pub mod records;
 pub mod search;
 pub mod text;
+pub mod torrent;
 pub mod vary;
 mod ucd;

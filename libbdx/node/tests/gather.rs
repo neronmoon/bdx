@@ -304,7 +304,7 @@ async fn silent_holders() {
     let at = &[dht(none.clone(), seeder(none.clone()).await, false).await][..];
     let quiet = |o: &mut Options| { o.work.packets = 0.0; o.work.doubt = 0.0; };
     let mut ns = vec![begin(&d, 0, at, None, quiet)];
-    until("the first has a place", 40, || ns[0].store.ready().len > 0).await;
+    until("the first has the whole circle", 40, || ns[0].store.ready().len == 65536).await;
     ns.push(begin(&d, 1, at, Some(ns[0].net.port()), quiet));
     until("the second too", 60, || ns[1].store.ready().len == 65536).await;
     let ihs: Vec<Ih> = (0..3000).map(|i| info(&format!("Film {i}")).0).collect();

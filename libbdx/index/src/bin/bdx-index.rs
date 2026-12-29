@@ -9,7 +9,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 const USAGE: &str = "bdx-index split OUTDIR PARTS LIST       cuts dumps (names or addresses in the file LIST) into parts by infohash
 bdx-index train OUT DUMP...            makes the dictionary for deflate
 bdx-index build OUTDIR DUMP...         builds a segment
-bdx-index circle KEY OUT DIR...        circle.bin of these indexes, signed with the key in the file KEY (32 bytes, or hex); prints their paths
+bdx-index circle KEY OUT [URL] DIR...  circle.bin of these indexes, signed with the key in the file KEY (32 bytes, or hex); prints their paths.
+                                       With the address of the copy also a torrent of each, next to OUT
 bdx-index records OUTDIR DUMP...       writes the records by area, for new nodes; a dump must have whole areas; OUTDIR may go to circle too
 bdx-index find DIR QUERY...            searches it
 bdx-index queries N DUMP...            N queries made of the names in the dumps
@@ -23,7 +24,7 @@ fn main() -> Result<()> {
         Some("split") if a.len() == 4 => split(&a[1], a[2].parse()?, &a[3]),
         Some("train") if a.len() > 2 => Ok(std::fs::write(&a[1], build::train(&build::load(&paths(&a[2..]))?)?)?),
         Some("build") if a.len() > 2 => make(&a[1], &paths(&a[2..])),
-        Some("circle") if a.len() > 3 => circle(&a[1], &a[2], &paths(&a[3..])),
+        Some("circle") if a.len() > 3 => { let url = a[3].contains("://").then(|| a[3].as_str()); circle(&a[1], &a[2], url, &paths(&a[3 + url.is_some() as usize..])) }
         Some("records") if a.len() > 2 => {
             let dir = Path::new(&a[1]);
             std::fs::create_dir_all(dir)?;
@@ -263,7 +264,7 @@ fn answers(dir: &str, queries: &str) -> Result<()> {
     Ok(())
 }
 
-fn circle(key: &str, out: &str, dirs: &[PathBuf]) -> Result<()> {
+fn circle(key: &str, out: &str, url: Option<&str>, dirs: &[PathBuf]) -> Result<()> {
     let raw = std::fs::read(key)?;
     let seed: [u8; 32] = match <[u8; 32]>::try_from(&raw[..]) {
         Ok(k) => k,
@@ -271,7 +272,15 @@ fn circle(key: &str, out: &str, dirs: &[PathBuf]) -> Result<()> {
     };
     let (rec, dirs): (Vec<&PathBuf>, Vec<&PathBuf>) = dirs.iter().partition(|d| d.join("heads").exists());
     let records = match rec.first() { Some(d) => { let h = std::fs::read(d.join("heads"))?; if h.len() != 8192 || h.chunks(32).any(|h| h == [0; 32]) { bail!("areas are missing"); } let r = bdx_index::records::Records::new(h.chunks(32).map(|h| h.try_into().unwrap()).collect()); println!("{} {}", d.display(), r.path); Some(r) } None => None };
-    let parts = dirs.iter().map(|d| bdx_index::circle::part(d)).collect::<Result<Vec<_>>>()?;
+    let parts = dirs.iter().map(|d| {
+        let mut p = bdx_index::circle::part(d)?;
+        if let Some(u) = url {
+            let (h, t) = bdx_index::torrent::make(d, &p, u)?;
+            p.btih = Some(h);
+            std::fs::write(Path::new(out).with_file_name(format!("{}.torrent", p.path.rsplit('/').next().unwrap())), t)?;
+        }
+        Ok(p)
+    }).collect::<Result<Vec<_>>>()?;
     for (d, p) in dirs.iter().zip(&parts) { println!("{} {}", d.display(), p.path); }
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64;
     Ok(std::fs::write(out, bdx_index::circle::Circle::sign(parts, records, now, &ed25519_dalek::SigningKey::from_bytes(&seed)))?)

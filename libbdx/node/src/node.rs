@@ -84,7 +84,7 @@ fn key(dir: &Path, name: &str) -> Result<ed25519_dalek::SigningKey> {
 
 /// The copies as one: the first that opens. It is looked at anew every hour, and after a failure.
 /// Those that the application gave come first, then those that others told of.
-fn whole(mirrors: Vec<(String, Option<[u8; 32]>)>, others: Arc<Mirrors>) -> (Whole, NearWhole, Bulk) {
+fn whole(mirrors: Vec<(String, Option<[u8; 32]>)>, others: Arc<Mirrors>, last: PathBuf) -> (Whole, NearWhole, Bulk) {
     // the copy has a runtime of its own, which must not be dropped inside another
     struct Held(Option<bdx_cdn::Cdn>);
     impl Drop for Held { fn drop(&mut self) { let c = self.0.take(); std::thread::spawn(move || drop(c)); } }
@@ -99,7 +99,12 @@ fn whole(mirrors: Vec<(String, Option<[u8; 32]>)>, others: Arc<Mirrors>) -> (Who
         let mut n = now.lock().unwrap();
         if let Some((c, t)) = &*n { if t.elapsed() < Duration::from_secs(3600) { return Ok(c.clone()); } }
         let mut err = anyhow::anyhow!("no copy");
-        for (u, k) in mirrors.iter() { match bdx_cdn::Cdn::open(u, *k) { Ok(c) => { let c = Arc::new(Held(Some(c))); *n = Some((c.clone(), std::time::Instant::now())); return Ok(c); } Err(e) => err = e } }
+        for (u, k) in mirrors.iter() { match bdx_cdn::Cdn::open(u, *k) { Ok(c) => {
+            // the infohashes in it are the way to the same files when no copy is left
+            let new = last.with_extension("new");
+            let _ = std::fs::write(&new, &c.raw).and_then(|_| std::fs::rename(&new, &last));
+            let c = Arc::new(Held(Some(c))); *n = Some((c.clone(), std::time::Instant::now())); return Ok(c);
+        } Err(e) => err = e } }
         // an old one is better than none
         if let Some((c, _)) = &*n { return Ok(c.clone()); }
         let mut f = failed.lock().unwrap();
@@ -145,7 +150,7 @@ impl Node {
         let others = Mirrors::start(&net, dht.clone(), o.dir.join("mirrors"), !mirrors.is_empty(), every * 40, local);
         let _ = served.mirrors.set(others.clone());
         let publisher = o.publish.map(|p| Publisher::new(store.clone(), others.clone(), p, key(&o.dir, "copy.key")?, o.dir.join("published"), local)).transpose()?.map(Arc::new);
-        let (w, near, b) = whole(o.mirrors, others.clone());
+        let (w, near, b) = whole(o.mirrors, others.clone(), o.dir.join("circle.bin"));
         // records are taken only from a copy that the application gave: a stranger's must not keep a new node waiting
         if !mirrors.is_empty() { let _ = keep.bulk.set(b); }
         let mut ask = Asker::new(net.clone(), Some(w));

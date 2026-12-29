@@ -7,6 +7,7 @@ use bdx_cdn::s3::S3;
 use bdx_index::bencode::B;
 use bdx_index::circle::{self, Circle};
 use bdx_index::records::{self, Records};
+use bdx_index::torrent;
 use bdx_net::Seg;
 use ed25519_dalek::SigningKey;
 use std::collections::HashMap;
@@ -50,7 +51,7 @@ impl Out {
     }
 }
 
-/// What lies there: path of an index -> its files, and since when it is not needed (0: it is).
+/// What lies there: path of an index -> its files (a torrent is a file itself), and since when it is not needed (0: it is).
 type Laid = HashMap<String, (Vec<String>, i64)>;
 
 fn read(p: &Path) -> Laid {
@@ -77,7 +78,7 @@ fn write_areas(p: &Path, a: &Areas) -> Result<()> {
     Ok(std::fs::rename(n, p)?)
 }
 
-pub struct Publisher { store: Arc<Store>, mirrors: Arc<Mirrors>, how: Publish, out: Out, key: SigningKey, file: PathBuf, local: bool, parts: tokio::sync::Mutex<HashMap<u32, circle::Part>> }
+pub struct Publisher { store: Arc<Store>, mirrors: Arc<Mirrors>, how: Publish, out: Out, key: SigningKey, file: PathBuf, local: bool, parts: tokio::sync::Mutex<HashMap<u32, (circle::Part, Vec<u8>)>> }
 
 impl Publisher {
     pub fn new(store: Arc<Store>, mirrors: Arc<Mirrors>, how: Publish, key: SigningKey, file: PathBuf, local: bool) -> Result<Publisher> {
@@ -101,17 +102,23 @@ impl Publisher {
         let mut list = vec![];
         parts.retain(|id, _| held.layers.iter().any(|l| l.0 == *id));
         for (id, dir) in &held.layers {
-            if !parts.contains_key(id) { let d = dir.clone(); parts.insert(*id, tokio::task::spawn_blocking(move || circle::part(&d)).await??); }
-            let p = &parts[id];
+            if !parts.contains_key(id) { let (d, u) = (dir.clone(), self.how.url.clone()); parts.insert(*id, tokio::task::spawn_blocking(move || -> Result<_> { let mut p = circle::part(&d)?; let (h, t) = torrent::make(&d, &p, &u)?; p.btih = Some(h); Ok((p, t)) }).await??); }
+            let (p, tor) = &parts[id];
             // a time there says that the upload was cut short, or that the files may be half removed
             if laid.get(&p.path).is_none_or(|x| x.1 != 0) {
                 self.begin(&mut laid, &p.path, p.pieces.iter().map(|x| x.name.clone()).collect(), t)?;
                 for x in &p.pieces { self.out.put(&format!("{}/{}", p.path, x.name), tokio::fs::read(dir.join(&x.name)).await?, FOREVER).await?; }
                 self.done(&mut laid, &p.path)?;
             }
+            let name = format!("{}.torrent", p.path);
+            if laid.get(&name).is_none_or(|x| x.1 != 0) {
+                self.begin(&mut laid, &name, vec![], t)?;
+                self.out.put(&name, tor.clone(), FOREVER).await?;
+                self.done(&mut laid, &name)?;
+            }
             list.push(p.clone());
         }
-        let mut now: Vec<String> = list.iter().map(|p| p.path.clone()).collect();
+        let mut now: Vec<String> = list.iter().flat_map(|p| [p.path.clone(), format!("{}.torrent", p.path)]).collect();
         let file = self.file.with_extension("areas");
         let mut areas = if self.how.records.is_some() { read_areas(&file) } else { vec![None; 256] };
         let sign = |a: &Areas| {
@@ -128,7 +135,7 @@ impl Publisher {
         self.out.put("mirrors.bin", B::List(self.mirrors.docs()).encode(), MINUTE).await?;
         for (p, x) in &mut laid { if x.1 == 0 && !now.contains(p) { x.1 = t; } }
         let old: Vec<String> = laid.iter().filter(|(_, x)| x.1 > 0 && t - x.1 >= self.how.keep.as_secs() as i64).map(|x| x.0.clone()).collect();
-        for p in old { for f in &laid[&p].0 { self.out.delete(&format!("{p}/{f}")).await?; } laid.remove(&p); }
+        for p in old { if p.ends_with(".torrent") { self.out.delete(&p).await?; } for f in &laid[&p].0 { self.out.delete(&format!("{p}/{f}")).await?; } laid.remove(&p); }
         write(&self.file, &laid)?;
         Ok(true)
     }

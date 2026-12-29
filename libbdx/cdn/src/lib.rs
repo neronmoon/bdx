@@ -27,7 +27,8 @@ const KEEP: usize = 64 << 20;
 struct Net { conns: Vec<reqwest::Client>, next: AtomicUsize, /// usual time of a read, ms
     usual: AtomicU64, lately: Mutex<Lately>, pub reads: AtomicU64, pub again: AtomicU64, pub bytes: AtomicU64 }
 
-pub struct Cdn { rt: tokio::runtime::Runtime, net: Arc<Net>, base: String, pub circle: Circle }
+pub struct Cdn { rt: tokio::runtime::Runtime, net: Arc<Net>, base: String, pub circle: Circle, /// circle.bin as it was read
+    pub raw: Vec<u8> }
 
 impl Net {
     async fn once(self: Arc<Net>, conn: usize, url: String, range: Option<(u64, usize)>) -> Result<Vec<u8>> {
@@ -121,7 +122,7 @@ impl Cdn {
         })?;
         let circle = Circle::read(&raw)?;
         if key.is_some_and(|k| k != circle.key) { bail!("a copy signed by another key"); }
-        Ok(Cdn { rt, net, base, circle })
+        Ok(Cdn { rt, net, base, circle, raw })
     }
 
     /// Another small file of the copy, by its name.

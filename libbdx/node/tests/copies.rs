@@ -126,7 +126,7 @@ async fn copy(name: &str, store: bool) {
     for _ in 0..20 { if r.whole { break; } tokio::time::sleep(Duration::from_millis(500)).await; r = b.find("film 1234", 10).await; }
     assert!(r.whole && r.hits.iter().any(|h| h.name == "Some film 1234"), "{:?}", a.published.lock().unwrap());
     // what is removed disappears, what is new is added, and the large part is not sent again
-    let big = |d: &Path| -> Vec<String> { let mut v: Vec<String> = std::fs::read_dir(d.join("www/net/ix")).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).collect(); v.sort(); v };
+    let big = |d: &Path| -> Vec<String> { let mut v: Vec<String> = std::fs::read_dir(d.join("www/net/ix")).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).filter(|f| !f.ends_with(".torrent")).collect(); v.sort(); v };
     until("three thousand are in the copy", 60, || look(&url).is_some_and(|c| c.1.iter().sum::<u32>() == 3000)).await;
     until("the copy is at rest", 30, || big(&d).len() == 1).await;
     let had = big(&d);
@@ -143,6 +143,11 @@ async fn copy(name: &str, store: bool) {
     tokio::task::spawn_blocking(move || s.compact(true)).await.unwrap().unwrap();
     until("old files are gone", 60, || { let v = big(&d); v.iter().filter(|p| std::fs::read_dir(d.join("www/net/ix").join(p)).unwrap().next().is_some()).count() == 1 && !v[0].is_empty() }).await;
     assert!(look(&url).unwrap().0.is_empty());
+    // each index is a torrent too, and its infohash is in the list
+    let c = tokio::task::block_in_place(|| bdx_cdn::Cdn::open(&url, None).unwrap().circle.clone());
+    let tor = std::fs::read(d.join("www/net").join(format!("{}.torrent", c.parts[0].path))).unwrap();
+    assert_eq!(c.parts[0].btih, Some(<sha1::Sha1 as sha1::Digest>::digest(B::decode(&tor).unwrap().get("info").unwrap().encode()).into()));
+    assert_eq!(std::fs::read_dir(d.join("www/net/ix")).unwrap().filter(|f| f.as_ref().unwrap().path().extension().is_some()).count(), 1);
     if store { let l = log.lock().unwrap(); assert!(l.iter().any(|x| x.starts_with("delete net/ix/")) && l.iter().filter(|x| x.contains(&had[0]) && x.starts_with("put") && x.ends_with("rec.000.bin")).count() == 2 && l.iter().any(|x| x == "refused")); }
     // a short question gets no long answer
     let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();

@@ -12,12 +12,11 @@ fn main() -> Result<()> {
     let c = Cdn::open(&a[0], None)?;
     eprintln!("open {:.0?}: {} torrents", t.elapsed(), c.circle.parts.iter().map(|p| p.meta.torrents as u64).sum::<u64>());
     if a[1] == "--time" { return time(&c, &a[2], a[3].parse()?); }
-    let q = Query::parse(&a[1..].join(" "));
     let t = Instant::now();
-    let f = c.find(&q, 30)?;
+    let (f, said) = c.search(&a[1..].join(" "), 30)?;
     for h in &f.hits { println!("{} {:6} {}  [{} of {}] {}", h.ih.iter().map(|b| format!("{b:02x}")).collect::<String>(), h.peers, h.name, h.files.len(), h.total, h.files[0].path); }
     println!("{} hits, more {}, {} rounds {} reads {} KB {:.0?}", f.hits.len(), f.more, f.rounds, f.reads, f.bytes / 1000, t.elapsed());
-    for i in f.missing { println!("{} -> {:?}", q.terms[i].any[0], c.hints(&[&q.terms[i].any[0]])?[0].iter().take(5).collect::<Vec<_>>()); }
+    if let Some(s) = said { println!("also looked for: {s}"); }
     Ok(())
 }
 

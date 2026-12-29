@@ -1,5 +1,5 @@
 //! All parts together: a node that finds the network by itself, keeps its share and searches.
-use crate::ask::{Answer, Asker, Whole};
+use crate::ask::{Answer, Asker, NearWhole, Whole};
 use crate::keep::{Keeper, Rules};
 use crate::serve::Served;
 use crate::store::Store;
@@ -71,7 +71,7 @@ fn key(dir: &Path) -> Result<ed25519_dalek::SigningKey> {
 }
 
 /// The copies as one: the first that opens. It is looked at anew every hour, and after a failure.
-fn whole(mirrors: Vec<(String, Option<[u8; 32]>)>) -> Option<Whole> {
+fn whole(mirrors: Vec<(String, Option<[u8; 32]>)>) -> Option<(Whole, NearWhole)> {
     if mirrors.is_empty() { return None; }
     // the copy has a runtime of its own, which must not be dropped inside another
     struct Held(Option<bdx_cdn::Cdn>);
@@ -91,13 +91,16 @@ fn whole(mirrors: Vec<(String, Option<[u8; 32]>)>) -> Option<Whole> {
     };
     let get = Arc::new(get);
     { let (g, n) = (get.clone(), now.clone()); std::thread::spawn(move || { let _ = g(&n); }); }
-    Some(Arc::new(move |q: Query, k: usize| {
+    let (g, n) = (get.clone(), now.clone());
+    let near: NearWhole = Arc::new(move |w: Vec<String>| { let (g, n) = (g.clone(), n.clone()); Box::pin(async move { tokio::task::spawn_blocking(move || g(&n)?.0.as_ref().unwrap().near(&w.iter().map(|w| w.as_str()).collect::<Vec<_>>())).await? }) });
+    let find: Whole = Arc::new(move |q: Query, k: usize| {
         let (g, n) = (get.clone(), now.clone());
         Box::pin(async move { tokio::task::spawn_blocking(move || {
             let c = g(&n)?;
             match c.0.as_ref().unwrap().find(&q, k) { Ok(f) => Ok((f.hits, f.more)), Err(e) => { *n.lock().unwrap() = None; Err(e) } }
         }).await? })
-    }))
+    });
+    Some((find, near))
 }
 
 impl Node {
@@ -110,7 +113,11 @@ impl Node {
         let keep = Keeper::start(net.clone(), store.clone(), o.rules, o.join);
         if let Some(B::List(l)) = std::fs::read(o.dir.join("nodes")).ok().and_then(|b| B::decode(&b).ok()) { keep.recall(l.iter().filter_map(|c| Card::read(c).ok()).collect()); }
         let dht = o.dht.then(|| Dht::start(&net, Some(o.dir.join("dht")), o.routers));
-        let n = Arc::new(Node { ask: Asker::new(net.clone(), whole(o.mirrors)), net, store, keep, dht, dir: o.dir, stop: Default::default(), _served: served });
+        let (w, near) = whole(o.mirrors).unzip();
+        let mut ask = Asker::new(net.clone(), w);
+        ask.near_whole = near;
+        ask.own = Some(store.clone());
+        let n = Arc::new(Node { ask, net, store, keep, dht, dir: o.dir, stop: Default::default(), _served: served });
         if n.dht.is_some() {
             let w = Arc::downgrade(&n);
             tokio::spawn(async move { let mut wait = 5; loop {
@@ -171,7 +178,7 @@ impl Node {
         if std::fs::write(&t, B::List(c.iter().map(|c| c.encode()).collect()).encode()).is_ok() { let _ = std::fs::rename(t, p); }
     }
 
-    pub async fn find(&self, text: &str, limit: usize) -> Answer { self.ask.find(&Query::parse(text), limit).await }
+    pub async fn find(&self, text: &str, limit: usize) -> Answer { self.ask.search(text, limit, None).await.0 }
 
     pub fn stop(&self) {
         self.stop.store(true, Relaxed);

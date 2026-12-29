@@ -47,9 +47,19 @@ class Copy:
         cache = {}
         self.parts = [Index(Cdn(self.http, p[b"path"].decode(), cache), {k.decode(): v for k, v in p[b"meta"].items()}, DICT) for p in c[b"parts"]]
 
+    def search(self, text, limit=100, tell=None):
+        """The query as a person typed it: when little is found, also in another layout, transliterated, with typos corrected."""
+        got, more = self.find(written(text), limit, tell)
+        d = doubts(text) if len(got) < FEW else []
+        q = second(text, max(self.parts, key=lambda p: p.meta["torrents"]).near(d)) if d else None
+        if q:
+            had = {h["ih"] for h in got}
+            new, m = self.find(q, limit, tell and (lambda h: h["ih"] in had or tell(h)))
+            got, more = (got + [h for h in new if h["ih"] not in had])[:limit], more or m
+        return got, more
+
     def find(self, q, limit=100, tell=None):
         """Torrents by popularity; whether there may be more. tell gets each as it comes, once."""
-        q = Query(q) if isinstance(q, str) else q
         lock, told = threading.Lock(), set()
 
         def once(h):
@@ -66,7 +76,7 @@ class Copy:
 def title(q, h):
     """What to show for a torrent: a file by its own name when the torrent is about more than that."""
     whole = keys(words(h["name"]))
-    if len(h["files"]) >= h["total"] or all(t in whole or t.startswith("kind:") for t in q.terms): return h["name"], h["size"]
+    if len(h["files"]) >= h["total"] or all(t.startswith("kind:") or any(x in whole for x in q.any(t)) for t in q.terms): return h["name"], h["size"]
     f = h["files"][0]
     return f"{f['path'].rsplit('/', 1)[-1]}  [{len(h['files'])} of {h['total']} files in {h['name']}]", h["size"]
 
@@ -79,7 +89,8 @@ class bdx:
     def search(self, what, cat="all"):
         what = unquote(what.replace("+", " "))
         kind = self.supported_categories.get(cat, "")
-        q = Query(what + (f" kind:{kind}" if kind else ""))
+        what += f" kind:{kind}" if kind else ""
+        q = written(what)
         last, shown = None, set()
 
         def show(h):
@@ -90,6 +101,6 @@ class bdx:
                            "seeds": h["peers"], "leech": -1, "engine_url": self.url, "desc_link": "", "pub_date": h["time"] or -1})
             sys.stdout.flush()
         for base in COPIES:
-            try: return Copy(base).find(q, 200, show) and None
+            try: return Copy(base).search(what, 200, show) and None
             except (OSError, ValueError) as e: last = e
         print(f"bdx: {last}", file=sys.stderr)

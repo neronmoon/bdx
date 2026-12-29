@@ -455,7 +455,10 @@ impl<'a> Search<'a> {
     }
 
     /// Words that a mistyped one may stand for, the likeliest first, with how many groups have them.
-    pub fn hints(&mut self, words: &[&str]) -> Result<Vec<Vec<(String, u32)>>> {
+    pub fn hints(&mut self, words: &[&str]) -> Result<Vec<Vec<(String, u32)>>> { Ok(self.near(words)?.into_iter().map(|v| v.into_iter().filter(|n| n.2 > 0).map(|n| (n.0, n.1)).collect()).collect()) }
+
+    /// The same with the word itself, and with how many letters differ.
+    pub fn near(&mut self, words: &[&str]) -> Result<Vec<Vec<crate::vary::Near>>> {
         let keys = |w: &str| -> Vec<u32> { if w.chars().count() < 4 { return vec![]; } text::deletes(w).iter().map(|d| crc(d.as_bytes())).chain([crc(w.as_bytes())]).collect() };
         let all: Vec<u32> = words.iter().flat_map(|w| keys(w)).collect();
         if all.is_empty() { return Ok(vec![vec![]; words.len()]); }
@@ -469,13 +472,13 @@ impl<'a> Search<'a> {
                     while !c.0.is_empty() {
                         let (x, n) = (String::from_utf8_lossy(c.str()?).into_owned(), peers_of(c.u8()?));
                         let d = text::osa_str(w, &x, far);
-                        if d <= far && d > 0 { best.insert(x, (d, n)); }
+                        if d <= far { best.insert(x, (d, n)); }
                     }
                 }
             }
             let mut v: Vec<(String, (usize, u32))> = best.into_iter().collect();
             v.sort_by(|a, b| (a.1 .0, std::cmp::Reverse(a.1 .1), &a.0).cmp(&(b.1 .0, std::cmp::Reverse(b.1 .1), &b.0)));
-            Ok(v.into_iter().map(|(w, (_, n))| (w, n)).collect())
+            Ok(v.into_iter().map(|(w, (d, n))| (w, n, d)).collect())
         }).collect()
     }
 

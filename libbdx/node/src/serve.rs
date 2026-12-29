@@ -71,6 +71,14 @@ impl Served {
                     Ok(B::dict([("docs", B::List(out))]))
                 }).await
             }
+            "near" => {
+                let l = b.get("words").and_then(|w| w.list()).filter(|l| l.len() <= 32).ok_or(Refusal::Bad("no words".into()))?;
+                let words = l.iter().map(|w| w.text().filter(|w| w.len() <= 100).map(String::from)).collect::<Option<Vec<_>>>().ok_or(Refusal::Bad("a bad word".into()))?;
+                self.work(move |s| {
+                    let v = s.near(&words.iter().map(|w| w.as_str()).collect::<Vec<_>>())?;
+                    Ok(B::dict([("near", B::List(v.into_iter().map(|v| B::List(v.into_iter().take(12).map(|n| B::List(vec![B::str(n.0), B::Int(n.1 as i64), B::Int(n.2 as i64)])).collect())).collect()))]))
+                }).await
+            }
             "have" => {
                 let v = ihs(&b, "ih", 5000)?;
                 Ok(B::dict([("have", B::Bytes(v.iter().map(|ih| self.store.has(ih).is_some() as u8).collect()))]))

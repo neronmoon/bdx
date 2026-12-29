@@ -27,6 +27,17 @@ fn main() -> Result<()> {
         Some("queries") if a.len() > 2 => queries(a[1].parse()?, &paths(&a[2..])),
         Some("time") if a.len() == 4 => time(&a[1], &a[2], a[3].parse()?),
         Some("answers") if a.len() == 3 => answers(&a[1], &a[2]),
+        // what second() makes of each query, for comparison with the plugin
+        Some("ways") if a.len() == 3 => {
+            let (disk, meta) = Disk::open(Path::new(&a[1]))?;
+            for q in std::fs::read_to_string(&a[2])?.lines() {
+                let d = bdx_index::vary::doubts(q);
+                let near = Search::new(&disk, &meta).near(&d.iter().map(|w| w.as_str()).collect::<Vec<_>>())?;
+                let s = bdx_index::vary::second(q, &d, &near).map(|x| x.0.terms.into_iter().map(|t| t.any).collect::<Vec<_>>());
+                println!("{}", serde_json::to_string(&(q, bdx_index::vary::written(q).terms.into_iter().map(|t| t.any).collect::<Vec<_>>(), s))?);
+            }
+            Ok(())
+        }
         Some("check") if a.len() > 3 => check(&a[1], &a[2], &paths(&a[3..])),
         _ => bail!("{USAGE}"),
     }

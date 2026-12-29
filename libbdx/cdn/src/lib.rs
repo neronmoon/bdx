@@ -139,6 +139,27 @@ impl Cdn {
         Ok(merge(got, limit))
     }
 
+    /// The query as a person typed it: when little is found, also in another layout, transliterated, with typos corrected.
+    /// The rows of the second question come after those of the first; what it asked for is said.
+    pub fn search(&self, text: &str, limit: usize) -> Result<(Found, Option<String>)> {
+        let wide = bdx_index::vary::wider(text, limit);
+        let (mut a, b) = bdx_index::vary::both(text, limit, |q| self.find(q, wide), |f| f.hits.len(), |w| self.near(w))?;
+        bdx_index::vary::order(text, &mut a.hits);
+        let Some((b, said)) = b else { a.more |= a.hits.len() > limit; a.hits.truncate(limit); return Ok((a, None)) };
+        let n = a.hits.len();
+        for h in b.hits { if a.hits.iter().all(|x| x.ih != h.ih) { a.hits.push(h); } }
+        a.more |= b.more || a.hits.len() > limit;
+        a.hits.truncate(limit);
+        (a.rounds, a.reads, a.bytes) = (a.rounds + b.rounds, a.reads + b.reads, a.bytes + b.bytes);
+        let said = (a.hits.len() > n).then_some(said);
+        Ok((a, said))
+    }
+
+    pub fn near(&self, words: &[&str]) -> Result<Vec<Vec<bdx_index::vary::Near>>> {
+        let Some(p) = self.circle.parts.iter().max_by_key(|p| p.meta.torrents) else { return Ok(vec![vec![]; words.len()]) };
+        Search::new(&Part { cdn: self, path: p.path.clone() }, &p.meta).near(words)
+    }
+
     /// What mistyped words may stand for, from the largest part.
     pub fn hints(&self, words: &[&str]) -> Result<Vec<Vec<(String, u32)>>> {
         let Some(p) = self.circle.parts.iter().max_by_key(|p| p.meta.torrents) else { return Ok(vec![vec![]; words.len()]) };

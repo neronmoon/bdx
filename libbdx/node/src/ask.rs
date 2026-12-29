@@ -1,6 +1,6 @@
 //! A search through the network: neighbours whose segments together make the whole circle are asked at once, a copy on a CDN
 //! at the same time; for every piece of the circle the first answer counts. Who is silent is asked past.
-use crate::store::part_of;
+use crate::store::{part_of, Store};
 use crate::wire;
 use anyhow::Result;
 use bdx_index::bencode::B;
@@ -10,6 +10,7 @@ use rand::Rng;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -21,17 +22,29 @@ const SHARE: u32 = 65536 / 64;
 /// Rows of the first answer: most of them do not get to the top anyway.
 const ROWS: usize = 3;
 const PATIENCE: Duration = Duration::from_secs(4);
+/// A copy that takes longer (ms) is spared for so long.
+const SLOW: u32 = 1200;
+const SPARE: Duration = Duration::from_millis(400);
 
 /// The whole index elsewhere: a copy on a CDN. Answers with rows and whether there are more.
 pub type Whole = Arc<dyn Fn(Query, usize) -> Pin<Box<dyn Future<Output = Result<(Vec<Hit>, bool)>> + Send>> + Send + Sync>;
 
+/// The same copy about words.
+pub type NearWhole = Arc<dyn Fn(Vec<String>) -> Pin<Box<dyn Future<Output = Result<Vec<Vec<bdx_index::vary::Near>>>> + Send>> + Send + Sync>;
+
 pub struct Asker {
+    pub near_whole: Option<NearWhole>,
     pub net: Arc<Net>,
     pub whole: Option<Whole>,
     /// Ends the search even if someone is still silent.
     pub limit: Duration,
     /// Of a hundred ranges so many are asked twice, to see whether a node hides something.
     pub doubt: u32,
+    /// What this node keeps itself.
+    pub own: Option<Arc<Store>>,
+    /// How long the copy took lately, in ms; on a slow line it is asked only for what nodes have not answered.
+    pace: AtomicU32,
+    count: AtomicU32,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -51,7 +64,7 @@ struct Job { peer: Arc<Peer>, parts: Seg, since: Instant, wait: Duration, late: 
 /// What a node has shown of its range so far.
 struct Seen { peer: Arc<Peer>, parts: Seg, rows: usize, more: bool, last: Option<(u32, [u8; 20])>, busy: bool }
 
-enum Got { Node(usize, Result<B>), Whole(Result<(Vec<Hit>, bool)>), More(usize, usize, Result<B>) }
+enum Got { Node(usize, Result<B>), Whole(Option<Duration>, Result<(Vec<Hit>, bool)>), Own(Seg, Result<bdx_index::search::Found>), More(usize, usize, Result<B>) }
 
 /// How a row stands in the list: many peers first.
 fn rank(peers: u32, ih: &[u8; 20]) -> (std::cmp::Reverse<u32>, [u8; 20]) { (std::cmp::Reverse(peers), *ih) }
@@ -102,7 +115,7 @@ pub fn cover(peers: &[(Arc<Peer>, Seg, Duration)], s: Seg, avoid: &HashSet<Id>) 
 }
 
 impl Asker {
-    pub fn new(net: Arc<Net>, whole: Option<Whole>) -> Asker { Asker { net, whole, limit: Duration::from_secs(1), doubt: 5 } }
+    pub fn new(net: Arc<Net>, whole: Option<Whole>) -> Asker { Asker { near_whole: None, net, whole, limit: Duration::from_secs(1), doubt: 5, own: None, pace: Default::default(), count: Default::default() } }
 
     pub async fn find(&self, q: &Query, limit: usize) -> Answer { self.watch(q, limit, None).await }
 
@@ -129,7 +142,13 @@ impl Asker {
             jobs.push(Some(Job { peer: peer.clone(), parts, since: Instant::now(), wait, late: false }));
             run.spawn(async move { Got::Node(i, peer.ask("find", b, PATIENCE).await) });
         };
-        let begin = Seg { from: rand::random(), len: 65536 };
+        let mut begin = Seg { from: rand::random(), len: 65536 };
+        // our own records are the nearest
+        if let Some(s) = self.own.as_ref().filter(|s| s.seg().len > 0) {
+            let (s, q, seg) = (s.clone(), q.clone(), s.seg());
+            begin = Seg { from: seg.from.wrapping_add(seg.len as u16), len: 65536 - seg.len };
+            run.spawn(async move { Got::Own(seg, tokio::task::spawn_blocking(move || s.find(&q, seg, limit)).await.unwrap_or_else(|e| Err(e.into()))) });
+        }
         let (first, _) = cover(&peers, begin, &tried);
         for (p, s) in first {
             if rand::thread_rng().gen_range(0..100) < self.doubt {
@@ -139,7 +158,18 @@ impl Asker {
             ask(&mut run, &mut jobs, p, s);
             a.asked += 1;
         }
-        if let Some(w) = &self.whole { let f = w(q.clone(), limit); run.spawn(async move { Got::Whole(f.await) }); }
+        let enough = Arc::new(AtomicBool::new(false));
+        if let Some(w) = &self.whole {
+            // now and then it is tried at once: the line may be better now
+            let spare = !peers.is_empty() && self.pace.load(Relaxed) > SLOW && self.count.fetch_add(1, Relaxed) % 20 != 19;
+            let (w, q, enough) = (w.clone(), q.clone(), enough.clone());
+            run.spawn(async move {
+                if spare { tokio::time::sleep(self::SPARE).await; if enough.load(Relaxed) { return Got::Whole(None, Err(anyhow::anyhow!("not needed"))); } }
+                let t = Instant::now();
+                let r = w(q, limit).await;
+                Got::Whole(Some(t.elapsed()), r)
+            });
+        }
         loop {
             // the first rows of a node may all be at the top: then it has to show more
             if rows.len() >= limit || circle.left == 0 {
@@ -156,6 +186,7 @@ impl Asker {
                 }
             }
             let now = Instant::now();
+            enough.store(circle.left == 0, Relaxed);
             // done: every place is answered for and nobody owes us rows for the top
             if a.whole && circle.left == 0 || circle.left == 0 && !seen.iter().any(|s| s.busy) || run.is_empty() || now >= end { break; }
             let wake = jobs.iter().flatten().filter(|j| !j.late).map(|j| j.since + j.wait).min().unwrap_or(end).min(end);
@@ -184,7 +215,17 @@ impl Asker {
                     }
                     if let Some(t) = &tell { let _ = t.send(top(&rows, limit)); }
                 }
-                Some(Ok(Got::Whole(Ok((v, more))))) => {
+                Some(Ok(Got::Own(seg, r))) => match r {
+                    Ok(f) => {
+                        circle.mark(seg);
+                        a.more |= f.more;
+                        for h in f.hits { rows.entry(h.ih).and_modify(|x| x.peers = x.peers.max(h.peers)).or_insert(h); }
+                        if let Some(t) = &tell { let _ = t.send(top(&rows, limit)); }
+                    }
+                    Err(_) => redo.push(seg),
+                },
+                Some(Ok(Got::Whole(took, Ok((v, more))))) => {
+                    if let Some(t) = took { let p = self.pace.load(Relaxed); let t = t.as_millis() as u32; self.pace.store(if p == 0 { t } else { (p * 3 + t) / 4 }, Relaxed); }
                     a.whole = true;
                     a.more |= more;
                     for h in v { rows.entry(h.ih).and_modify(|x| x.peers = x.peers.max(h.peers)).or_insert(h); }
@@ -214,9 +255,54 @@ impl Asker {
         a.more |= seen.iter().any(|s| s.more) || rows.len() > limit;
         a.checked = if a.whole { 65536 } else { 65536 - circle.left };
         a.hits = top(&rows, limit);
+        // it has not come in time: that says something about the line too
+        if self.whole.is_some() && !a.whole && start.elapsed() >= self.limit { let p = self.pace.load(Relaxed); self.pace.store((p * 3 + 2 * self.limit.as_millis() as u32) / 4, Relaxed); }
         // answers on their way are of no use to anyone
         run.abort_all();
         a
+    }
+
+    /// The query as a person typed it: when little is found, also in another layout, transliterated, with typos corrected.
+    pub async fn search(&self, text: &str, limit: usize, tell: Option<mpsc::UnboundedSender<Vec<Hit>>>) -> (Answer, Option<String>) {
+        use bdx_index::vary;
+        let wide = vary::wider(text, limit);
+        let mut a = self.watch(&vary::written(text), wide, tell).await;
+        vary::order(text, &mut a.hits);
+        let d = vary::doubts(text);
+        let mut said = None;
+        if a.hits.len() < vary::FEW.min(limit) && !d.is_empty() {
+            if let Some((q, s)) = vary::second(text, &d, &self.near(&d).await) {
+                let b = self.watch(&q, wide, None).await;
+                let n = a.hits.len();
+                for h in b.hits { if a.hits.iter().all(|x| x.ih != h.ih) { a.hits.push(h); } }
+                if a.hits.len() > n { said = Some(s); }
+                a.more |= b.more;
+            }
+        }
+        a.more |= a.hits.len() > limit;
+        a.hits.truncate(limit);
+        (a, said)
+    }
+
+    /// What several nodes know about words: counts add up, they keep different torrents.
+    async fn near(&self, words: &[String]) -> Vec<Vec<bdx_index::vary::Near>> {
+        let mut sum: Vec<HashMap<String, (u32, usize)>> = vec![HashMap::new(); words.len()];
+        let mut run: JoinSet<Option<Vec<Vec<bdx_index::vary::Near>>>> = JoinSet::new();
+        let mut peers = self.net.peers();
+        peers.sort_by_key(|p| (std::cmp::Reverse(p.card().seg.len / 1000), p.rtt()));
+        for p in peers.into_iter().filter(|p| p.card().seg.len > 0).take(8) {
+            let b = B::dict([("words", B::List(words.iter().map(B::str).collect()))]);
+            run.spawn(async move {
+                let r = p.ask("near", b, Duration::from_millis(700)).await.ok()?;
+                r.get("near")?.list()?.iter().map(|v| v.list()?.iter().take(12).map(|n| { let n = n.list()?; Some((n.first()?.text()?.to_string(), n.get(1)?.int()?.clamp(0, 1 << 24) as u32, n.get(2)?.int()?.clamp(0, 9) as usize)) }).collect()).collect()
+            });
+        }
+        if let Some(s) = self.own.clone() { let w = words.to_vec(); run.spawn(async move { tokio::task::spawn_blocking(move || s.near(&w.iter().map(|w| w.as_str()).collect::<Vec<_>>()).ok()).await.ok()? }); }
+        if let Some(f) = &self.near_whole { let f = f(words.to_vec()); run.spawn(async move { tokio::time::timeout(Duration::from_millis(1500), f).await.ok()?.ok() }); }
+        while let Some(r) = run.join_next().await {
+            for (i, v) in r.ok().flatten().unwrap_or_default().into_iter().enumerate().take(words.len()) { for (w, n, k) in v { let e = sum[i].entry(w).or_insert((0, k)); e.0 += n; } }
+        }
+        sum.into_iter().map(|m| { let mut v: Vec<_> = m.into_iter().map(|(w, (n, k))| (w, n, k)).collect(); v.sort_by(|a, b| (a.2, std::cmp::Reverse(a.1), &a.0).cmp(&(b.2, std::cmp::Reverse(b.1), &b.0))); v }).collect()
     }
 
     /// Rows of an answer; None when the node breaks the rules. How many there were and the last of them.

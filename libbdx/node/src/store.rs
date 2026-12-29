@@ -320,6 +320,12 @@ impl Store {
         Ok(f)
     }
 
+    /// Words near these, with the words themselves.
+    pub fn near(&self, words: &[&str]) -> Result<Vec<Vec<bdx_index::vary::Near>>> {
+        let Some(l) = self.state.read().unwrap().layers.iter().max_by_key(|l| l.keys.len()).cloned() else { return Ok(vec![vec![]; words.len()]) };
+        Search::new(&l.disk, &l.meta).near(words)
+    }
+
     /// Words a mistyped one may stand for.
     pub fn hints(&self, words: &[&str]) -> Result<Vec<Vec<(String, u32)>>> {
         let Some(l) = self.state.read().unwrap().layers.iter().max_by_key(|l| l.keys.len()).cloned() else { return Ok(vec![vec![]; words.len()]) };

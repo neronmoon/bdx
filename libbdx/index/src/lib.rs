@@ -17,4 +17,5 @@ pub mod codec;
 pub mod dump;
 pub mod search;
 pub mod text;
+pub mod vary;
 mod ucd;

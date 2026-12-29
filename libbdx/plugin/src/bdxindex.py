@@ -57,6 +57,7 @@ class Query:
 
     def __init__(self, s):
         self.terms, self.without, self.phrases = [], [], []
+        self.ways = {}  # word -> what else will do for it
         for i, part in enumerate(re.split('["“”„«»]', s)):
             if i % 2:
                 ws = words(part)
@@ -72,18 +73,20 @@ class Query:
         for w in ws:
             if w[:WORD_MAX] not in self.terms: self.terms.append(w[:WORD_MAX])
 
+    def any(self, t): return [t] + self.ways.get(t, [])
+
     def matches(self, g):
         """Files of a group that answer. The words may stand in the torrent's name and in the path, a phrase in one of them."""
         seq = words(g["name"])
         has = keys(seq)
         if any(w in has for w in self.without): return []
-        left = [t for t in self.terms if t not in has]
+        left = [t for t in self.terms if not any(x in has for x in self.any(t))]
         if not left and not self.without and not self.phrases: return g["files"]
         out = []
         for f in g["files"]:
             fseq = words(f["path"])
             fhas = keys(fseq)
-            if (all(kind(f["path"]) == t[5:] if t.startswith("kind:") else str(f["size"]) == t[5:].lstrip("0") if t.startswith("size:") else t in fhas for t in left)
+            if (all(kind(f["path"]) == t[5:] if t.startswith("kind:") else str(f["size"]) == t[5:].lstrip("0") if t.startswith("size:") else any(x in fhas for x in self.any(t)) for t in left)
                     and not any(w in fhas for w in self.without)
                     and all(any(s[i:i + len(p)] == p for s in (seq, fseq) for i in range(len(s) - len(p) + 1)) for p in self.phrases)):
                 out.append(f)
@@ -239,6 +242,27 @@ class Index:
             out.append(got)
         return out
 
+    def near(self, ws):
+        """word -> words of the index near it: (word, groups, letters that differ)"""
+        n = self.meta["hint_pages"]
+        ks = {w: {zlib.crc32(x.encode()) for x in {w} | {w[:i] + w[i + 1:] for i in range(len(w))}} for w in ws if len(w) >= 4}
+        pages = self._pages("hint", n, {k for v in ks.values() for k in v}, True) if ks else {}
+        out = {}
+        for w, v in ks.items():
+            got, far = {}, 2 if len(w) >= 8 else 1
+            for raw in {id(r): r for k in v for r in pages[k * n >> 32]}.values():
+                i = 0
+                while i < len(raw):
+                    x, i = _str(raw, i)
+                    c = raw[i]
+                    i += 1
+                    if x in got: continue
+                    x = x.decode("utf-8", "replace")
+                    d = osa(w, x, far)
+                    if d <= far: got[x] = (x, int(2 ** ((c - 1) / 4) + 0.5) if c else 0, d)
+            out[w] = list(got.values())
+        return out
+
     def sector(self, b):
         raw = self._unpack(b[2:2 + (b[0] | b[1] << 8)])
         n = raw[0] | raw[1] << 8
@@ -249,7 +273,8 @@ class Index:
         if isinstance(q, str): q = Query(q)
         self.rounds = self.reads = self.bytes = 0
         if not q.terms: return [], False
-        sets = self._lists(q.terms)
+        flat = iter(self._lists([x for t in q.terms for x in q.any(t)]))
+        sets = [[l for _ in q.any(t) for l in next(flat)] for t in q.terms]
         if not all(sets): return [], False
         sets.sort(key=lambda s: sum(l.count for l in s))
         far = [l for s in sets for l in s if l.whole is None]
@@ -336,6 +361,87 @@ class Index:
             h["files"] = h["files"][:64]
             if tell and h["tid"] not in told: tell(h)
         return out, more
+
+
+# other ways to write a query: see libbdx/index/src/vary.rs
+_EN = "qwertyuiop[]asdfghjkl;'zxcvbnm,.`QWERTYUIOP{}ASDFGHJKL:\"ZXCVBNM<>~"
+_RU = "йцукенгшщзхъфывапролджэячсмитьбюёЙЦУКЕНГШЩЗХЪФЫВАПРОЛДЖЭЯЧСМИТЬБЮЁ"
+_TO_LATIN = dict(zip("абвгдежзийклмнопрстуфхцчшщъыьэюя", "a b v g d e zh z i y k l m n o p r s t u f h ts ch sh sch  y  e yu ya".split(" ")))
+_TO_CYR = [x.split("=") for x in "shch=щ sch=щ zh=ж kh=х ch=ч sh=ш ts=ц yu=ю ju=ю ya=я ja=я yo=ё iy=ий yy=ый a=а b=б c=ц d=д e=е f=ф g=г h=х i=и j=й k=к l=л m=м n=н o=о p=п r=р s=с t=т u=у v=в w=в y=ы z=з".split()]
+FEW = 20
+
+
+def other_layout(s):
+    ru = sum(c in _RU for c in s) > sum(c.isascii() and c.isalpha() for c in s)
+    t = str.maketrans(*(_RU, _EN) if ru else (_EN, _RU))
+    return " ".join(w if w.startswith(("kind:", "size:")) else w.translate(t) for w in s.split(" "))
+
+
+def translit(w):
+    if not any(c in _TO_LATIN for c in w): return None
+    t = "".join(_TO_LATIN.get(c, c) for c in w)
+    return t if len(t) > 1 and t != w else None
+
+
+def cyrillic(w):
+    if len(w) < 4 or not re.fullmatch("[a-z]+", w): return None
+    out = ""
+    while w:
+        a, b = next(((a, b) for a, b in _TO_CYR if w.startswith(a)), (None, None))
+        if a is None: return None
+        out += "й" if a == "y" and out[-1:] in tuple("аеиоуыэюя") else b
+        w = w[len(a):]
+    return (words(out) or [out])[0]
+
+
+def _long(w): return not w.startswith(("kind:", "size:")) and len(w) >= 4 and not w.isnumeric()
+
+
+def written(s):
+    q = Query(s)
+    held = {w[:WORD_MAX] for p in q.phrases for w in p}
+    for t in q.terms:
+        l = translit(t)
+        if l and t not in held and not t.startswith(("kind:", "size:")): q.ways[t] = [l]
+    return q
+
+
+def doubts(s):
+    v = [x for t in Query(s).terms for x in (cyrillic(t), t) if x]
+    if not re.search('["“”„«»]', s): v += Query(other_layout(s)).terms
+    return list(dict.fromkeys(w for w in v if _long(w)))
+
+
+def second(s, near):
+    """What else could be meant; near: word -> [(word of the index, groups, letters that differ)]"""
+    own = lambda w: next((n for _, n, k in near.get(w, ()) if not k), 0)
+    o = other_layout(s)
+    l = [w for w in Query(o).terms if _long(w)]
+    if l and all(own(w) for w in l) and not any(_long(w) and own(w) for w in Query(s).terms): return written(o)
+    q, found = written(s), False
+    held = {w[:WORD_MAX] for p in q.phrases for w in p}
+    for t in q.terms:
+        if not _long(t) or t in held: continue
+        n, c = own(t), cyrillic(t)
+        fix = sorted((x for x in near.get(t, ()) if x[2] and (not n or x[2] == 1 and x[1] // 100 >= n)), key=lambda x: (x[2], -x[1], x[0]))
+        add = [w for w in ([c] if c and own(c) else []) + [x[0] for x in fix[:1 if n else 3]] if w not in q.any(t)]
+        if add: q.ways[t] = q.ways.get(t, []) + add; found = True
+    return q if found else None
+
+
+def osa(a, b, most):
+    """Letters added, lost, replaced or swapped with the next one."""
+    if abs(len(a) - len(b)) > most: return most + 1
+    p2, p = None, list(range(len(b) + 1))
+    for i, x in enumerate(a, 1):
+        c = [i]
+        for j, y in enumerate(b, 1):
+            v = min(p[j] + 1, c[-1] + 1, p[j - 1] + (x != y))
+            if p2 and j > 1 and x == b[j - 2] and a[i - 2] == y: v = min(v, p2[j - 2] + 1)
+            c.append(v)
+        if min(c) > most: return most + 1
+        p2, p = p, c
+    return p[-1]
 
 
 def open_folder(folder, dictionary):

@@ -94,7 +94,9 @@ fn is_dead(d: &Dead, l: &Layer, ih: &Ih) -> bool { d.get(&l.id).is_some_and(|d| 
 
 pub struct Store { dir: PathBuf, state: RwLock<State>, log: Mutex<std::fs::File>, building: Mutex<()>,
     /// The stretch of our segment that is complete, when it is not all of it.
-    ready: Mutex<Option<Seg>> }
+    ready: Mutex<Option<Seg>>,
+    /// Hears about every new torrent.
+    pub tell: std::sync::OnceLock<Box<dyn Fn(&Tor) + Send + Sync>> }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Put { New, Same, /// another record of the same torrent is here already
@@ -198,7 +200,7 @@ impl Store {
         let log = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
         // half a line at the end: it was being written when we were killed
         if at < old.len() { log.set_len(at as u64)?; }
-        Ok(Store { dir: dir.into(), state: RwLock::new(s), log: Mutex::new(log), building: Mutex::new(()), ready: Mutex::new(ready) })
+        Ok(Store { dir: dir.into(), state: RwLock::new(s), log: Mutex::new(log), building: Mutex::new(()), ready: Mutex::new(ready), tell: Default::default() })
     }
 
     fn write(&self, b: &B) -> Result<()> {
@@ -237,6 +239,7 @@ impl Store {
     pub fn put(&self, t: Tor) -> Result<Put> {
         { let s = self.state.read().unwrap(); if !s.keeps(&t.ih) { return Ok(Put::Foreign); } if let Some(had) = s.sum_of(&t.ih) { return Ok(if had == sum(&t) { Put::Same } else { Put::Differs }); } }
         self.write(&B::dict([("a", pack(&t))]))?;
+        if let Some(f) = self.tell.get() { f(&t); }
         Ok(Put::New)
     }
 

@@ -12,7 +12,8 @@ const WAITING: usize = 200;
 const ROWS: usize = 200;
 
 pub struct Served { /// Takes new torrents, if this node does it.
-    pub gather: std::sync::OnceLock<Arc<crate::gather::Gather>>, store: Arc<Store>, turn: Semaphore, waiting: Semaphore }
+    pub gather: std::sync::OnceLock<Arc<crate::gather::Gather>>, /// Releases, chats and subscriptions.
+    pub social: std::sync::OnceLock<Arc<crate::social::Social>>, store: Arc<Store>, turn: Semaphore, waiting: Semaphore }
 
 fn seg_of(b: &B, k: &str) -> Result<Seg, Refusal> { Seg::read(b.get(k).ok_or_else(|| Refusal::Bad(format!("no {k}")))?).map_err(Refusal::bad) }
 fn ihs(b: &B, k: &str, most: usize) -> Result<Vec<Ih>, Refusal> {
@@ -33,7 +34,7 @@ pub fn common(a: Seg, b: Seg) -> Seg {
 
 impl Served {
     pub fn start(net: &Net, store: Arc<Store>) -> Arc<Served> {
-        let s = Arc::new(Served { gather: Default::default(), store, turn: Semaphore::new(AT_ONCE), waiting: Semaphore::new(WAITING) });
+        let s = Arc::new(Served { gather: Default::default(), social: Default::default(), store, turn: Semaphore::new(AT_ONCE), waiting: Semaphore::new(WAITING) });
         let me = s.clone();
         net.serve(Arc::new(move |p, b| { let me = me.clone(); Box::pin(async move { me.answer(p, b).await }) }));
         s
@@ -106,6 +107,7 @@ impl Served {
                 self.work(move |s| Ok(B::dict([("keys", B::Bytes(s.list(p).iter().flat_map(|x| x.0.iter().copied().chain(x.1)).collect()))]))).await
             }
             q @ ("offer" | "record" | "checked") => match self.gather.get() { Some(g) => g.answer(&p, q, &b).await, None => Err(Refusal::NotMine) },
+            q @ ("releases" | "put" | "msgs" | "read" | "dsync" | "dlist" | "dget" | "sub" | "unsub" | "event") => match self.social.get() { Some(s) => s.answer(&p, q, &b).await, None => Err(Refusal::NotMine) },
             q => Err(Refusal::Bad(format!("no such request: {q}"))),
         }
     }

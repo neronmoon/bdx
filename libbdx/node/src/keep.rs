@@ -66,13 +66,14 @@ pub struct Keeper {
     /// Comparisons in a row with those who are not complete themselves.
     unsure: AtomicU64,
     pub gather: std::sync::OnceLock<Arc<crate::gather::Gather>>,
+    pub social: std::sync::OnceLock<Arc<crate::social::Social>>,
     stop: AtomicBool,
     born: Instant,
 }
 
 impl Keeper {
     pub fn start(net: Arc<Net>, store: Arc<Store>, rules: Rules, first: Vec<SocketAddr>) -> Arc<Keeper> {
-        let k = Arc::new(Keeper { net, store, rules, known: Default::default(), first: Mutex::new(first), raw: Default::default(), moved: Default::default(), fetched: Default::default(), differ: Default::default(), bulk: Default::default(), bulk_failed: Default::default(), unsure: Default::default(), gather: Default::default(), stop: Default::default(), born: Instant::now() });
+        let k = Arc::new(Keeper { net, store, rules, known: Default::default(), first: Mutex::new(first), raw: Default::default(), moved: Default::default(), fetched: Default::default(), differ: Default::default(), bulk: Default::default(), bulk_failed: Default::default(), unsure: Default::default(), gather: Default::default(), social: Default::default(), stop: Default::default(), born: Instant::now() });
         k.net.set_seg(k.store.seg());
         // what was not finished in the last run
         { let (s, r) = (k.store.seg(), k.store.ready()); let mut raw = k.raw.lock().unwrap(); for i in 0..s.len { let p = s.from.wrapping_add(i as u16); if !r.has(p) { raw.insert(p); } } }
@@ -220,6 +221,7 @@ impl Keeper {
         let what = match raw { Some(x) => { let l = theirs.len - x.wrapping_sub(theirs.from) as u32; common(Seg { from: x, len: l.min(1024) }, seg) } None => common(seg, theirs) };
         // both segments may meet at two ends; one end at a time is enough
         let done = self.compare(&p, what).await?;
+        if let Some(s) = self.social.get() { let _ = s.compare(&p, what).await; }
         let mut r = self.raw.lock().unwrap();
         if done { for i in 0..what.len { r.remove(&what.from.wrapping_add(i as u16)); } }
         Ok(!r.is_empty())

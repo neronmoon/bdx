@@ -1,6 +1,6 @@
 //! The index read over BitTorrent, for when no HTTP mirror answers: the publisher's newest manifest is found through the
 //! DHT (a BEP 44/46 item signed with its key), segments and dictionaries are torrents. Only the pieces a search needs
-//! are downloaded, and every piece is checked against its SHA-1 before a byte of it is used.
+//! are downloaded, and every piece is checked against its hash before a byte of it is used.
 
 use anyhow::{anyhow, bail, Result};
 use bt::bencode::{bstr, B};
@@ -62,7 +62,7 @@ async fn piece(t: &Arc<Torrent>, info: &Info, p: u32) -> Result<Vec<u8>> {
                 at += n as u64;
             }
         }
-        if <[u8; 20]>::from(Sha1::digest(&buf)) == info.hashes[p as usize] { return Ok(buf); }
+        if t.check(info, p, &buf) == Some(true) { return Ok(buf); }
         // the library drops a bad piece too and asks other peers for it
         if Instant::now() >= end { bail!("piece {p}: only bad copies"); }
         tokio::time::sleep(Duration::from_millis(100)).await;

@@ -1,27 +1,34 @@
-//! bdx search client: the live index (every segment of <base>/manifest.json) searched in at most two rounds of
-//! parallel HTTP range reads per segment. A port of client/common.py, client/client.py and client/index.py that
-//! gives the same results as the Python client.
+//! bdx search client: the live index (every segment of <base>/manifest.json) searched with a few rounds of parallel
+//! HTTP range reads. words.rs knows the words of the index, plan.rs what a query means, engine.rs runs it.
 
+mod assets;
+mod banned;
 pub mod client;
 pub mod common;
+mod engine;
+pub mod fold;
 pub mod files;
+mod h2;
 pub mod http;
 pub mod p2p;
+pub mod plan;
+pub mod titles;
 mod ucd;
+pub mod words;
 
 use anyhow::{anyhow, bail, Result};
-use client::{Client, SegHit};
+use client::Client;
 use http::{Counters, Remote};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const BASE: &str = "https://bdx.balc.one/live";
 /// Key of the publisher of BASE: its manifest must be signed with it, and it finds the index in the DHT.
 pub const BASE_KEY: &str = "25ffabeb478c7bd86aecfdcaefebde1aae5a4d01f65b6a648d46a6221f687e3f";
 /// Torrents kept per result (across segments).
 const MAX_REFS: usize = 32;
-/// Full exact matches that make the typo pass unnecessary (see Index::search).
+/// With this many full answers nothing is guessed: no typos, forms, completions.
 pub const MIN_EXACT: usize = 20;
 pub const TRACKERS: [&str; 4] = [
     "udp://tracker.opentrackr.org:1337/announce",
@@ -45,12 +52,29 @@ pub struct Hit {
 }
 
 /// Cost of one search: wall time, rounds (max over segments), requests and kilobytes (sums).
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Stat {
     pub ms: f64,
     pub rounds: u32,
     pub reqs: u32,
     pub kb: f64,
+    /// The query as it was understood when typed in the wrong keyboard layout.
+    pub layout: Option<String>,
+    /// What stood in for words that the index does not have.
+    pub also: Vec<String>,
+    /// `Index::search_quick` left something unread.
+    pub more: bool,
+}
+
+impl Stat {
+    /// What to tell the user about how the query was taken; None: as typed.
+    pub fn note(&self) -> Option<String> {
+        match (&self.layout, self.also.is_empty()) {
+            (Some(q), _) => Some(format!("searched for \"{q}\"")),
+            (None, false) => Some(format!("also searched for {}", self.also.join(", "))),
+            _ => None,
+        }
+    }
 }
 
 /// All segments of the live index; a search runs on every segment at once and merges the results.
@@ -58,6 +82,10 @@ pub struct Index {
     pub base: String,
     mf: Value,
     cls: Vec<Client>,
+    words: assets::Asset<words::Words>,
+    titles: assets::Asset<titles::Titles>,
+    /// A query that is a well-known film finds its video first; not for a music client.
+    pub films: bool,
     /// per feed: name, the mirror its manifest came from, segments, verified (signature checked)
     pub feeds: Vec<(String, String, usize, bool)>,
 }
@@ -75,7 +103,7 @@ pub struct Feed {
     pub peers: Vec<std::net::SocketAddr>,
 }
 
-pub(crate) fn sha256_hex(b: &[u8]) -> String {
+pub fn sha256_hex(b: &[u8]) -> String {
     use sha2::Digest;
     hex(&sha2::Sha256::digest(b))
 }
@@ -131,12 +159,8 @@ fn fetch_json(agent: &ureq::Agent, url: &str) -> Result<Value> {
     let mut last = None;
     for i in 0..4 {
         let t = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        let r = agent.get(&format!("{url}?{t}")).call().map_err(anyhow::Error::from).and_then(|mut r| {
-            let st = r.status().as_u16();
-            let b = r.body_mut().with_config().limit(1 << 30).read_to_vec()?;
-            if st != 200 {
-                return Err(anyhow!("{url}: HTTP {st}"));
-            }
+        let r = http::fetch(agent, &format!("{url}?{t}"), None, i).and_then(|(st, b)| {
+            if st != 200 { return Err(anyhow!("{url}: HTTP {st}")); }
             Ok(serde_json::from_slice::<Value>(&b)?)
         });
         match r {
@@ -260,133 +284,17 @@ impl Index {
         let mf = if feeds.len() == 1 && got[0].is_some() { got[0].as_ref().unwrap().0.clone() } else {
             serde_json::json!({"segments": segs_all, "ntorrents": ntor, "ndocs": ndocs, "updated": updated})
         };
-        Ok(Index { base, mf, cls, feeds: info })
+        // the dictionary of the first publisher that has one
+        let whole = |k: &str| got.iter().flatten().find(|g| g.0[k].is_object());
+        let rem = |g: Option<&(Value, bool, Vec<String>, bool)>| g.filter(|g| !g.2.is_empty()).and_then(|g| Remote::mirrors(agent.clone(), &g.2, "", g.0["path"].as_str().unwrap_or(""), 6).ok());
+        let (w, t) = (whole("words"), whole("titles"));
+        let words = assets::Asset::start("words", w.map_or(&Value::Null, |g| &g.0), rem(w), words::Words::open);
+        let titles = assets::Asset::start("titles", t.map_or(&Value::Null, |g| &g.0), rem(t), titles::Titles::open);
+        Ok(Index { base, mf, cls, words, titles, films: true, feeds: info })
     }
 
     pub fn manifest(&self) -> &Value {
         &self.mf
-    }
-
-    /// Top-k results; a trailing '*' searches the last word as a prefix.
-    pub fn search(&self, q: &str, k: usize) -> Result<(Vec<Hit>, Stat)> {
-        let prefix = q.ends_with('*');
-        let q = q.trim_end_matches('*').trim();
-        let t0 = Instant::now();
-        let nwords = common::words(q).into_iter().collect::<std::collections::HashSet<_>>().len().min(64);
-        // one pass over every segment; hits of a segment that lacks some query word found elsewhere count it as missing
-        let pass = |fuzzy: bool| -> Result<(Vec<(Vec<SegHit>, Counters)>, bool)> {
-            let outs = http::par_map(&self.cls, self.cls.len().max(1), |c| {
-                let mut cnt = Counters::default();
-                let mut mask = 0u64;
-                let r = c.search(q, prefix, fuzzy, k, &mut cnt, &mut mask)?;
-                Ok((r, cnt, mask))
-            })?;
-            let all = outs.iter().fold(0u64, |m, o| m | o.2);
-            let active = all.count_ones();
-            let allow: u32 = if active >= 3 { 1 } else { 0 };
-            let every = active as usize == nwords;
-            Ok((outs.into_iter().map(|(hits, cnt, mask)| {
-                let extra = (all & !mask).count_ones();
-                let hits = hits.into_iter().filter_map(|mut h| {
-                    if h.dist / 10 + extra > allow { return None; }
-                    h.dist += 10 * extra;
-                    Some(h)
-                }).collect();
-                (hits, cnt)
-            }).collect(), every))
-        };
-        // Typo lookups cost tens of buckets per word in every segment; with hundreds of segments they made a
-        // search thousands of requests. Exact words first: typo results rank after every full exact match, so
-        // with k full exact matches (distinct files) they cannot reach the top k.
-        let (mut outs, every) = pass(false)?;
-        let mut rounds = outs.iter().map(|o| o.1.rounds).max().unwrap_or(0);
-        let exact: std::collections::HashSet<(&str, u64)> = outs.iter().flat_map(|o| o.0.iter())
-            .filter(|r| r.dist == 0).map(|r| (r.rec.fname.as_str(), r.rec.size)).collect();
-        // BDX_ALWAYS_FUZZY=1: the old single pass, for checking that results do not change
-        // every query word must exist exactly somewhere, or it may be a typo whose fix ranks above partial matches;
-        // past MIN_EXACT full exact matches typo results would only be a tail after them, not worth ~70 requests a segment
-        let enough = every && exact.len() >= k.min(MIN_EXACT) && std::env::var_os("BDX_ALWAYS_FUZZY").is_none();
-        drop(exact);
-        let (mut reqs, mut bytes): (u32, u64) = (outs.iter().map(|o| o.1.reqs).sum(), outs.iter().map(|o| o.1.bytes).sum());
-        if !enough {
-            outs = pass(true)?.0;
-            rounds += outs.iter().map(|o| o.1.rounds).max().unwrap_or(0);
-            reqs += outs.iter().map(|o| o.1.reqs).sum::<u32>();
-            bytes += outs.iter().map(|o| o.1.bytes).sum::<u64>();
-        }
-        let stat = Stat { ms: t0.elapsed().as_secs_f64() * 1000.0, rounds, reqs, kb: bytes as f64 / 1024.0 };
-        // merge: one entry per (name, size), best (distance, -popularity), earlier segment on ties
-        type Rank = (u32, std::cmp::Reverse<u64>);
-        let mut best: Vec<(Rank, usize, &SegHit)> = Vec::new();
-        let mut bix: HashMap<(&str, u64), usize> = HashMap::new();
-        // every segment's torrents of a (name, size): the same file published in several segments is one result
-        // with all its torrents (more swarms to stream from), the best segment's first
-        let mut also: Vec<Vec<(usize, &SegHit)>> = Vec::new();
-        for (si, (res, _)) in outs.iter().enumerate() {
-            for r in res {
-                let key = (r.rec.fname.as_str(), r.rec.size);
-                let rank = (r.dist, std::cmp::Reverse(r.rec.score));
-                match bix.get(&key) {
-                    Some(&i) => {
-                        if rank < best[i].0 {
-                            also[i].push((best[i].1, best[i].2));
-                            best[i] = (rank, si, r);
-                        } else {
-                            also[i].push((si, r));
-                        }
-                    }
-                    None => {
-                        bix.insert(key, best.len());
-                        best.push((rank, si, r));
-                        also.push(vec![]);
-                    }
-                }
-            }
-        }
-        let mut order: Vec<usize> = (0..best.len()).collect();
-        order.sort_by(|&a, &b| best[a].0.cmp(&best[b].0));
-        order.truncate(k);
-        let refs_of = |i: usize| -> Vec<(usize, u64, u64)> {
-            let mut v: Vec<(usize, u64, u64)> = best[i].2.rec.refs.iter().map(|&(t, f)| (best[i].1, t, f)).collect();
-            for (si, r) in &also[i] { v.extend(r.rec.refs.iter().map(|&(t, f)| (*si, t, f))); }
-            v.truncate(MAX_REFS);
-            v
-        };
-        let picked: Vec<((Rank, usize, &SegHit), Vec<(usize, u64, u64)>)> = order.iter().map(|&i| (best[i], refs_of(i))).collect();
-        // infohashes of every torrent that holds each result (one extra parallel read, not part of the search)
-        let mut need: Vec<(usize, u64)> = picked.iter().flat_map(|(_, rs)| rs.iter().map(|&(si, t, _)| (si, t))).collect();
-        need.sort();
-        need.dedup();
-        let mut sis: Vec<usize> = need.iter().map(|x| x.0).collect();
-        sis.dedup();
-        let got = http::par_map(&sis, sis.len().max(1), |&si| {
-            let c = &self.cls[si];
-            let tors = c.root["tors"].as_str().ok_or_else(|| anyhow!("root without tors"))?;
-            let ts: Vec<u64> = need.iter().filter(|x| x.0 == si).map(|x| x.1).collect();
-            let reqs: Vec<http::Req> = ts.iter().map(|&t| (tors.to_string(), t * 20, Some(20))).collect();
-            let bs = c.rem.round(&reqs, &mut Counters::default())?;
-            Ok(ts.into_iter().zip(bs).map(|(t, b)| ((si, t), hex(&b))).collect::<Vec<_>>())
-        })?;
-        let hs: HashMap<(usize, u64), String> = got.into_iter().flatten().collect();
-        let out = picked
-            .into_iter()
-            .map(|((_, _, r), rs)| {
-                let mut torrents: Vec<(String, u32)> = vec![];
-                for (si, t, fi) in rs {
-                    let h = hs[&(si, t)].clone();
-                    if !torrents.iter().any(|x| x.0 == h) { torrents.push((h, fi as u32)); }
-                }
-                Hit {
-                    name: r.rec.fname.clone(),
-                    size: r.rec.size,
-                    peers: r.rec.score.min(u32::MAX as u64) as u32,
-                    torrent: r.rec.tname.clone(),
-                    fuzzy: r.dist != 0,
-                    torrents,
-                }
-            })
-            .collect();
-        Ok((out, stat))
     }
 }
 
@@ -397,9 +305,14 @@ fn hex(b: &[u8]) -> String {
 }
 
 /// Magnet link of a hit's first torrent, the file selected with so=.
-pub fn magnet(h: &Hit) -> Option<String> {
+pub fn magnet(h: &Hit) -> Option<String> { magnet_as(h, None) }
+
+/// v2: the full SHA-256 of a v2 torrent. The index has only its first 20 bytes, which other clients take for a v1 hash;
+/// the rest is known once the torrent's metadata is here.
+pub fn magnet_as(h: &Hit, v2: Option<&[u8; 32]>) -> Option<String> {
     let (ih, fi) = h.torrents.first()?;
-    let mut s = format!("magnet:?xt=urn:btih:{ih}&dn={}&so={fi}", quote(&h.torrent, "/"));
+    let xt = v2.map_or(format!("btih:{ih}"), |x| format!("btmh:1220{}", hex(x)));
+    let mut s = format!("magnet:?xt=urn:{xt}&dn={}&so={fi}", quote(&h.torrent, "/"));
     for t in TRACKERS {
         s += &format!("&tr={}", quote(t, ""));
     }

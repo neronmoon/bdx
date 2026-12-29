@@ -2,7 +2,7 @@
 name = "bdx-search"
 version = "0.1.0"
 edition = "2021"
-description = "bdx live index search client (port of client/common.py, client.py, index.py)"
+description = "Search client of the bdx index: static files read with HTTP range requests"
 
 [lib]
 name = "bdx_search"
@@ -14,7 +14,11 @@ sha1 = "0.10"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time"] }
 base64 = "0.22"
 blake2 = "0.10"
+fst = { version = "0.4" }
+levenshtein_automata = "0.2"
+memmap2 = "0.9"
 ed25519-dalek = "2"
+reqwest = { version = "0.12", default-features = false, features = ["http2", "rustls-tls"] }
 sha2 = "0.10"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 serde_json = "1"

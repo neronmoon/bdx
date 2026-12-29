@@ -4,7 +4,7 @@ use crate::serve::common;
 use crate::store::{unpack, Ih, Put, Store, Sum};
 use anyhow::{Context, Result};
 use bdx_index::bencode::B;
-use bdx_net::proto::PARTS;
+use bdx_net::proto::{self, PARTS};
 use bdx_net::{Card, Id, Net, Peer, Seg};
 use rand::seq::SliceRandom;
 use rand::Rng;
@@ -15,6 +15,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const WAIT: Duration = Duration::from_secs(20);
+/// For an answer that is short and made of what is already counted.
+const SOON: Duration = Duration::from_secs(6);
 
 #[derive(Clone, Debug)]
 pub struct Rules {
@@ -45,6 +47,9 @@ const PART_BYTES: u64 = 500_000;
 pub type Bulk = Arc<dyn Fn(u16, u32) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<bdx_index::build::Tor>>> + Send>> + Send + Sync>;
 /// With fewer holders a part is taken from the copy: newcomers must not all wait for one node.
 const HOLDERS: usize = 3;
+/// Comparisons that failed in a row before a neighbour is no longer taken for a holder.
+const STRIKES: u32 = 3;
+const DAY: Duration = Duration::from_secs(86400);
 
 struct Known { card: Card, heard: Instant, failed: u32, tried: Option<Instant> }
 
@@ -67,6 +72,8 @@ pub struct Keeper {
     /// Set once, right after the start.
     pub bulk: std::sync::OnceLock<Bulk>,
     bulk_failed: Mutex<Option<Instant>>,
+    /// Those who failed to compare: how many times in a row, and when the last was. A card may promise anything.
+    silent: Mutex<HashMap<Id, (u32, Instant)>>,
     /// Comparisons in a row with those who are not complete themselves.
     unsure: AtomicU64,
     pub gather: std::sync::OnceLock<Arc<crate::gather::Gather>>,
@@ -77,7 +84,7 @@ pub struct Keeper {
 
 impl Keeper {
     pub fn start(net: Arc<Net>, store: Arc<Store>, rules: Rules, first: Vec<SocketAddr>) -> Arc<Keeper> {
-        let k = Arc::new(Keeper { net, store, limit: AtomicU64::new(rules.limit), rest: Default::default(), rules, known: Default::default(), first: Mutex::new(first), raw: Default::default(), moved: Default::default(), fetched: Default::default(), differ: Default::default(), bulk: Default::default(), bulk_failed: Default::default(), unsure: Default::default(), gather: Default::default(), social: Default::default(), stop: Default::default(), born: Instant::now() });
+        let k = Arc::new(Keeper { net, store, limit: AtomicU64::new(rules.limit), rest: Default::default(), rules, known: Default::default(), first: Mutex::new(first), raw: Default::default(), moved: Default::default(), fetched: Default::default(), differ: Default::default(), bulk: Default::default(), bulk_failed: Default::default(), silent: Default::default(), unsure: Default::default(), gather: Default::default(), social: Default::default(), stop: Default::default(), born: Instant::now() });
         k.net.set_seg(k.store.seg());
         // what was not finished in the last run
         { let (s, r) = (k.store.seg(), k.store.ready()); let mut raw = k.raw.lock().unwrap(); for i in 0..s.len { let p = s.from.wrapping_add(i as u16); if !r.has(p) { raw.insert(p); } } }
@@ -167,13 +174,19 @@ impl Keeper {
         while run.join_next().await.is_some() {}
     }
 
+    /// How many times in a row each of those failed.
+    pub fn strikes(&self) -> Vec<u32> { self.silent.lock().unwrap().values().map(|x| x.0).collect() }
+
+    /// It says that it keeps something, but has not shown it so many times in a row.
+    fn is_silent(&self, id: &Id, times: u32) -> bool { self.silent.lock().unwrap().get(id).is_some_and(|s| s.0 >= times) }
+
     /// Nodes that surely are there: connected now, or heard of lately and not in vain.
     fn alive(&self) -> Vec<(Seg, [u8; 7])> {
         let fresh = self.rules.every * 20;
         let net = |c: &Card| c.addr.first().map_or([0; 7], |a| if self.rules.ip.is_some() { [1, c.id[0], c.id[1], c.id[2], c.id[3], c.id[4], c.id[5]] } else { place::subnet(a.ip()) });
         let on: HashMap<Id, Card> = self.net.peers().iter().map(|p| (p.id, p.card())).collect();
         let k = self.known.lock().unwrap();
-        on.values().map(|c| (c.seg, net(c))).chain(k.values().filter(|k| !on.contains_key(&k.card.id) && k.failed == 0 && k.heard.elapsed() < fresh).map(|k| (k.card.seg, net(&k.card)))).collect()
+        on.values().filter(|c| !self.is_silent(&c.id, STRIKES)).map(|c| (c.seg, net(c))).chain(k.values().filter(|k| !on.contains_key(&k.card.id) && !self.is_silent(&k.card.id, STRIKES) && k.failed == 0 && k.heard.elapsed() < fresh).map(|k| (k.card.seg, net(&k.card)))).collect()
     }
 
     fn ip(&self) -> Option<IpAddr> { self.rules.ip.or_else(|| self.net.card().addr.first().map(|a| a.ip())) }
@@ -199,7 +212,9 @@ impl Keeper {
         let raw: Option<u16> = { let r = self.raw.lock().unwrap(); let seg = self.store.seg(); let mut v: Vec<u16> = r.iter().copied().filter(|p| seg.has(*p)).collect(); v.sort_unstable_by_key(|p| p.wrapping_sub(seg.from)); v.first().copied() };
         let seg = self.store.seg();
         if seg.len == 0 { return Ok(true); }
-        let holders: Vec<Arc<Peer>> = self.net.peers().into_iter().filter(|p| { let s = p.card().seg; raw.map_or(common(seg, s).len > 0, |x| s.has(x)) }).collect();
+        // who did not answer is asked again, but less and less often
+        let waits = |id: &Id| self.silent.lock().unwrap().get(id).is_some_and(|s| s.1.elapsed() < self.rules.every * (1 << s.0.min(8)));
+        let holders: Vec<Arc<Peer>> = self.net.peers().into_iter().filter(|p| !waits(&p.id)).filter(|p| { let s = p.card().seg; raw.map_or(common(seg, s).len > 0, |x| s.has(x)) }).collect();
         if let (Some(x), Some(b)) = (raw, self.bulk.get()) {
             if holders.len() < HOLDERS && self.bulk_failed.lock().unwrap().is_none_or(|t| t.elapsed() > self.rules.every * 10) {
                 let n = { let r = self.raw.lock().unwrap(); (0..64u32).take_while(|i| r.contains(&x.wrapping_add(*i as u16)) && seg.has(x.wrapping_add(*i as u16))).count() as u32 };
@@ -220,7 +235,8 @@ impl Keeper {
         if let (Some(x), true, None) = (raw, holders.is_empty(), self.bulk.get()) {
             // nobody has this place but us, so what we have is all there is
             if self.net.peers().is_empty() && self.born.elapsed() < self.rules.alone { return Ok(false); }
-            let theirs: Vec<Seg> = self.net.peers().iter().map(|p| p.card().seg).collect();
+            // a silent one is believed longer here: it may be our line that is bad, and the place not empty at all
+            let theirs: Vec<Seg> = self.net.peers().iter().filter(|p| !self.is_silent(&p.id, 2 * STRIKES)).map(|p| p.card().seg).collect();
             let mut r = self.raw.lock().unwrap();
             for i in 0..seg.len { let p = x.wrapping_add(i as u16); if theirs.iter().any(|s| s.has(p)) || !r.remove(&p) { break; } }
             return Ok(!r.is_empty());
@@ -229,7 +245,18 @@ impl Keeper {
         let theirs = p.card().seg;
         let what = match raw { Some(x) => { let l = theirs.len - x.wrapping_sub(theirs.from) as u32; common(Seg { from: x, len: l.min(1024) }, seg) } None => common(seg, theirs) };
         // both segments may meet at two ends; one end at a time is enough
-        let done = self.compare(&p, what).await?;
+        let done = match self.compare(&p, what).await {
+            Ok(d) => { self.silent.lock().unwrap().remove(&p.id); d }
+            Err(e) => {
+                // busy, or it has moved: that is an answer too
+                let most = if matches!(e.downcast_ref::<proto::Refusal>(), Some(proto::Refusal::Bad(_)) | None) { u32::MAX } else { STRIKES - 1 };
+                let mut s = self.silent.lock().unwrap();
+                if s.len() > 5000 { s.retain(|_, x| x.1.elapsed() < DAY); }
+                let x = s.entry(p.id).or_insert((0, Instant::now()));
+                *x = ((x.0 + 1).min(most.max(x.0)), Instant::now());
+                return Err(e);
+            }
+        };
         if let Some(s) = self.social.get() { let _ = s.compare(&p, what).await; }
         let mut r = self.raw.lock().unwrap();
         if done { for i in 0..what.len { r.remove(&what.from.wrapping_add(i as u16)); } }
@@ -301,7 +328,7 @@ impl Keeper {
         if what.len == 0 { return Ok(true); }
         let s = self.store.clone();
         let (_, root) = tokio::task::spawn_blocking(move || s.root(what)).await?;
-        let r = p.ask("sync", B::dict([("parts", what.encode()), ("root", B::str(root))]), WAIT).await?;
+        let r = p.ask("sync", B::dict([("parts", what.encode()), ("root", B::str(root))]), SOON).await?;
         let theirs = Seg::read(r.get("parts").context("no parts")?)?;
         // when nobody seems to be complete, the network is new and all have the same
         let sure = r.get("raw").is_none() || self.unsure.fetch_add(1, Relaxed) >= 5;

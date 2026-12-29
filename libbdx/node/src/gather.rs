@@ -69,6 +69,8 @@ enum Why {
     Theirs,
     /// Is our record of it true? Who gave it.
     Doubt(Option<Id>),
+    /// We have counted no peers, but someone says that these have it.
+    Alive(Id),
 }
 
 /// Who named a torrent, and so may know its peers.
@@ -106,6 +108,8 @@ pub struct Gather {
     tried: Mutex<HashMap<Short, (Instant, u32)>>,
     /// Torrents whose only source is this address.
     single: Mutex<HashMap<[u8; 9], Vec<Instant>>>,
+    /// Looked for on behalf of holders, and when.
+    looked: Mutex<HashMap<Short, Instant>>,
     /// Trackers and the hour when we read them last.
     read: Mutex<HashMap<String, u64>>,
     turn: tokio::sync::Mutex<()>,
@@ -113,7 +117,8 @@ pub struct Gather {
     counts: Mutex<HashMap<Ih, Count>>,
     done: Mutex<(u32, HashSet<Short>)>,
     /// Found by ourselves, taken from others' words, refused, forged, removed as dead.
-    pub found: AtomicU64, pub given: AtomicU64, pub forged: AtomicU64, pub buried: AtomicU64, pub seen: AtomicU64,
+    pub found: AtomicU64, pub given: AtomicU64, pub forged: AtomicU64, pub buried: AtomicU64, /// peers that we found for others
+    pub helped: AtomicU64, pub seen: AtomicU64,
     /// DHT packets in 1000 seconds: may change while we work.
     pub rate: AtomicU64, rest: Arc<AtomicBool>,
     stop: AtomicBool,
@@ -129,8 +134,8 @@ fn hash(parts: &[&[u8]]) -> u64 { let mut h = Sha256::new(); for p in parts { h.
 
 impl Gather {
     pub fn start(net: Arc<Net>, store: Arc<Store>, dht: Arc<Dht>, work: Work, file: PathBuf, rest: Arc<AtomicBool>) -> Arc<Gather> {
-        let g = Arc::new(Gather { rate: AtomicU64::new((work.packets * 1000.0) as u64), rest, net, store, dht, work, file, pool: Default::default(), jobs: Default::default(), busy: Default::default(), ready: Default::default(), tried: Default::default(), single: Default::default(), turn: Default::default(), read: Default::default(),
-            dead: Default::default(), counts: Default::default(), done: Default::default(), found: Default::default(), given: Default::default(), forged: Default::default(), buried: Default::default(), seen: Default::default(), stop: Default::default() });
+        let g = Arc::new(Gather { rate: AtomicU64::new((work.packets * 1000.0) as u64), rest, net, store, dht, work, file, pool: Default::default(), jobs: Default::default(), busy: Default::default(), ready: Default::default(), tried: Default::default(), single: Default::default(), turn: Default::default(), read: Default::default(), looked: Default::default(),
+            dead: Default::default(), counts: Default::default(), done: Default::default(), found: Default::default(), given: Default::default(), forged: Default::default(), buried: Default::default(), helped: Default::default(), seen: Default::default(), stop: Default::default() });
         g.load();
         macro_rules! forever { ($wait:expr, |$g:ident| $body:expr) => {{
             let (w, wait) = (Arc::downgrade(&g), $wait);
@@ -149,6 +154,7 @@ impl Gather {
         }); }
         if !g.work.lists.is_empty() { forever!(g.work.hour / 20, |g| if !g.rest.load(Relaxed) { g.lists().await }); }
         forever!((g.work.week / 5000).min(Duration::from_secs(60)), |g| if g.packets() > 0.0 { g.count().await });
+        forever!((g.work.week / 10_000).min(Duration::from_secs(60)), |g| if g.packets() > 0.0 && g.store.seg().len == 0 { g.help().await });
         forever!((g.work.week / 2000).min(Duration::from_secs(300)), |g| { let g = g.clone(); let _ = tokio::task::spawn_blocking(move || g.settle()).await; });
         g
     }
@@ -183,7 +189,7 @@ impl Gather {
         {
             let mut b = self.busy.lock().unwrap();
             if b.contains_key(&j.ih) { return true; }
-            let who = match j.why { Why::Offered(p) | Why::Doubt(Some(p)) => Some(p), _ => None };
+            let who = match j.why { Why::Offered(p) | Why::Doubt(Some(p)) | Why::Alive(p) => Some(p), _ => None };
             if b.len() >= QUEUE || who.is_some() && b.values().filter(|x| **x == who).count() >= FROM_ONE { return false; }
             b.insert(j.ih, who);
         }
@@ -297,11 +303,13 @@ impl Gather {
     }
 
     /// The description from the first peer that gives it.
-    async fn fetch(&self, ih: Ih, peers: &[SocketAddr]) -> Option<Vec<u8>> {
+    async fn fetch(&self, ih: Ih, peers: &[SocketAddr]) -> Option<Vec<u8>> { self.fetch_from(ih, peers).await.map(|x| x.1) }
+
+    async fn fetch_from(&self, ih: Ih, peers: &[SocketAddr]) -> Option<(SocketAddr, Vec<u8>)> {
         let mut run = tokio::task::JoinSet::new();
         for a in peers.iter().filter(|a| self.allowed(a)).take(8).copied() {
             { let _t = self.turn.lock().await; tokio::time::sleep(self.work.dial).await; }
-            run.spawn(async move { crate::meta::fetch(ih, a, Duration::from_secs(20)).await.ok().filter(|i| sha1::Sha1::digest(i)[..] == ih || Sha256::digest(i)[..20] == ih) });
+            run.spawn(async move { crate::meta::fetch(ih, a, Duration::from_secs(20)).await.ok().filter(|i| sha1::Sha1::digest(i)[..] == ih || Sha256::digest(i)[..20] == ih).map(|i| (a, i)) });
             while let Some(r) = run.try_join_next() { if let Ok(Some(i)) = r { return Some(i); } }
         }
         while let Some(r) = run.join_next().await { if let Ok(Some(i)) = r { return Some(i); } }
@@ -317,6 +325,7 @@ impl Gather {
 
     async fn job(self: &Arc<Self>, j: Job) -> Result<()> {
         let (ih, part) = (j.ih, part_of(&j.ih));
+        if let Why::Alive(_) = j.why { self.revive(ih, &j.peers).await; return Ok(()); }
         let doubt = matches!(j.why, Why::Doubt(_));
         if !doubt && self.store.has(&ih).is_some() { return Ok(()); }
         let mut peers = j.peers;
@@ -428,6 +437,16 @@ impl Gather {
                 }).await.map_err(|_| Refusal::Busy)?;
                 Ok(B::dict([]))
             }
+            // for those who keep nothing and want to be of use
+            "check" => Ok(B::dict([("ih", B::Bytes(self.dying(b.get("n").and_then(|n| n.int()).unwrap_or(0).clamp(0, 50) as usize).concat()))])),
+            // a peer of one that we take for dying: we ask that peer ourselves
+            "checked" if b.get("ih").is_some() => {
+                let ih: Ih = b.get("ih").and_then(|i| i.bytes()).and_then(|i| i.try_into().ok()).ok_or(Refusal::Bad("no ih".into()))?;
+                mine(&ih)?;
+                let peers: Vec<SocketAddr> = proto::addrs(b.get("peers")).into_iter().filter(|a| self.allowed(a)).take(3).collect();
+                if !peers.is_empty() && self.store.has(&ih).is_some() && self.dead.lock().unwrap().vain.contains_key(&short(&ih)) { self.push(Job { ih, why: Why::Alive(p.id), node: From::Nobody, peers }, false); }
+                Ok(B::dict([]))
+            }
             "checked" => {
                 let v = b.get("counts").and_then(|c| c.bytes()).filter(|c| c.len() % 24 == 0 && c.len() <= 24 * 1000).ok_or(Refusal::Bad("no counts".into()))?;
                 for c in v.chunks_exact(24) {
@@ -441,6 +460,51 @@ impl Gather {
         }
     }
 
+    /// Torrents that seem to be dying here: someone else may see peers that we do not.
+    fn dying(&self, n: usize) -> Vec<Ih> {
+        let mut k: Vec<Short> = { let d = self.dead.lock().unwrap(); rand::seq::IteratorRandom::choose_multiple(d.vain.keys().copied(), &mut rand::thread_rng(), n) };
+        k.sort_unstable();
+        k.iter().filter_map(|k| self.store.list(u16::from_be_bytes([k[0], k[1]])).into_iter().map(|x| x.0).find(|ih| short(ih) == *k)).collect()
+    }
+
+    /// Keeps nothing itself, so it looks for peers of what holders are about to remove.
+    /// That it found none is of no use to them: anyone could say so.
+    async fn help(self: &Arc<Self>) {
+        let p = { let h: Vec<Arc<Peer>> = self.net.peers().into_iter().filter(|p| p.card().seg.len > 0).collect(); if h.is_empty() { return; } h[rand::thread_rng().gen_range(0..h.len())].clone() };
+        let Ok(r) = p.ask("check", B::dict([("n", B::Int(20))]), Duration::from_secs(5)).await else { return };
+        for ih in r.get("ih").and_then(|i| i.bytes()).unwrap_or(&[]).chunks_exact(20).take(20) {
+            if self.stop.load(Relaxed) || self.packets() == 0.0 { return; }
+            let ih: Ih = ih.try_into().unwrap();
+            // once a week is as often as they count
+            {
+                let mut l = self.looked.lock().unwrap();
+                if l.len() > 100_000 { l.retain(|_, t| t.elapsed() < self.work.week / 2); }
+                if l.get(&short(&ih)).is_some_and(|t| t.elapsed() < self.work.week / 2) { continue; }
+                l.insert(short(&ih), Instant::now());
+            }
+            let before = self.dht.sent.load(Relaxed);
+            let peers = self.dht.find(ih, false, Duration::from_secs(8)).await;
+            if let Some((a, _)) = self.fetch_from(ih, &peers).await {
+                let b = B::dict([("ih", B::str(ih)), ("peers", B::List(vec![proto::put_addr(a)]))]);
+                let mut h = self.holders(part_of(&ih));
+                rand::seq::SliceRandom::shuffle(&mut h[..], &mut rand::thread_rng());
+                // one could keep it to itself
+                for p in h.into_iter().take(3) { let _ = p.ask("checked", b.clone(), Duration::from_secs(5)).await; }
+                self.helped.fetch_add(1, Relaxed);
+            }
+            self.pace(before).await;
+        }
+    }
+
+    /// We have to see that peer ourselves; then the other holders hear it from us.
+    async fn revive(&self, ih: Ih, peers: &[SocketAddr]) {
+        if self.fetch(ih, peers).await.is_none() { return; }
+        self.dead.lock().unwrap().vain.remove(&short(&ih));
+        self.said(ih, self.net.id, 1);
+        let b = B::dict([("counts", B::Bytes([&ih[..], &1u32.to_le_bytes()].concat()))]);
+        for p in self.holders(part_of(&ih)) { let _ = p.ask("checked", b.clone(), Duration::from_secs(3)).await; }
+    }
+
     fn said(&self, ih: Ih, who: Id, n: u32) {
         let week = self.now() as u32;
         let mut c = self.counts.lock().unwrap();
@@ -448,6 +512,8 @@ impl Gather {
         // of the last week and not settled yet: settle() is about to take it
         if c.week != week && !c.said.is_empty() { return; }
         c.week = week;
+        // it has found a peer after all
+        if let Some(s) = c.said.iter_mut().find(|s| s.0 == who) { s.1 = s.1.max(n.min(10_000_000)); return; }
         if c.said.len() < COUNT * 2 && !c.said.iter().any(|s| s.0 == who) { c.said.push((who, n.min(10_000_000))); }
     }
 

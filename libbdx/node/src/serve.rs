@@ -119,7 +119,7 @@ impl Served {
                 self.work(move |s| Ok(B::dict([("keys", B::Bytes(s.list(p).iter().flat_map(|x| x.0.iter().copied().chain(x.1)).collect()))]))).await
             }
             "mirrors" => Ok(B::dict([("mirrors", B::List(self.mirrors.get().map_or(vec![], |m| m.docs())))])),
-            q @ ("offer" | "record" | "checked") => match self.gather.get() { Some(g) => g.answer(&p, q, &b).await, None => Err(Refusal::NotMine) },
+            q @ ("offer" | "record" | "check" | "checked") => match self.gather.get() { Some(g) => g.answer(&p, q, &b).await, None => Err(Refusal::NotMine) },
             q @ ("releases" | "put" | "msgs" | "read" | "dsync" | "dlist" | "dget" | "sub" | "unsub" | "event") => match self.social.get() { Some(s) => s.answer(&p, q, &b).await, None => Err(Refusal::NotMine) },
             q => Err(Refusal::Bad(format!("no such request: {q}"))),
         }

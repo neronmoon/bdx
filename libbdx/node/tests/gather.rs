@@ -258,3 +258,71 @@ async fn one_address() {
     n.stop();
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// Holders see no peers of some torrents, one who keeps nothing does: what it finds stays, what nobody finds goes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_helper() {
+    let d = std::env::temp_dir().join(format!("bdx-helper-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let (live, none): (Live, Live) = Default::default();
+    let peer = seeder(live.clone()).await;
+    let (sees, blind) = (dht(live.clone(), peer, false).await, dht(none.clone(), peer, false).await);
+    let tune = |o: &mut Options| { o.work.week = Duration::from_secs(8); o.work.doubt = 0.0; o.work.hourly = 1e6; };
+    let mut ns = vec![begin(&d, 0, &[blind], None, tune)];
+    until("the first has a place", 40, || ns[0].store.seg().len > 0).await;
+    for k in 1..4 { ns.push(begin(&d, k, &[blind], Some(ns[0].net.port()), tune)); }
+    until("holders have a place", 60, || ns.iter().all(|n| n.net.peers().len() == 3 && n.store.ready().len > 0)).await;
+    let made: Vec<(Ih, Vec<u8>)> = (0..40).map(|i| info(&format!("Old film {i}"))).collect();
+    let ihs: Vec<Ih> = made.iter().map(|m| m.0).collect();
+    for (ih, i) in &made { for n in &ns { if n.store.seg().has(part_of(ih)) { n.store.put(bdx_index::build::Tor::info(i, *ih, 1, 1).unwrap()).unwrap(); } } }
+    live.lock().unwrap().extend(made[..20].iter().cloned());
+    let helper = begin(&d, 9, &[sees], Some(ns[0].net.port()), |o| { tune(o); o.rules.limit = 0; });
+    // someone says that a dead one is alive and names a peer that does not have it
+    let liar = Net::start(Config { key: ed25519_dalek::SigningKey::from_bytes(&[9; 32]), port: 0, seg: Seg { from: 0, len: 65536 }, most: 100, addr: vec![] }).unwrap();
+    let mut to = vec![];
+    for n in &ns { to.push(liar.connect_to((Ipv4Addr::LOCALHOST, n.net.port()).into()).await.unwrap()); }
+    let lies = { let (to, ihs) = (to.clone(), ihs[20..].to_vec()); tokio::spawn(async move { loop { for p in &to { for ih in &ihs { let _ = p.ask("checked", B::dict([("ih", B::str(ih)), ("peers", B::List(vec![proto::put_addr(peer)]))]), Duration::from_secs(5)).await; } } tokio::time::sleep(Duration::from_millis(500)).await; } }) };
+    until("20 dead ones are gone", 200, || ns.iter().all(|n| ihs[20..].iter().all(|ih| n.store.has(ih).is_none()))).await;
+    // two more months
+    tokio::time::sleep(Duration::from_secs(70)).await;
+    lies.abort();
+    eprintln!("found for others: {}", helper.gather.as_ref().unwrap().helped.load(Relaxed));
+    assert!(helper.store.is_empty() && helper.gather.as_ref().unwrap().helped.load(Relaxed) >= 20);
+    assert!(ihs[..20].iter().all(|ih| ns.iter().all(|n| !n.gather.as_ref().unwrap().is_buried(ih))), "a live one was removed");
+    // one of them may have just grown and be still taking what it lacks
+    until("the live ones are everywhere", 60, || all(&ns, &ihs[..20])).await;
+    for n in ns.iter().chain([&helper]) { n.stop(); }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Most of those who say that they keep everything never answer. A new node still gets it all from the two that do.
+#[tokio::test(flavor = "multi_thread")]
+async fn silent_holders() {
+    let d = std::env::temp_dir().join(format!("bdx-silent-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let none: Live = Default::default();
+    let at = &[dht(none.clone(), seeder(none.clone()).await, false).await][..];
+    let quiet = |o: &mut Options| { o.work.packets = 0.0; o.work.doubt = 0.0; };
+    let mut ns = vec![begin(&d, 0, at, None, quiet)];
+    until("the first has a place", 40, || ns[0].store.ready().len > 0).await;
+    ns.push(begin(&d, 1, at, Some(ns[0].net.port()), quiet));
+    until("the second too", 60, || ns[1].store.ready().len == 65536).await;
+    let ihs: Vec<Ih> = (0..3000).map(|i| info(&format!("Film {i}")).0).collect();
+    for (i, ih) in ihs.iter().enumerate() { for n in &ns { n.store.put(tor(*ih, &format!("Film {i}"), 1, &[("a.mkv".into(), 5)], 1, 1).unwrap()).unwrap(); } }
+    let mut liars = vec![];
+    for k in 0..6u8 {
+        let l = Net::start(Config { key: ed25519_dalek::SigningKey::from_bytes(&[90 + k; 32]), port: 0, seg: Seg { from: 0, len: 65536 }, most: 100, addr: vec![] }).unwrap();
+        for n in &ns { l.connect_to((Ipv4Addr::LOCALHOST, n.net.port()).into()).await.unwrap(); }
+        liars.push(l);
+    }
+    let new = begin(&d, 2, at, Some(ns[0].net.port()), quiet);
+    until("the new one knows all of them", 60, || new.net.peers().len() == 8).await;
+    until("the new one has everything", 240, || new.store.seg().len > 0 && new.store.ready().len == new.store.seg().len && ihs.iter().all(|ih| !new.store.seg().has(part_of(ih)) || new.store.has(ih).is_some())).await;
+    eprintln!("its segment: {:?}", new.store.seg());
+    // liars are not copies: with three true nodes everyone has to keep the whole circle
+    until("all liars are found out", 150, || ns.iter().chain([&new]).all(|n| { let s = n.keep.strikes(); s.len() == 6 && s.iter().all(|x| *x >= 3) })).await;
+    // a liar's word was no reason to give anything up
+    assert!(ns.iter().all(|n| n.store.ready().len == 65536 && ihs.iter().all(|ih| n.store.has(ih).is_some())));
+    for n in ns.iter().chain([&new]) { n.stop(); }
+    let _ = std::fs::remove_dir_all(&d);
+}

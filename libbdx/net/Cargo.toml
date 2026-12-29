@@ -1,0 +1,24 @@
+[package]
+name = "bdx-net"
+description = "Connections between bdx nodes: QUIC between keys, ways through NAT, requests and answers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "bdx_net"
+
+[[bin]]
+name = "bdx-probe"
+path = "src/bin/bdx-probe.rs"
+
+[dependencies]
+anyhow = "1"
+bdx-index = { path = "../index" }
+ed25519-dalek = "2"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rand = "0.8"
+rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
+socket2 = "0.6"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "macros", "sync", "io-util"] }

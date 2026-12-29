@@ -47,6 +47,11 @@ fn v4(c: &[u8]) -> Option<SocketAddr> {
 struct Asked<'a>(&'a Dht, u16);
 impl Drop for Asked<'_> { fn drop(&mut self) { self.0.asked.lock().unwrap().remove(&self.1); } }
 
+/// What a lookup brings.
+#[derive(Default)]
+struct Looked { found: Vec<SocketAddr>, tokens: Vec<(SocketAddr, Vec<u8>)>, nodes: Vec<(Key, SocketAddr)>, /// who named which peers
+    who: Vec<(SocketAddr, Vec<SocketAddr>)> }
+
 impl Dht {
     /// file: nodes of the last run; first: whom to ask when there are none (the usual routers if empty).
     pub fn start(net: &Arc<Net>, file: Option<PathBuf>, first: Vec<String>) -> Arc<Dht> {
@@ -130,7 +135,7 @@ impl Dht {
 
     /// Who is announced under a key; with announce we are too, on the nodes closest to it.
     pub async fn find(self: &Arc<Self>, key: Key, announce: bool, limit: Duration) -> Vec<SocketAddr> {
-        let (found, tokens, _) = self.lookup(key, true, limit).await;
+        let Looked { found, tokens, .. } = self.lookup(key, true, limit).await;
         if announce {
             for (a, tok) in tokens.into_iter().take(K) {
                 let d = self.clone();
@@ -144,12 +149,28 @@ impl Dht {
     }
 
     /// Nodes closest to a place.
-    pub async fn near(self: &Arc<Self>, target: Key, limit: Duration) -> Vec<(Key, SocketAddr)> { self.lookup(target, false, limit).await.2 }
+    pub async fn near(self: &Arc<Self>, target: Key, limit: Duration) -> Vec<(Key, SocketAddr)> { self.lookup(target, false, limit).await.nodes }
 
     /// How many peers there are; None: the DHT did not answer, which says nothing about the torrent.
+    /// Many nodes name peers for any hash at all. So each that did is asked about a hash that nobody can have announced, the same
+    /// one with a random tail; peers for that too mean that its answer is worth nothing.
     pub async fn count(self: &Arc<Self>, key: Key, limit: Duration) -> Option<usize> {
-        let (found, _, nodes) = self.lookup(key, true, limit).await;
-        (!found.is_empty() || nodes.len() >= K.min(self.len()) && !nodes.is_empty()).then_some(found.len())
+        let l = self.lookup(key, true, limit).await;
+        let mut run = tokio::task::JoinSet::new();
+        for (a, named) in l.who {
+            let me = self.clone();
+            let mut decoy = key;
+            for b in &mut decoy[8..] { *b = rand::random(); }
+            run.spawn(async move {
+                let q = B::dict([("info_hash", B::str(decoy))]);
+                let r = match me.ask(a, "get_peers", q.clone()).await { Some(r) => Some(r), None => me.ask(a, "get_peers", q).await };
+                (named, r.map(|r| r.get("values").and_then(|v| v.list()).is_some_and(|v| !v.is_empty())))
+            });
+        }
+        let (mut good, mut unsure) = (HashSet::new(), false);
+        while let Some(r) = run.join_next().await { match r { Ok((named, Some(false))) => good.extend(named), Ok((_, None)) => unsure = true, _ => {} } }
+        // one that named peers and then fell silent may have been honest
+        (!good.is_empty() || !unsure && !l.nodes.is_empty() && l.nodes.len() >= K.min(self.len())).then_some(good.len())
     }
 
     /// Peers that this one node knows.
@@ -167,7 +188,8 @@ impl Dht {
         })
     }
 
-    async fn lookup(self: &Arc<Self>, target: Key, peers: bool, limit: Duration) -> (Vec<SocketAddr>, Vec<(SocketAddr, Vec<u8>)>, Vec<(Key, SocketAddr)>) {
+    async fn lookup(self: &Arc<Self>, target: Key, peers: bool, limit: Duration) -> Looked {
+        let mut who = vec![];
         let mut cand = self.start_from(&target).await;
         let end = Instant::now() + limit;
         let (mut asked, mut found, mut had) = (HashSet::new(), vec![], HashSet::new());
@@ -200,11 +222,13 @@ impl Dht {
             for c in r.get("nodes").and_then(|n| n.bytes()).unwrap_or(&[]).chunks_exact(26).take(32) {
                 if let Some(na) = v4(&c[20..]).filter(|a| !asked.contains(a)) { cand.push((xor(&c[..20].try_into().unwrap(), &target), na)); }
             }
-            for p in r.get("values").and_then(|v| v.list()).unwrap_or(&[]).iter().filter_map(|v| v4(v.bytes()?)) { if had.insert(p) { found.push(p); } }
+            let named: Vec<SocketAddr> = r.get("values").and_then(|v| v.list()).unwrap_or(&[]).iter().filter_map(|v| v4(v.bytes()?)).collect();
+            if !named.is_empty() { who.push((a, named.clone())); }
+            for p in named { if had.insert(p) { found.push(p); } }
         }
         run.detach_all();
         answered.sort();
         let nodes = answered.iter().map(|a| (xor(&a.0, &target), a.1)).collect();
-        (found, answered.into_iter().filter_map(|(_, a, t)| Some((a, t?))).collect(), nodes)
+        Looked { found, tokens: answered.into_iter().filter_map(|(_, a, t)| Some((a, t?))).collect(), nodes, who }
     }
 }

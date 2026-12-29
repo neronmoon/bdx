@@ -50,7 +50,8 @@ async fn seeder(live: Live) -> SocketAddr {
     at
 }
 
-async fn dht(live: Live, peer: SocketAddr) -> SocketAddr {
+/// liar: has peers for any torrent at all, as many real nodes do.
+async fn dht(live: Live, peer: SocketAddr, liar: bool) -> SocketAddr {
     let s = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let at = s.local_addr().unwrap();
     tokio::spawn(async move {
@@ -59,19 +60,19 @@ async fn dht(live: Live, peer: SocketAddr) -> SocketAddr {
             let (n, from) = s.recv_from(&mut b).await.unwrap();
             let Ok(m) = B::decode(&b[..n]) else { continue };
             let (Some(q), Some(a), Some(t)) = (m.get("q").and_then(|q| q.bytes()), m.get("a"), m.get("t")) else { continue };
-            let mut r = B::dict([("id", B::str([7u8; 20])), ("nodes", B::str(b"")), ("token", B::str(b"x"))]);
+            let mut r = B::dict([("id", B::str([if liar { 0x77u8 } else { 7 }; 20])), ("nodes", B::str(b"")), ("token", B::str(b"x"))]);
             let SocketAddr::V4(p) = peer else { unreachable!() };
-            if q == b"sample_infohashes" { let l = live.lock().unwrap(); r.set("samples", B::Bytes(l.keys().flatten().copied().collect())); r.set("interval", B::Int(0)); }
-            if let Some(k) = a.get("info_hash").and_then(|k| k.bytes()) { if live.lock().unwrap().contains_key(k) { r.set("values", B::List(vec![B::Bytes([&p.ip().octets()[..], &p.port().to_be_bytes()].concat())])); } }
+            if q == b"sample_infohashes" && !liar { let l = live.lock().unwrap(); r.set("samples", B::Bytes(l.keys().flatten().copied().collect())); r.set("interval", B::Int(0)); }
+            if let Some(k) = a.get("info_hash").and_then(|k| k.bytes()) { if liar || live.lock().unwrap().contains_key(k) { r.set("values", B::List(vec![B::Bytes([&p.ip().octets()[..], &p.port().to_be_bytes()].concat())])); } }
             let _ = s.send_to(&B::dict([("r", r), ("t", t.clone()), ("y", B::str("r"))]).encode(), from).await;
         }
     });
     at
 }
 
-fn begin(dir: &Path, k: u32, dht: SocketAddr, first: Option<u16>, tune: impl Fn(&mut Options)) -> Arc<Node> {
+fn begin(dir: &Path, k: u32, dht: &[SocketAddr], first: Option<u16>, tune: impl Fn(&mut Options)) -> Arc<Node> {
     let mut o = Options::new(&dir.join(k.to_string()));
-    o.routers = vec![dht.to_string()];
+    o.routers = dht.iter().map(|d| d.to_string()).collect();
     o.open = false;
     o.join = first.map(|p| (Ipv4Addr::LOCALHOST, p).into()).into_iter().collect();
     o.rules.every = Duration::from_secs(1);
@@ -98,7 +99,7 @@ async fn come_and_go() {
     let _ = std::fs::remove_dir_all(&d);
     let live: Live = Default::default();
     let peer = seeder(live.clone()).await;
-    let at = dht(live.clone(), peer).await;
+    let at = &[dht(live.clone(), peer, false).await, dht(live.clone(), peer, true).await][..];
     // a week lasts four seconds
     let tune = |o: &mut Options| { o.work.week = Duration::from_secs(4); o.work.doubt = 1.0; o.work.hourly = 1e6; };
     let mut ns = vec![begin(&d, 0, at, None, tune)];
@@ -151,7 +152,7 @@ async fn one_address() {
     let _ = std::fs::remove_dir_all(&d);
     let live: Live = Default::default();
     let peer = seeder(live.clone()).await;
-    let at = dht(live.clone(), peer).await;
+    let at = &[dht(live.clone(), peer, false).await][..];
     live.lock().unwrap().extend((0..100).map(|i| info(&format!("Spam {i}"))));
     let n = begin(&d, 0, at, None, |o| o.work.hourly = 0.1);
     static OVER: AtomicBool = AtomicBool::new(false);

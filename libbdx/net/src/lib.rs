@@ -3,10 +3,13 @@
 //! A way to a node behind a router is found like this: IPv6, then the address from its card, then with the help of the node
 //! that gave the card: both begin at once and each router takes the other for an answer. When one of the two routers gives
 //! every connection a new port, its side opens many ports and the other one tries many.
-mod sock;
+mod dht;
 pub mod proto;
+pub mod router;
+mod sock;
 mod tls;
 
+pub use dht::Dht;
 pub use proto::{Card, Refusal, Seg};
 pub use tls::Id;
 
@@ -169,6 +172,14 @@ impl Net {
 
     /// A port that was opened on the router.
     pub fn add_addr(&self, a: SocketAddr) { let mut e = self.extra.write().unwrap(); if !e.contains(&a) { e.push(a); } drop(e); self.refresh(); }
+
+    /// A DHT node says how it sees us.
+    fn outside(&self, by: SocketAddr, us: SocketAddr) {
+        let mut k = [0xff; 32];
+        if let IpAddr::V4(i) = by.ip() { k[..4].copy_from_slice(&i.octets()); }
+        let mut s = self.seen.lock().unwrap();
+        if s.len() < 16 && global(us.ip()) { s.insert(k, us); drop(s); self.refresh(); }
+    }
 
     pub fn close(&self) { self.closed.store(true, Relaxed); self.end.close(0u32.into(), b"bye"); }
 

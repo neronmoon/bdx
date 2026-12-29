@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 
 const CONNS: usize = 4;
 const TRIES: usize = 4;
+/// Words that often meet in one torrent but not in one file would cost thousands of reads.
+const BUDGET: u32 = 500;
 const LIMIT: Duration = Duration::from_secs(20);
 
 type Key = (String, u64, usize);
@@ -124,7 +126,12 @@ impl Cdn {
     pub fn counts(&self) -> (u64, u64, u64) { (self.net.reads.load(Relaxed), self.net.again.load(Relaxed), self.net.bytes.load(Relaxed)) }
 
     pub fn find(&self, q: &Query, limit: usize) -> Result<Found> {
-        let one = |p: &bdx_index::circle::Part| Search::new(&Part { cdn: self, path: p.path.clone() }, &p.meta).find(q, limit);
+        let one = |p: &bdx_index::circle::Part| {
+            let files = Part { cdn: self, path: p.path.clone() };
+            let mut s = Search::new(&files, &p.meta);
+            s.budget = BUDGET;
+            s.find(q, limit)
+        };
         let got: Vec<Found> = std::thread::scope(|s| {
             let jobs: Vec<_> = self.circle.parts.iter().map(|p| s.spawn(|| one(p))).collect();
             jobs.into_iter().map(|j| j.join().ok().context("a search failed")?).collect::<Result<_>>()

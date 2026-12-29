@@ -74,6 +74,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "bdx-node"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bdx-index",
+ "bdx-net",
+ "ed25519-dalek",
+ "rand 0.8.8",
+ "rayon",
+ "sha2",
+ "tokio",
+]
+
+[[package]]
 name = "bitflags"
 version = "2.13.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

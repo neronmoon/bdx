@@ -256,11 +256,13 @@ pub struct Search<'a> {
     files: &'a dyn Files, meta: &'a Meta,
     /// Stop after this many reads and say that there may be more: words that meet in few files but in many groups cost a lot.
     pub budget: u32,
+    /// Only torrents that pass; the others are as if they were not in the index.
+    pub only: Option<&'a (dyn Fn(&[u8; 20]) -> bool + Sync)>,
     pub rounds: u32, pub reads: u32, pub bytes: u64,
 }
 
 impl<'a> Search<'a> {
-    pub fn new(files: &'a dyn Files, meta: &'a Meta) -> Search<'a> { Search { files, meta, budget: u32::MAX, rounds: 0, reads: 0, bytes: 0 } }
+    pub fn new(files: &'a dyn Files, meta: &'a Meta) -> Search<'a> { Search { files, meta, budget: u32::MAX, only: None, rounds: 0, reads: 0, bytes: 0 } }
 
     fn read(&mut self, what: &[(F, u64, usize)]) -> Result<Vec<Vec<u8>>> {
         if what.is_empty() { return Ok(vec![]); }
@@ -415,6 +417,7 @@ impl<'a> Search<'a> {
                     for g in now.iter().filter(|g| *g / SLOTS == *s) {
                         let g = gs.get((g % SLOTS) as usize).context("no such group")?;
                         last = Some((g.tid, (g.first as usize + g.files.len()) < g.total as usize));
+                        if self.only.is_some_and(|f| !f(&g.ih)) { continue; }
                         let m = q.matches(g);
                         if m.is_empty() { continue; }
                         let h = hits.entry(g.tid).or_insert_with(|| Hit { ih: g.ih, tid: g.tid, name: g.name.clone(), plen: g.plen, size: g.size, time: g.time, total: g.total, peers: g.peers, files: vec![] });

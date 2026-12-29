@@ -1,0 +1,22 @@
+[package]
+name = "bdx-node"
+description = "A bdx node: keeps a segment of the index, answers its neighbours and searches through them"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "bdx_node"
+
+[dependencies]
+anyhow = "1"
+bdx-index = { path = "../index" }
+bdx-net = { path = "../net" }
+ed25519-dalek = "2"
+rand = "0.8"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "macros", "sync"] }
+
+[dev-dependencies]
+rayon = "1"

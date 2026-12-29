@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["index", "cdn", "net"]
+members = ["index", "cdn", "net", "node"]
 
 [workspace.package]
 version = "0.1.0"

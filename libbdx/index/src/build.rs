@@ -63,6 +63,63 @@ impl Tor {
         Some(Tor { ih: unhex(v["ih"].as_str()?)?.try_into().ok()?, np: v["np"].as_u64().or(v["seeders"].as_u64()).unwrap_or(0) as u32, size: all, time: v["t"].as_u64().unwrap_or(0), body })
     }
 
+    /// From bytes that came over the network: they must be exactly what a builder would have made.
+    pub fn new(ih: [u8; 20], np: u32, time: u64, body: Vec<u8>) -> Result<Tor> {
+        let mut t = Tor { ih, np, size: 0, time, body };
+        let mut c = Cur(&t.body);
+        let text = |b: &[u8]| -> Result<()> { let s = std::str::from_utf8(b)?; anyhow::ensure!(b.len() <= PATH_MAX, "a long name"); anyhow::ensure!(!banned::name(s), "a banned name"); Ok(()) };
+        text(c.str()?)?;
+        c.var()?;
+        let total = c.var()?;
+        let (mut next, mut size) = (0, 0u64);
+        while !c.0.is_empty() {
+            let no = c.var()?;
+            anyhow::ensure!(no >= next && no < total && total <= u32::MAX as u64, "files out of order");
+            next = no + 1;
+            text(c.str()?)?;
+            size = size.saturating_add(c.var()?);
+            match c.u8()? { 0 => {} 1 => { c.take(32)?; } _ => anyhow::bail!("a broken record") }
+        }
+        anyhow::ensure!(next > 0, "no files");
+        t.size = size;
+        // one way to write a number, or the same torrent would have several hashes
+        let (name, plen, total, files) = t.read();
+        anyhow::ensure!(Tor::pack(name, plen, total, files.iter()) == t.body, "a broken record");
+        Ok(t)
+    }
+
+    pub fn pack<'a>(name: &[u8], plen: u64, total: usize, files: impl Iterator<Item = &'a FileRef<'a>>) -> Vec<u8> {
+        let mut o = vec![];
+        put_str(&mut o, name);
+        put_var(&mut o, plen);
+        put_var(&mut o, total as u64);
+        for f in files {
+            put_var(&mut o, f.no as u64);
+            put_str(&mut o, f.path);
+            put_var(&mut o, f.size);
+            o.push(f.root.is_some() as u8);
+            o.extend_from_slice(f.root.unwrap_or_default());
+        }
+        o
+    }
+
+    pub fn body(&self) -> &[u8] { &self.body }
+
+    /// From records of an index: all groups of a torrent.
+    pub fn of(groups: &[crate::search::Group]) -> Option<Tor> {
+        let g = groups.first()?;
+        let files: Vec<FileRef> = groups.iter().flat_map(|g| &g.files).map(|f| FileRef { path: f.path.as_bytes(), size: f.size, root: f.root.as_ref().map(|r| &r[..]), no: f.no }).collect();
+        Some(Tor { ih: g.ih, np: g.peers, size: g.size, time: g.time, body: Tor::pack(g.name.as_bytes(), g.plen, g.total as usize, files.iter()) })
+    }
+
+    /// Everything at once, for a query against a torrent that is not in an index yet.
+    pub fn group(&self) -> crate::search::Group {
+        let (name, plen, total, files) = self.read();
+        let s = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        crate::search::Group { ih: self.ih, tid: 0, name: s(name), plen, size: self.size, time: self.time, total: total as u32, first: 0, peers: peers_of(peers_byte(self.np)),
+            files: files.iter().map(|f| crate::search::FileRec { no: f.no, path: s(f.path), size: f.size, root: f.root.and_then(|r| r.try_into().ok()) }).collect() }
+    }
+
     pub fn read(&self) -> (&[u8], u64, usize, Vec<FileRef<'_>>) {
         let mut c = Cur(&self.body);
         let mut go = || -> Result<_> {
@@ -133,7 +190,7 @@ fn put_group(t: &Tor, tid: u32, name: &[u8], plen: u64, total: usize, files: &[F
 }
 
 /// Words by which a group is found.
-fn group_words(name: &[u8], files: &[FileRef], out: &mut std::collections::HashSet<String>) {
+pub fn group_words(name: &[u8], files: &[FileRef], out: &mut std::collections::HashSet<String>) {
     out.clear();
     let mut add = |s: &[u8]| {
         for w in text::words(&String::from_utf8_lossy(s)) {

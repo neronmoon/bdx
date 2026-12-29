@@ -244,7 +244,7 @@ class Index:
         n = raw[0] | raw[1] << 8
         return [raw[2 + 2 * i] | raw[3 + 2 * i] << 8 for i in range(n)], raw
 
-    def find(self, q, limit=100, budget=1 << 30):
+    def find(self, q, limit=100, budget=500):
         """(torrents that answer, the most popular first; whether there may be more)"""
         if isinstance(q, str): q = Query(q)
         self.rounds = self.reads = self.bytes = 0

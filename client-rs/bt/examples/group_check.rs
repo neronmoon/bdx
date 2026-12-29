@@ -14,7 +14,7 @@ async fn main() {
     let fi: usize = a[2].parse().unwrap();
     let info = t.wait_info(Duration::from_secs(60)).await.expect("no metadata");
     let size = info.files[fi].len;
-    let g = s.group(&t, fi, size).unwrap();
+    let g = s.group((t.ih, fi), &t, fi, size).unwrap();
     let grd = g.reader();
     let mut alts: Vec<(std::sync::Arc<bt::Torrent>, usize)> = a[4..].iter().map(|x| {
         let (h, f) = x.split_once(':').unwrap();
@@ -50,13 +50,13 @@ async fn main() {
     let (p0, p1) = (e.offset.div_ceil(info.piece_len), (e.offset + pos) / info.piece_len);
     let mut ok = 0; let mut badp = 0;
     let gf = std::fs::File::open(format!("{cache}/groups/{}-{fi}/data", a[1])).unwrap();
-    use sha1::Digest; use std::os::unix::fs::FileExt;
+    use std::os::unix::fs::FileExt;
     for p in p0..p1.min(p0 + 400) {
         let (ps, pl) = (p * info.piece_len, info.piece_len.min(info.total - p * info.piece_len));
         if ps + pl > e.offset + pos { break; }
         let mut v = vec![0u8; pl as usize];
         if gf.read_exact_at(&mut v, ps - e.offset).is_err() { continue; }
-        if <[u8; 20]>::from(sha1::Sha1::digest(&v)) == info.hashes[p as usize] { ok += 1 } else { badp += 1 }
+        if t.check(&info, p as u32, &v) == Some(true) { ok += 1 } else { badp += 1 }
     }
     println!("RESULT pieces of the primary checked in the group file: {ok} ok, {badp} wrong");
     let _ = std::fs::remove_dir_all(&cache);

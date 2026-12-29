@@ -2,7 +2,8 @@
 //! (so the unchoke timer starts before metadata is there), a request pipeline sized to the peer's speed.
 
 use crate::bencode::{decode, decode_prefix};
-use crate::torrent::{Torrent, BLOCK};
+use crate::torrent::{info_version, Torrent, BLOCK};
+use crate::v2::Ask;
 use sha1::{Digest, Sha1};
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -21,19 +22,20 @@ const REQ_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Dial and handshake outcomes in this process (for diagnostics): timeout, refused/unreachable, connected;
 /// handshake closed by the peer, handshake timeout, wrong reply, handshake ok.
-/// Then: uTP connected, PEX peers new to us, holepunch rendezvous sent, connect received, holepunch connected.
-pub static STATS: [std::sync::atomic::AtomicU64; 13] = [const { std::sync::atomic::AtomicU64::new(0) }; 13];
+/// Then: uTP connected, PEX peers new to us, holepunch rendezvous sent, connect received, holepunch connected;
+/// incoming streams, incoming connections that became peers, answered knocks, connections those led to; KB uploaded.
+pub static STATS: [std::sync::atomic::AtomicU64; 18] = [const { std::sync::atomic::AtomicU64::new(0) }; 18];
 pub fn count(i: usize) { STATS[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
 
 pub fn stats() -> String {
     let g = |i: usize| STATS[i].load(std::sync::atomic::Ordering::Relaxed);
-    format!("dial_timeout={} dial_err={} tcp_ok={} hs_closed={} hs_timeout={} hs_bad={} hs_ok={} mse_ok={} utp_ok={} pex_new={} hp_req={} hp_connect={} hp_ok={}",
-            g(0), g(1), g(2), g(3), g(4), g(5), g(6), g(7), g(8), g(9), g(10), g(11), g(12))
+    format!("dial_timeout={} dial_err={} tcp_ok={} hs_closed={} hs_timeout={} hs_bad={} hs_ok={} mse_ok={} utp_ok={} pex_new={} hp_req={} hp_connect={} hp_ok={} in_try={} in_ok={} knock_reply={} knock_ok={} up_kb={}",
+            g(0), g(1), g(2), g(3), g(4), g(5), g(6), g(7), g(8), g(9), g(10), g(11), g(12), g(13), g(14), g(15), g(16), g(17))
 }
 
 /// TCP connect; from local port lp when given (our uTP port: with a port-preserving NAT, a holepunch relay
 /// connected over TCP then tells the far side the UDP port that is really ours). Falls back to any port.
-pub async fn dial(a: SocketAddr, lp: Option<u16>) -> Option<TcpStream> {
+pub async fn dial(a: SocketAddr, lp: Option<u16>, limit: Duration) -> Option<TcpStream> {
     let bound = async {
         let lp = lp.filter(|_| a.is_ipv4())?;
         let s = tokio::net::TcpSocket::new_v4().ok()?;
@@ -51,7 +53,7 @@ pub async fn dial(a: SocketAddr, lp: Option<u16>) -> Option<TcpStream> {
             None => TcpStream::connect(a).await,
         }
     };
-    let s = match tokio::time::timeout(Duration::from_secs(4), conn).await {
+    let s = match tokio::time::timeout(limit, conn).await {
         Err(_) => { count(0); return None; }
         Ok(Err(_)) => { count(1); return None; }
         Ok(Ok(s)) => { count(2); s }
@@ -89,12 +91,12 @@ pub enum Fail { Dial, Closed, Timeout, Bad }
 pub enum Tr { Tcp, Utp }
 
 /// TCP and uTP at once (or the one that worked before); the first to connect wins.
-async fn dial_any(t: &Arc<Torrent>, a: SocketAddr, pref: Option<Tr>) -> Option<(Box<dyn Io>, Tr)> {
+async fn dial_any(t: &Arc<Torrent>, a: SocketAddr, pref: Option<Tr>, limit: Duration) -> Option<(Box<dyn Io>, Tr)> {
     let lp = t.utp.as_ref().map(|u| u.port());
-    let tcp = async { dial(a, lp).await.map(|s| (Box::new(s) as Box<dyn Io>, Tr::Tcp)) };
+    let tcp = async { dial(a, lp, limit).await.map(|s| (Box::new(s) as Box<dyn Io>, Tr::Tcp)) };
     let u = t.utp.clone();
     let utp = async move {
-        let s = u?.connect(a, Duration::from_secs(4)).await?;
+        let s = u?.connect(a, limit).await?;
         count(8);
         Some((Box::new(s) as Box<dyn Io>, Tr::Utp))
     };
@@ -118,8 +120,8 @@ async fn dial_any(t: &Arc<Torrent>, a: SocketAddr, pref: Option<Tr>) -> Option<(
 }
 
 /// Dials a peer (TCP or uTP; through MSE when mse) and exchanges BitTorrent handshakes.
-pub async fn connect(t: &Arc<Torrent>, a: SocketAddr, mse: bool, pref: Option<Tr>) -> Result<(Box<dyn Io>, [u8; 68], Tr), Fail> {
-    let (s, tr) = dial_any(t, a, pref).await.ok_or(Fail::Dial)?;
+pub async fn connect(t: &Arc<Torrent>, a: SocketAddr, mse: bool, pref: Option<Tr>, limit: Duration) -> Result<(Box<dyn Io>, [u8; 68], Tr), Fail> {
+    let (s, tr) = dial_any(t, a, pref, limit).await.ok_or(Fail::Dial)?;
     handshake(t, s, mse).await.map(|(s, r)| (s, r, tr))
 }
 
@@ -145,6 +147,37 @@ pub async fn handshake(t: &Arc<Torrent>, s: Box<dyn Io>, mse: bool) -> Result<(B
         Ok(Ok(_)) if r[0] != 19 || r[28..48] != t.ih => { count(5); Err(Fail::Bad) }
         _ => { count(6); if mse { count(7); } Ok((s, r)) }
     }
+}
+
+/// A stream a peer opened to us: reads its handshake (plain or MSE), finds the torrent, answers and runs the connection.
+pub async fn incoming(s: Arc<crate::Session>, mut io: Box<dyn Io>, a: SocketAddr, tr: Tr) {
+    count(13);
+    let dl = Instant::now() + Duration::from_secs(10);
+    let mut h = [0u8; 48];
+    // MSE starts with 96 bytes of key, a plain handshake with a fixed string: 20 bytes tell them apart
+    if !matches!(tokio::time::timeout_at(dl, io.read_exact(&mut h[..20])).await, Ok(Ok(_))) { return; }
+    if h[..20] != *b"\x13BitTorrent protocol" {
+        let ihs = s.infohashes();
+        let find = |r2: &[u8; 20]| ihs.iter().find(|ih| {
+            let mut d = Sha1::new(); d.update(b"req2"); d.update(&ih[..]); <[u8; 20]>::from(d.finalize()) == *r2 }).copied();
+        let Some((x, _)) = crate::mse::accept(io, h[..20].to_vec(), find, dl).await else { return };
+        io = x;
+        if !matches!(tokio::time::timeout_at(dl, io.read_exact(&mut h[..20])).await, Ok(Ok(_))) { return; }
+        if h[..20] != *b"\x13BitTorrent protocol" { return; }
+    }
+    if !matches!(tokio::time::timeout_at(dl, io.read_exact(&mut h[20..])).await, Ok(Ok(_))) { return; }
+    let ih: [u8; 20] = h[28..48].try_into().unwrap();
+    let Some(t) = s.get(&ih) else { return };
+    if !t.take_incoming(a) { return; }
+    let mut hs = b"\x13BitTorrent protocol\0\0\0\0\0\x10\0\x04".to_vec();
+    hs.extend_from_slice(&ih);
+    hs.extend_from_slice(&t.peer_id);
+    let mut r = [0u8; 68];
+    r[..48].copy_from_slice(&h);
+    let ok = tokio::time::timeout_at(dl, async { io.write_all(&hs).await?; io.read_exact(&mut r[48..]).await }).await;
+    if !matches!(ok, Ok(Ok(_))) || r[48..] == t.peer_id { t.drop_incoming(a); return; }
+    count(14);
+    run(t, io, r, a, tr).await;
 }
 
 /// The far side of a holepunch: uTP connect and accept at once (our SYN opens our NAT, theirs may land).
@@ -178,8 +211,19 @@ pub async fn run(t: Arc<Torrent>, s: Box<dyn Io>, r: [u8; 68], addr: SocketAddr,
     t.conn_drop(id, good);
 }
 
-async fn session(t: &Arc<Torrent>, id: u64, s: Box<dyn Io>, peer_ext: bool, _peer_fast: bool) -> bool {
+async fn session(t: &Arc<Torrent>, id: u64, s: Box<dyn Io>, peer_ext: bool, peer_fast: bool) -> bool {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     let (mut rd, mut wr) = tokio::io::split(s);
+    // writes have their own task: a peer that reads slowly must not stop us from reading what it sends
+    let (wtx, mut wrx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let pend = Arc::new(AtomicUsize::new(0));
+    let pend2 = pend.clone();
+    let writer = tokio::spawn(async move {
+        while let Some(b) = wrx.recv().await {
+            if tokio::time::timeout(Duration::from_secs(30), wr.write_all(&b)).await.map_or(true, |r| r.is_err()) { return; }
+            pend2.fetch_sub(b.len(), Ordering::Relaxed);
+        }
+    });
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(256);
     let reader = tokio::spawn(async move {
         loop {
@@ -194,6 +238,13 @@ async fn session(t: &Arc<Torrent>, id: u64, s: Box<dyn Io>, peer_ext: bool, _pee
         }
     });
     let mut out: Vec<u8> = vec![];
+    // what we have (before anything else, as the protocol asks), then new pieces as they come
+    let (bits, mut have_i) = if crate::torrent::upload_on() { t.bitfield() } else { (None, 0) };
+    match bits { Some(b) => out.extend(msg(5, &b)), None if peer_fast => out.extend(msg(15, &[])), None => {} }
+    // what the peer asked us for, and whether we let it
+    let mut upq: std::collections::VecDeque<(u32, u32, u32)> = Default::default();
+    let mut upping = false;
+    let reject = |r: (u32, u32, u32)| { let mut b = request(r.0, r.1, r.2); b[4] = 16; b };
     if peer_ext {
         // p: our port (the uTP one, outgoing TCP uses it too), so PEX and holepunch carry an address that reaches us
         let p = t.utp.as_ref().map(|u| format!("1:pi{}e", u.port())).unwrap_or_default();
@@ -206,22 +257,33 @@ async fn session(t: &Arc<Torrent>, id: u64, s: Box<dyn Io>, peer_ext: bool, _pee
     let mut sent: HashMap<(u32, u32), Instant> = HashMap::new();
     let mut last_data = Instant::now();
     let mut last_send = Instant::now();
-    let mut depth: usize = 24;
+    let mut depth: usize = 32;
+    let mut reqq: usize = 250;
+    // best recent rate, forgotten slowly: sizing the pipeline from the current rate alone turns every dip into a decline
+    let mut peak = 0f64;
+    let mut seeks = t.seeks.load(std::sync::atomic::Ordering::Relaxed);
     let mut win_t = Instant::now();
     let mut win_b = 0u64;
     let mut idle_since: Option<Instant> = None;
-    let mut meta_asked = false;
+    // metadata pieces asked and not answered yet; rTorrent answers only the first two of a burst, so it is asked one by one,
+    // and so is anyone who leaves a burst unanswered
+    let mut meta_ask: std::collections::HashSet<usize> = Default::default();
+    let mut meta_t = Instant::now();
+    let mut meta_single = false;
+    // v2: hash requests not answered yet; when we last found nothing to ask
+    let mut asks: Vec<(Ask, Instant)> = vec![];
+    let mut asks_t: Option<Instant> = None;
     let result = loop {
         if !out.is_empty() {
-            if tokio::time::timeout(Duration::from_secs(20), wr.write_all(&out)).await.map_or(true, |r| r.is_err()) { break got_any; }
-            out.clear();
+            pend.fetch_add(out.len(), Ordering::Relaxed);
+            if wtx.send(std::mem::take(&mut out)).is_err() { break got_any; }
             last_send = Instant::now();
         }
         let wake = t.wake.notified();
         let m = tokio::select! {
             m = rx.recv() => match m { Some(m) => Some(m), None => break got_any },
             _ = wake => None,
-            _ = tokio::time::sleep(Duration::from_millis(500)) => None,
+            _ = tokio::time::sleep(Duration::from_millis(if !upq.is_empty() { 30 } else if t.cap.load(Ordering::Relaxed) > 0 { 60 } else { 500 })) => None,
         };
         if let Some(m) = m {
             match m[0] {
@@ -233,6 +295,17 @@ async fn session(t: &Arc<Torrent>, id: u64, s: Box<dyn Io>, peer_ext: bool, _pee
                     t.unrequest(id, &v);
                 }
                 1 => { if let Some(c) = t.st.lock().unwrap().conns.get_mut(&id) { c.unchoked = true; } }
+                2 | 3 => { if let Some(c) = t.st.lock().unwrap().conns.get_mut(&id) { c.interested = m[0] == 2; } }
+                6 | 8 if m.len() >= 13 => {
+                    let g = |i: usize| u32::from_be_bytes(m[i..i + 4].try_into().unwrap());
+                    let r = (g(1), g(5), g(9));
+                    if m[0] == 8 {
+                        let n = upq.len();
+                        upq.retain(|x| *x != r);
+                        if upq.len() < n && peer_fast { out.extend(reject(r)); }
+                    } else if upping && r.2 <= 1 << 17 && upq.len() < 500 { upq.push_back(r); }
+                    else if peer_fast { out.extend(reject(r)); }
+                }
                 4 if m.len() >= 5 => {
                     let p = u32::from_be_bytes(m[1..5].try_into().unwrap()) as usize;
                     let mut st = t.st.lock().unwrap();
@@ -276,14 +349,23 @@ async fn session(t: &Arc<Torrent>, id: u64, s: Box<dyn Io>, peer_ext: bool, _pee
                     sent.remove(&(p, b));
                     t.unrequest(id, &[(p, b)]);
                 }
+                // v2 piece hashes: we serve none (seeders have them), we take those we asked for
+                21 if m.len() == 49 => { let mut b = msg(23, &m[1..]); out.append(&mut b); }
+                22 | 23 => if let Some((a, body)) = Ask::parse(&m[1..]) {
+                    if let Some(i) = asks.iter().position(|x| x.0 == a) {
+                        asks.swap_remove(i);
+                        t.on_hashes(id, &a, (m[0] == 22).then_some(body));
+                    }
+                },
                 20 if m.len() >= 2 => {
                     if m[1] == 0 {
                         if let Some(d) = decode(&m[2..]) {
                             their_ut = d.get(b"m").and_then(|x| x.get(b"ut_metadata")).and_then(|x| x.int()).unwrap_or(0).clamp(0, 255) as u8;
+                            if d.get(b"v").and_then(|x| x.bytes()).map_or(false, |v| v.starts_with(b"libTorrent")) { meta_single = true; }
                             their_hp = d.get(b"m").and_then(|x| x.get(b"ut_holepunch")).and_then(|x| x.int()).unwrap_or(0).clamp(0, 255) as u8;
                             t.conn_set_hp(id, their_hp > 0);
                             let size = d.get(b"metadata_size").and_then(|x| x.int()).unwrap_or(0).max(0) as usize;
-                            if let Some(q) = d.get(b"reqq").and_then(|x| x.int()) { depth = depth.min(q.max(4) as usize); }
+                            if let Some(q) = d.get(b"reqq").and_then(|x| x.int()) { reqq = q.clamp(4, 2000) as usize; depth = depth.min(reqq); }
                             if their_ut > 0 && size > 0 && size < (16 << 20) {
                                 let mut st = t.st.lock().unwrap();
                                 if st.info.is_none() && st.meta_size != size {
@@ -307,18 +389,21 @@ async fn session(t: &Arc<Torrent>, id: u64, s: Box<dyn Io>, peer_ext: bool, _pee
                         // BEP 55: 0 rendezvous (we don't relay), 1 connect (dial it now), 2 error
                         if let Some((typ, a)) = hp_parse(&m[2..]) {
                             if typ == 1 { count(11); tokio::spawn(hp_try(t.clone(), a)); }
+                            else if typ == 2 { t.hp_error(a); }
                             else if typ == 0 && their_hp > 0 { out.extend(ext(their_hp, &hp_msg(2, a, 3))); }
                         }
                     } else if m[1] == OUR_UT {
                         if let Some((d, used)) = decode_prefix(&m[2..]) {
                             if d.get(b"msg_type").and_then(|x| x.int()) == Some(1) {
                                 let i = d.get(b"piece").and_then(|x| x.int()).unwrap_or(-1);
+                                if i >= 0 { meta_ask.remove(&(i as usize)); } // a refusal stays "asked", so it waits out the pause
+                                meta_t = Instant::now();
                                 let done = {
                                     let mut st = t.st.lock().unwrap();
                                     if i >= 0 && (i as usize) < st.meta_pieces.len() { st.meta_pieces[i as usize] = Some(m[2 + used..].to_vec()); }
                                     if !st.meta_pieces.is_empty() && st.meta_pieces.iter().all(|x| x.is_some()) {
                                         let data: Vec<u8> = st.meta_pieces.iter().flatten().flatten().copied().collect();
-                                        if data.len() == st.meta_size && <[u8; 20]>::from(Sha1::digest(&data)) == t.ih { Some(data) }
+                                        if data.len() == st.meta_size && info_version(&data, &t.ih).is_some() { Some(data) }
                                         else { st.meta_pieces.iter_mut().for_each(|x| *x = None); None }
                                     } else { None }
                                 };
@@ -331,26 +416,82 @@ async fn session(t: &Arc<Torrent>, id: u64, s: Box<dyn Io>, peer_ext: bool, _pee
                 _ => {}
             }
         }
-        // metadata: ask this peer for every piece once
-        if !meta_asked && their_ut > 0 {
-            let st = t.st.lock().unwrap();
-            if st.info.is_none() && st.meta_size > 0 {
-                for (i, p) in st.meta_pieces.iter().enumerate() {
-                    if p.is_none() { out.extend(ext(their_ut, format!("d8:msg_typei0e5:piecei{i}ee").as_bytes())); }
+        // our side: let it download or stop it, tell it about new pieces, send what it asked for within the budget
+        if crate::torrent::upload_on() {
+            let (up, news) = {
+                let st = t.st.lock().unwrap();
+                let c = st.conns.get(&id);
+                let news: Vec<u32> = st.have_log[have_i.min(st.have_log.len())..].to_vec();
+                have_i = st.have_log.len();
+                (c.map_or(false, |c| c.up), news)
+            };
+            for p in news { out.extend(msg(4, &p.to_be_bytes())); }
+            if up != upping {
+                upping = up;
+                out.extend(msg(if up { 1 } else { 0 }, &[]));
+                if !up { for r in upq.drain(..) { if peer_fast { out.extend(reject(r)); } } }
+            }
+            while !upq.is_empty() && pend.load(Ordering::Relaxed) + out.len() < 128 << 10 && crate::torrent::up_quota(upq[0].2 as u64) {
+                let r = upq.pop_front().unwrap();
+                match t.read_verified(r.0, r.1, r.2) {
+                    Some(b) => {
+                        STATS[17].fetch_add(b.len() as u64 >> 10, Ordering::Relaxed);
+                        let mut h = r.0.to_be_bytes().to_vec();
+                        h.extend_from_slice(&r.1.to_be_bytes());
+                        h.extend_from_slice(&b);
+                        out.extend(msg(7, &h));
+                    }
+                    None => if peer_fast { out.extend(reject(r)); },
                 }
-                meta_asked = true;
+            }
+        }
+        // blocks another peer delivered first
+        let gone = t.st.lock().unwrap().conns.get_mut(&id).map(|c| { let v = std::mem::take(&mut c.cancel); for k in &v { c.outstanding.remove(k); } v }).unwrap_or_default();
+        for k in gone {
+            if sent.remove(&k).is_some() {
+                let mut b = request(k.0, k.1 * BLOCK as u32, t.block_len(k.0, k.1));
+                b[4] = 8;
+                out.extend(b);
+            }
+        }
+        // metadata: every missing piece from every peer, asked again after 3 s of silence (or a refusal)
+        if their_ut > 0 {
+            let st = t.st.lock().unwrap();
+            if st.info.is_none() && !st.meta_pieces.is_empty() {
+                if !meta_ask.is_empty() && meta_t.elapsed() > Duration::from_secs(3) { meta_ask.clear(); meta_single = true; }
+                let n = st.meta_pieces.len();
+                for i in (0..n).map(|k| (k + id as usize) % n) {
+                    if meta_single && !meta_ask.is_empty() { break; }
+                    if st.meta_pieces[i].is_none() && meta_ask.insert(i) {
+                        meta_t = Instant::now();
+                        out.extend(ext(their_ut, format!("d8:msg_typei0e5:piecei{i}ee").as_bytes()));
+                    }
+                }
+            }
+        }
+        // v2: hashes of the pieces we want (also while choked: they are not part of the data)
+        asks.retain(|x| x.1.elapsed() < Duration::from_secs(20));
+        while asks.len() < 4 && asks_t.map_or(true, |t| t.elapsed() > Duration::from_millis(400)) {
+            match t.hash_ask(id) {
+                Some(a) => { out.extend(msg(21, &a.bytes())); asks.push((a, Instant::now())); }
+                None => asks_t = Some(Instant::now()),
             }
         }
         // holepunch rendezvous asked of this peer (it is connected to them, we could not reach them)
         if their_hp > 0 {
             for a in t.hp_take(id) { count(10); out.extend(ext(their_hp, &hp_msg(0, a, 0))); }
         }
-        // pipeline depth from this peer's speed: ~1.5 s of data in flight
+        // pipeline depth from this peer's speed: ~3 s of data in flight, so it can always grow
+        // (~1.5 s of the current rate while someone plays: a seek waits for what is queued)
         let now = Instant::now();
         let dt = now.duration_since(win_t).as_secs_f64();
         if dt >= 1.0 {
             let rate = win_b as f64 / dt;
-            depth = ((rate * 1.5 / BLOCK as f64) as usize).clamp(16, 250);
+            peak = rate.max(peak * 0.93f64.powf(dt));
+            depth = if t.streaming() { ((rate * 1.5 / BLOCK as f64) as usize).clamp(16, 250) }
+                    else { ((peak * 3.0 / BLOCK as f64) as usize).clamp(32, 1000) }.min(reqq);
+            // held to a speed: a deep queue would run at full speed long after the limit
+            if t.cap.load(Ordering::Relaxed) > 0 { depth = depth.min(((rate * 1.0 / BLOCK as f64) as usize).max(16)); }
             win_t = now;
             win_b = 0;
         }
@@ -360,8 +501,25 @@ async fn session(t: &Arc<Torrent>, id: u64, s: Box<dyn Io>, peer_ext: bool, _pee
             for k in &late { sent.remove(k); }
             t.unrequest(id, &late);
         }
-        if sent.len() < depth {
-            for (p, off, len) in t.pick(id, depth - sent.len()) {
+        // a seek: take back what no reader needs soon, so the new position is served first
+        let sk = t.seeks.load(std::sync::atomic::Ordering::Relaxed);
+        if sk != seeks {
+            seeks = sk;
+            let far = t.far_from_readers(sent.keys().copied());
+            for k in &far {
+                sent.remove(k);
+                let mut b = request(k.0, k.1 * BLOCK as u32, t.block_len(k.0, k.1));
+                b[4] = 8; // cancel
+                out.extend(b);
+            }
+            if !far.is_empty() { t.unrequest(id, &far); }
+        }
+        // refilled in batches: choosing blocks costs more than the wait
+        if sent.len() < depth && (sent.len() <= depth - depth / 8 || depth < 40) {
+            let n = t.allowance(depth - sent.len());
+            let v = if n > 0 { t.pick(id, n) } else { vec![] };
+            t.spend(v.len());
+            for (p, off, len) in v {
                 sent.insert((p, off / BLOCK as u32), now);
                 out.extend(request(p, off, len));
             }
@@ -375,6 +533,7 @@ async fn session(t: &Arc<Torrent>, id: u64, s: Box<dyn Io>, peer_ext: bool, _pee
         if out.is_empty() && now.duration_since(last_send) > Duration::from_secs(60) { out.extend_from_slice(&0u32.to_be_bytes()); }
     };
     reader.abort();
+    writer.abort();
     result
 }
 

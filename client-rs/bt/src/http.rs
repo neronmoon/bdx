@@ -29,6 +29,29 @@ fn ctype(name: &str) -> &'static str {
     }
 }
 
+/// Resolves when the player has closed the connection. Data waiting to be read (another request) is not that.
+async fn gone(c: &TcpStream) {
+    let mut b = [0u8; 1];
+    if matches!(c.peek(&mut b).await, Ok(n) if n > 0) { std::future::pending::<()>().await }
+}
+
+/// The copy to start with: any torrent whose metadata is here and that has the file. The one with the most of it on disk,
+/// then the first asked for; without any, whichever swarm answers first.
+async fn first_ready(cands: &[(Arc<crate::Torrent>, usize)], limit: Duration) -> Option<(Arc<crate::Torrent>, usize)> {
+    let end = tokio::time::Instant::now() + limit;
+    loop {
+        let mut best: Option<(u64, usize)> = None;
+        for (i, (t, f)) in cands.iter().enumerate() {
+            if !t.info().is_some_and(|x| x.files.get(*f).is_some()) { continue; }
+            let got = t.file_got(*f);
+            if best.is_none_or(|b| got > b.0) { best = Some((got, i)); }
+        }
+        if let Some((_, i)) = best { return Some(cands[i].clone()); }
+        if tokio::time::Instant::now() >= end || cands.iter().all(|(t, _)| t.info().is_some()) { return None; }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 async fn conn(s: Arc<Session>, mut c: TcpStream) -> std::io::Result<()> {
     loop {
         // request head
@@ -53,15 +76,22 @@ async fn conn(s: Arc<Session>, mut c: TcpStream) -> std::io::Result<()> {
             c.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n").await?;
             continue;
         };
-        let t = s.torrent(ih);
-        let Some(info) = t.wait_info(Duration::from_secs(90)).await else {
-            c.write_all(b"HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\n\r\n").await?;
+        // every swarm is searched at once; the first that knows the file starts, the others join it below
+        let key = (ih, fi);
+        let mut cands = vec![(s.torrent(ih), fi)];
+        for (h, f) in &alts { if !cands.iter().any(|x| x.0.ih == *h) { cands.push((s.torrent(*h), *f)); } }
+        let ready = match s.holder(&key.0, key.1) {
+            // the file is shared already: its first torrent has the copy
+            Some(x) => Some(x),
+            None => tokio::select! { x = first_ready(&cands, Duration::from_secs(90)) => x, _ = gone(&c) => return Ok(()) },
+        };
+        let Some((t, fi)) = ready else {
+            let known = cands.iter().all(|(t, _)| t.info().is_some());
+            c.write_all(if known { &b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"[..] } else { &b"HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\n\r\n"[..] }).await?;
             return Ok(());
         };
-        let Some(e) = info.files.get(fi).cloned() else {
-            c.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n").await?;
-            continue;
-        };
+        let Some(e) = t.info().and_then(|i| i.files.get(fi).cloned()) else { return Ok(()) };
+        s.apply_windows();
         t.want_file(fi);
         let size = e.len;
         let (mut start, mut end) = (0u64, size.saturating_sub(1));
@@ -85,8 +115,8 @@ async fn conn(s: Arc<Session>, mut c: TcpStream) -> std::io::Result<()> {
         c.write_all(h.as_bytes()).await?;
         let rd = t.reader(fi);
         // other swarms with the same file: one group, joined as their metadata shows the same size
-        let mut pending: Vec<(Arc<crate::Torrent>, usize)> = alts.iter().filter(|(h, _)| *h != t.ih).map(|(h, f)| (s.torrent(*h), *f)).collect();
-        let g = if pending.is_empty() { None } else { s.group(&t, fi, size).ok() };
+        let mut pending: Vec<(Arc<crate::Torrent>, usize)> = cands.into_iter().filter(|(x, _)| x.ih != t.ih).collect();
+        let g = if pending.is_empty() { None } else { s.group(key, &t, fi, size).ok() };
         let grd = g.as_ref().map(|g| g.reader());
         let mut buf = vec![0u8; 256 << 10];
         let mut pos = start;
@@ -105,9 +135,23 @@ async fn conn(s: Arc<Session>, mut c: TcpStream) -> std::io::Result<()> {
                     None => true,
                 });
             }
-            let n = match &grd {
-                Some(g) => g.read(pos, &mut buf[..want], Duration::from_secs(180)).await?,
-                None => rd.read(pos, &mut buf[..want], Duration::from_secs(180)).await?,
+            // a player that seeks drops the connection: its old position must not be downloaded before the new one
+            let n = {
+                let read = async {
+                    match &grd {
+                        Some(g) => g.read(pos, &mut buf[..want], Duration::from_secs(180)).await,
+                        None => rd.read(pos, &mut buf[..want], Duration::from_secs(180)).await,
+                    }
+                };
+                tokio::pin!(read);
+                loop {
+                    tokio::select! {
+                        biased;
+                        r = &mut read => break r?,
+                        _ = gone(&c) => return Ok(()),
+                        _ = tokio::time::sleep(Duration::from_secs(20)) => for (at, _) in &pending { at.keep(); }
+                    }
+                }
             };
             if dbg && tw.elapsed() > Duration::from_millis(300) {
                 eprintln!("http: waited {:.2}s at {:.1} MB (+{:.1} MB into the stream)", tw.elapsed().as_secs_f64(), pos as f64 / 1048576.0, (pos - start) as f64 / 1048576.0);

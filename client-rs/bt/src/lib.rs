@@ -3,8 +3,10 @@
 //! - peers come from the DHT (iterative get_peers, BEP 5) and UDP trackers (BEP 15), metadata from peers (BEP 9/10);
 //! - a reader of a file position gets every 16 KiB block the moment it arrives, before the piece is verified;
 //! - blocks right after each reader position go first; a late one is requested again from another peer;
-//! - pieces are SHA-1 checked when complete and kept in a sparse cache file, so a replay is local.
-//! The library only downloads (it never unchokes anyone).
+//! - v1, v2 (BEP 52) and hybrid torrents; a v2 one goes by the first 20 bytes of its SHA-256;
+//! - pieces are checked against their hashes when complete and kept in a sparse cache file, so a replay is local.
+//! - peers find us too: we announce our uTP port, take incoming connections, and keep our NAT open for peers we could not reach.
+//! - while a file downloads we give back up to 1 MB/s (`torrent::set_upload`, 0 = off); a finished torrent uploads nothing.
 
 pub mod bencode;
 pub mod dht;
@@ -16,6 +18,8 @@ pub mod http;
 pub mod mse;
 pub mod utp;
 pub mod group;
+pub mod share;
+pub mod v2;
 
 /// Any byte stream a peer connection runs over (TCP, uTP, MSE-wrapped).
 pub trait Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}

@@ -48,6 +48,33 @@ pub struct Group {
 pub enum Cover { Free, Claimed, Filled }
 
 impl Group {
+    /// The torrents that take part (those with other content are out).
+    pub fn torrents(&self) -> Vec<Arc<Torrent>> { self.st.lock().unwrap().members.iter().filter(|m| !m.bad).map(|m| m.t.clone()).collect() }
+
+    /// Takes the members back after a release.
+    pub fn rejoin(self: &Arc<Self>) {
+        let ms: Vec<(usize, Arc<Torrent>, usize)> = self.st.lock().unwrap().members.iter().enumerate().filter(|(_, m)| !m.bad).map(|(i, m)| (i, m.t.clone(), m.fi)).collect();
+        for (i, t, fi) in ms { t.group_attach(fi, self.clone(), i); t.want_file(fi); }
+    }
+
+    /// Frees the disk space of the shared copy; the group is not used after that.
+    pub fn wipe(&self) {
+        self.st.lock().unwrap().filled.clear();
+        let _ = self.file.set_len(0);
+    }
+
+    /// Drops what lies outside these ranges (sorted, apart from each other), and frees its disk space.
+    pub fn trim(&self, keep: &[(u64, u64)]) {
+        let mut st = self.st.lock().unwrap();
+        let gone: Vec<(u64, u64)> = st.filled.iter().map(|(s, x)| (*s, x.0))
+            .filter(|(s, z)| { let i = keep.partition_point(|k| k.1 <= *s); !keep.get(i).is_some_and(|k| k.0 < *z) }).collect();
+        for (s, _) in &gone { st.filled.remove(s); }
+        for (a, b) in crate::torrent::runs(gone) { crate::torrent::punch(&self.file, a, b); }
+    }
+
+    /// Every torrent's file in the group.
+    pub fn files(&self) -> Vec<(Arc<Torrent>, usize)> { self.st.lock().unwrap().members.iter().map(|m| (m.t.clone(), m.fi)).collect() }
+
     pub fn new(dir: &Path, size: u64) -> std::io::Result<Arc<Group>> {
         std::fs::create_dir_all(dir)?;
         let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join("data"))?;

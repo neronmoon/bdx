@@ -1,6 +1,7 @@
 //! One set of methods, parameters and answers in JSON. C (c.rs), Python and local HTTP (http.rs) only carry them.
 pub mod c;
 pub mod http;
+mod inspect;
 mod json;
 mod make;
 
@@ -51,6 +52,9 @@ fn hit(h: &Hit) -> Value {
     json!({ "ih": hex(&h.ih), "name": h.name, "size": h.size, "peers": h.peers, "time": h.time, "files_total": h.total, "fields": fields_out(&bdx_index::fields::of(&h.name, &h.files.iter().map(|f| (&f.path[..], f.size)).collect::<Vec<_>>())),
         "files": h.files.iter().map(|f| json!({ "no": f.no, "path": f.path, "size": f.size })).collect::<Vec<_>>(), "magnet": magnet(&h.ih, &h.name) })
 }
+
+/// See the method of the same name.
+pub fn inspect(path: &std::path::Path) -> Result<Value> { let (name, _, f) = inspect::inspect(path)?; Ok(json!({ "name": name, "fields": fields_out(&f) })) }
 
 pub fn magnet(ih: &Ih, name: &str) -> String {
     let n: String = name.bytes().map(|c| if c.is_ascii_alphanumeric() || b"-_.~".contains(&c) { (c as char).to_string() } else { format!("%{c:02X}") }).collect();
@@ -205,6 +209,12 @@ impl Api {
                 let trackers = p["trackers"].as_array().into_iter().flatten().map(|t| Ok(t.as_str().context("a bad tracker")?.to_string())).collect::<Result<Vec<_>>>()?;
                 let (ih, size) = tokio::task::spawn_blocking(move || -> Result<_> { let (b, ih, size) = make::make(&path, text.as_deref(), &trackers)?; std::fs::write(out, b)?; Ok((ih, size)) }).await??;
                 json!({ "ih": hex(&ih), "size": size })
+            }
+            // what a file or a folder says about itself: a card to begin with
+            "inspect" => {
+                let path = PathBuf::from(s(p, "path")?);
+                let (name, files, fields) = tokio::task::spawn_blocking(move || inspect::inspect(&path)).await??;
+                json!({ "name": name, "files": files.iter().map(|f| json!([f.0, f.1])).collect::<Vec<_>>(), "fields": fields_out(&fields) })
             }
             "describe" => { n.social.describe(id(p, "ih")?, s(p, "text")?).await?; json!({}) }
             // usually one; the true one is that whose SHA-256 is info.bdx.d of the torrent

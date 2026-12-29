@@ -5,7 +5,7 @@ use sha1::{Digest, Sha1};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-fn walk(dir: &Path, pre: &[String], out: &mut Vec<(PathBuf, Vec<String>)>) -> Result<()> {
+pub fn walk(dir: &Path, pre: &[String], out: &mut Vec<(PathBuf, Vec<String>)>) -> Result<()> {
     let mut v: Vec<_> = std::fs::read_dir(dir)?.collect::<std::io::Result<_>>()?;
     v.sort_by_key(|e| e.file_name());
     for e in v {

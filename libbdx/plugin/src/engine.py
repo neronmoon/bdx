@@ -1,0 +1,88 @@
+"""The plugin itself."""
+import sys, tempfile
+from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import quote, unquote
+
+
+def bdecode(b, i=0):
+    c = b[i:i + 1]
+    if c == b"i": j = b.index(b"e", i); return int(b[i + 1:j]), j + 1
+    if c == b"l" or c == b"d":
+        out, i = [], i + 1
+        while b[i:i + 1] != b"e": v, i = bdecode(b, i); out.append(v)
+        return (out if c == b"l" else dict(zip(out[::2], out[1::2]))), i + 1
+    j = b.index(b":", i)
+    n = int(b[i:j])
+    return b[j + 1:j + 1 + n], j + 1 + n
+
+
+def bencode(v):
+    if isinstance(v, int): return b"i%de" % v
+    if isinstance(v, bytes): return b"%d:%s" % (len(v), v)
+    if isinstance(v, list): return b"l" + b"".join(map(bencode, v)) + b"e"
+    return b"d" + b"".join(bencode(k) + bencode(v[k]) for k in sorted(v)) + b"e"
+
+
+class Cdn:
+    """Pieces of the files of one index, kept in memory."""
+
+    def __init__(self, http, path, cache): self.http, self.path, self.cache = http, path, cache
+
+    def read(self, what):
+        cut = [[(f"{self.path}/{name}", at, n) for name, at, n in split(*w)] for w in what]
+        need = list(dict.fromkeys(p for c in cut for p in c if p not in self.cache))
+        if need: self.cache.update(zip(need, self.http.get(need)))
+        return [b"".join(self.cache[p] for p in c) for c in cut]
+
+
+class Copy:
+    """A copy of the whole index at an address."""
+
+    def __init__(self, base, key=None):
+        self.http = Http(base)
+        raw = self.http.get([("circle.bin", None, 0)])[0]
+        c = bdecode(raw)[0]
+        sig = c.pop(b"sig")
+        if key and c[b"key"] != key or not verify(c[b"key"], bencode(c), sig): raise ValueError("a bad signature")
+        cache = {}
+        self.parts = [Index(Cdn(self.http, p[b"path"].decode(), cache), {k.decode(): v for k, v in p[b"meta"].items()}, DICT) for p in c[b"parts"]]
+
+    def find(self, q, limit=100):
+        """Torrents by popularity; whether there may be more."""
+        q = Query(q) if isinstance(q, str) else q
+        with ThreadPoolExecutor(len(self.parts)) as ex: got = list(ex.map(lambda p: p.find(q, limit, 600), self.parts))
+        hits = {}
+        for h in (h for g in got for h in g[0]):
+            if h["ih"] not in hits or hits[h["ih"]]["peers"] < h["peers"]: hits[h["ih"]] = h
+        out = sorted(hits.values(), key=lambda h: (-h["peers"], h["ih"]))
+        return out[:limit], len(out) > limit or any(g[1] for g in got)
+
+
+def title(q, h):
+    """What to show for a torrent: a file by its own name when the torrent is about more than that."""
+    whole = keys(words(h["name"]))
+    if len(h["files"]) >= h["total"] or all(t in whole or t.startswith("kind:") for t in q.terms): return h["name"], h["size"]
+    f = h["files"][0]
+    return f"{f['path'].rsplit('/', 1)[-1]}  [{len(h['files'])} of {h['total']} files in {h['name']}]", h["size"]
+
+
+class bdx:
+    url = "https://github.com/neronmoon/bdx"
+    name = "bdx"
+    supported_categories = {"all": "", "movies": "video", "tv": "video", "anime": "video", "music": "audio", "games": "app", "software": "app", "pictures": "image", "books": "book"}
+
+    def search(self, what, cat="all"):
+        what = unquote(what.replace("+", " "))
+        kind = self.supported_categories.get(cat, "")
+        q = Query(what + (f" kind:{kind}" if kind else ""))
+        last = None
+        for base in COPIES:
+            try: hits, _ = Copy(base).find(q, 200); break
+            except (OSError, ValueError) as e: last = e
+        else:
+            print(f"bdx: {last}", file=sys.stderr)
+            return
+        for h in hits:
+            name, size = title(q, h)
+            prettyPrinter({"link": f"magnet:?xt=urn:btih:{h['ih'].hex()}&dn={quote(h['name'])}", "name": name.replace("|", " "), "size": f"{size} B",
+                           "seeds": h["peers"], "leech": -1, "engine_url": self.url, "desc_link": "", "pub_date": h["time"] or -1})

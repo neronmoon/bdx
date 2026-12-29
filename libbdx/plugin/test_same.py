@@ -1,6 +1,6 @@
 """The Python reader against the Rust one: test_same.py SEGMENT ANSWERS (made by bdx-index answers)"""
 import json, os, sys, time
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "src"))
 import bdxindex
 
 here = os.path.dirname(os.path.abspath(__file__))

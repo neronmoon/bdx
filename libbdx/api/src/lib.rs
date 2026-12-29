@@ -178,8 +178,21 @@ impl Api {
             "search" => {
                 let (text, conds) = (p["text"].as_str().unwrap_or(""), conds(p)?);
                 ensure!(!bdx_index::vary::written(text).with(&conds).terms.is_empty(), "an empty query");
-                let (a, said) = n.ask.search_where(text, &conds, limit, None).await;
-                json!({ "hits": a.hits.iter().map(hit).collect::<Vec<_>>(), "more": a.more, "checked": if a.whole { 1.0 } else { a.checked as f64 / 65536.0 }, "corrected": said })
+                // torrents that do not say what is asked for are not shown, but it is told how many there are
+                let rest = async {
+                    if conds.is_empty() || bdx_index::vary::written(text).terms.is_empty() { return Value::Null; }
+                    let a = n.ask.find(&bdx_index::vary::written(text), 200).await;
+                    let mut by = std::collections::BTreeMap::new();
+                    let mut count = 0;
+                    for h in &a.hits {
+                        let v = bdx_index::fields::unsaid(&h.name, &h.files.iter().map(|f| (&f.path[..], f.size)).collect::<Vec<_>>(), &conds);
+                        count += !v.is_empty() as u32;
+                        for f in v { *by.entry(f).or_insert(0u32) += 1; }
+                    }
+                    json!({ "count": count, "fields": by, "more": a.more })
+                };
+                let ((a, said), unknown) = tokio::join!(n.ask.search_where(text, &conds, limit, None), rest);
+                json!({ "unknown": unknown, "hits": a.hits.iter().map(hit).collect::<Vec<_>>(), "more": a.more, "checked": if a.whole { 1.0 } else { a.checked as f64 / 65536.0 }, "corrected": said })
             }
             // the port stays open until the program ends
             "http" => {

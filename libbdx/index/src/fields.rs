@@ -246,6 +246,29 @@ pub fn of_file(torrent: &B, path: &str) -> B {
     b
 }
 
+/// Fields that a torrent does not say, when nothing else keeps it from answering the conditions; empty: it answers, or it says otherwise.
+pub fn unsaid(name: &str, files: &[(&str, u64)], conds: &[Cond]) -> Vec<String> {
+    let whole = of(name, files);
+    let kind = whole.get("kind").and_then(|k| k.text()).unwrap_or("other").to_string();
+    let mut out = vec![];
+    for path in files.iter().map(|f| f.0).chain(files.is_empty().then_some("")) {
+        let b = of_file(&whole, path);
+        let mut lacks = vec![];
+        let fine = conds.iter().all(|c| {
+            if c.among(&b) { return true; }
+            let top = c.field.split('.').next().unwrap();
+            let there = b.get(top).is_some_and(|v| match c.field.split_once('.') { Some((_, s)) => v.get(s).is_some(), None => *v != B::List(vec![]) });
+            // a song has no season and no resolution: that is known
+            if there || !fits(top, &kind) || matches!(top, "season" | "episodes") && !matches!(&kind[..], "movie" | "series") { return false; }
+            lacks.push(c.field.clone());
+            true
+        });
+        if fine && lacks.is_empty() { return vec![]; }
+        if fine && out.is_empty() { out = lacks; }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -267,6 +290,22 @@ mod tests {
         let s = of("Show S02 720p", &[("Show.S02E05E06.mkv", 1 << 30)]);
         assert_eq!(show(&of_file(&s, "x/Show.S02E05E06.1080p.mkv")), "container=mkv, episodes=[5 6], kind=series, res=1080p, season=2, title=Show");
     }
+    #[test]
+    fn says_nothing() {
+        let c = |f: &str, op, v: B| Cond { field: f.into(), op, value: v };
+        let hd = [c("res", Op::Least, B::str("1080p"))];
+        let f = |n: &str, c: &[Cond]| unsaid(n, &[(n, 3 << 30)], c).join(" ");
+        assert_eq!(f("Big Buck Bunny 2008.mkv", &hd), "res");
+        assert_eq!(f("Big Buck Bunny 2008 1080p.mkv", &hd), "");
+        assert_eq!(f("Big Buck Bunny 2008 720p.mkv", &hd), "");
+        // one thing is not said, but another is wrong
+        assert_eq!(f("Big Buck Bunny 2008.mkv", &[hd[0].clone(), c("year", Op::Is, B::Int(2010))]), "");
+        assert_eq!(f("Big Buck Bunny.mkv", &[hd[0].clone(), c("year", Op::Is, B::Int(2010))]), "res year");
+        // without a number a series looks like a film
+        let first = [c("season", Op::Is, B::Int(1))];
+        assert_eq!((f("Big Buck Bunny 2008.mkv", &first), f("Some show S02E01.mkv", &first), f("Some song.flac", &first), f("Some song.flac", &hd)), ("season".into(), "".into(), "".into(), "".into()));
+    }
+
     #[test]
     fn conditions() {
         let c = |f: &str, op, v: B| Cond { field: f.into(), op, value: v };

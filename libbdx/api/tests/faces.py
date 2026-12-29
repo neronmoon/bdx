@@ -131,7 +131,9 @@ def checks(n):
     names = lambda **p: [h["name"] for h in n.call("search", **p)["hits"]]
     assert names(text="bunny", where=[["res", "least", "1080p"]]) == ["Big Buck Bunny 1080p"] == names(where=[["res", "is", "1080p"]])
     assert names(text="bunny", where=[["res", "most", "720p"], ["kind", "is", "movie"]]) == ["Big Buck Bunny 720p"]
-    assert names(text="bunny", where=[["year", "is", 2008]]) == []
+    r2 = n.call("search", text="bunny", where=[["year", "is", 2008]])
+    assert r2["hits"] == [] and r2["unknown"] == {"count": 2, "fields": {"year": 2}, "more": False}, r2
+    assert n.call("search", text="bunny", where=[["res", "least", "1080p"]])["unknown"]["count"] == 0 and n.call("search", text="bunny")["unknown"] is None
     refused(n.call, "search", where=[["season", "is", 1]])
     assert r["hits"][0]["fields"]["title"] == "Big Buck Bunny", r
     assert [h["ih"] for h in n.call("same", size=700000000)["hits"]] == [ih]

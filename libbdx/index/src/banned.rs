@@ -1,5 +1,6 @@
 //! Names that say outright that a torrent shows the sexual abuse of children: never indexed, never shown, never suggested.
-//! This only knows names; the words that mean nothing else are kept as hashes.
+//! This only knows names; the words that mean nothing else are kept as hashes. The same file, but for the `use` line, is in
+//! client-rs/search, crawler and libbdx/index: .github/same.sh checks it.
 
 use crate::text::h64;
 

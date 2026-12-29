@@ -1,5 +1,6 @@
 //! Names that say outright that a torrent shows the sexual abuse of children: never indexed, never shown, never suggested.
-//! Must match crawler/src/banned.rs. This only knows names; the words that mean nothing else are kept as hashes.
+//! This only knows names; the words that mean nothing else are kept as hashes. The same file, but for the `use` line, is in
+//! client-rs/search, crawler and libbdx/index: .github/same.sh checks it.
 
 use crate::common::h64;
 
@@ -20,9 +21,9 @@ pub fn word(w: &str) -> bool {
 }
 
 pub fn name(s: &str) -> bool {
-    let n = crate::common::norm(s);
+    let n = s.to_lowercase();
     let (mut young, mut sex, mut prev) = (false, false, "");
-    for w in n.split(|c: char| !(crate::common::is_alnum(c))).filter(|w| !w.is_empty()) {
+    for w in n.split(|c: char| !(c != '_' && c.is_alphanumeric())).filter(|w| !w.is_empty()) {
         if word(w) { return true; }
         // 9 yo; alone it may be a track's number and a song called Yo
         young |= YOUNG.contains(&w) || age(w) || w == "yo" && prev.parse::<u8>().is_ok_and(|n| (1..18).contains(&n));

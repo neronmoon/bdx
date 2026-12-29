@@ -17,7 +17,7 @@ jobs:
       run:
         working-directory: libbdx
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: cargo build --release --locked
       - run: cargo test --release --locked
       # the same checks from Rust, C, Python and over HTTP

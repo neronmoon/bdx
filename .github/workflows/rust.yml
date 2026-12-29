@@ -1,0 +1,32 @@
+name: crawler and clients
+on:
+  push:
+    paths: ["crawler/**", "client-rs/**", "libbdx/index/src/banned.rs", ".github/**"]
+  pull_request:
+    paths: ["crawler/**", "client-rs/**", "libbdx/index/src/banned.rs", ".github/**"]
+permissions:
+  contents: read
+jobs:
+  same:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: sh .github/same.sh
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        dir: [crawler, client-rs]
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ${{ matrix.dir }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: cargo build --release --locked
+      - run: cargo test --release --locked
+      # peers remembered between runs, on a loopback without a network
+      - if: matrix.dir == 'client-rs'
+        run: |
+          cargo build --release --locked -p bdx-bt --example remember_check
+          sudo unshare -n sh -c 'ip link set lo up; target/release/examples/remember_check'

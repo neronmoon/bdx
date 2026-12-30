@@ -26,8 +26,7 @@ fn node() -> Result<Arc<Node>> {
     let mut n = N.lock().unwrap();
     if let Some(n) = &*n { return Ok(n.clone()); }
     let cache = std::env::var_os("BDX_P2P_CACHE").map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache/bdx/index")))
-        .ok_or_else(|| anyhow!("no cache directory"))?;
+        .unwrap_or_else(|| bt::os::home().join(".cache/bdx/index"));
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("bdx-p2p").enable_all().build()?;
     let c = cache.clone();
     let ses = wait_on(&rt, async move { bt::Session::start(c, 0).await })??;

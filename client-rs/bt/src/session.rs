@@ -76,8 +76,7 @@ impl Session {
         });
         let l = (|| {
             let s = tokio::net::TcpSocket::new_v4().ok()?;
-            s.set_reuseaddr(true).ok()?;
-            s.set_reuseport(true).ok()?;
+            crate::os::share_port(&s).ok()?;
             s.bind(([0, 0, 0, 0], u.port()).into()).ok()?;
             s.listen(128).ok()
         })();

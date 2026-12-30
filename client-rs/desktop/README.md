@@ -1,6 +1,7 @@
 # bdx-desktop
 
-Search every file in public torrents, play it while it downloads, or keep it. Built on GPUI; Linux, Wayland and X11.
+Search every file in public torrents, play it while it downloads, or keep it. Built on GPUI. Linux, Wayland and X11;
+it also builds for Windows, but nobody has tried it there or on macOS yet.
 
 ```sh
 sudo apt install build-essential cmake pkg-config libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev mpv    # Debian, Ubuntu

@@ -63,9 +63,14 @@ fn spawn(cmd: &str, args: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
+/// Gives an address to whatever program the system has for it.
+fn open(what: &str) -> Result<(), String> {
+    if cfg!(windows) { spawn("rundll32", &["url.dll,FileProtocolHandler", what]) } else { spawn(if cfg!(target_os = "macos") { "open" } else { "xdg-open" }, &[what]) }
+}
+
 fn copy(text: &str) -> Result<(), String> {
     use std::io::Write;
-    for (c, a) in [("wl-copy", &[][..]), ("xclip", &["-selection", "clipboard"][..]), ("pbcopy", &[][..])] {
+    for (c, a) in [("wl-copy", &[][..]), ("xclip", &["-selection", "clipboard"][..]), ("pbcopy", &[][..]), ("clip", &[][..])] {
         if let Ok(mut p) = Command::new(c).args(a).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
             let ok = p.stdin.take().map_or(false, |mut i| i.write_all(text.as_bytes()).is_ok());
             if ok && p.wait().is_ok_and(|s| s.success()) { return Ok(()); }
@@ -265,7 +270,7 @@ impl App {
                 let info = h.torrents.first().and_then(|x| bt::unhex(&x.0)).and_then(|ih| self.net.bt.get(&ih)).and_then(|t| t.info());
                 bdx_search::magnet_as(&h, info.as_ref().and_then(|i| i.sha256.as_ref()))
             }) {
-                self.msg = match if code == KeyCode::Char('c') { copy(&m) } else { spawn("xdg-open", &[&m]) } {
+                self.msg = match if code == KeyCode::Char('c') { copy(&m) } else { open(&m) } {
                     Ok(()) => if code == KeyCode::Char('c') { "magnet link copied".into() } else { "opened in the torrent client".into() },
                     Err(e) => e,
                 };

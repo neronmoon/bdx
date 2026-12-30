@@ -2,7 +2,6 @@
 
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
@@ -20,7 +19,7 @@ pub struct State {
 
 struct Proc {
     child: Child,
-    sock: UnixStream,
+    sock: Box<dyn Write + Send>,
     path: String,
 }
 
@@ -44,8 +43,7 @@ impl Mpv {
 
     fn spawn(&self) -> std::io::Result<Proc> {
         let n = { let mut n = self.n.lock().unwrap(); *n += 1; *n };
-        let rt = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into());
-        let path = format!("{rt}/bdx-music-{}-{n}.sock", std::process::id());
+        let path = bt::os::ipc_path(&format!("bdx-music-{}-{n}", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let mut args = vec!["--idle=yes".to_string(), "--no-terminal".into(), "--ytdl=no".into(), format!("--input-ipc-server={path}"),
                             "--cache=yes".into(), "--network-timeout=120".into()];
@@ -62,12 +60,12 @@ impl Mpv {
         let child = Command::new("mpv").args(&args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
         let mut sock = None;
         for _ in 0..100 {
-            if let Ok(s) = UnixStream::connect(&path) { sock = Some(s); break; }
+            if let Ok(s) = bt::os::ipc(&path) { sock = Some(s); break; }
             std::thread::sleep(Duration::from_millis(50));
         }
-        let mut sock = sock.ok_or_else(|| std::io::Error::other("mpv IPC socket did not appear"))?;
+        let (rd, mut sock) = sock.ok_or_else(|| std::io::Error::other("mpv IPC socket did not appear"))?;
         { let mut s = self.st.lock().unwrap(); s.closed = false; s.pos = None; s.dur = None; s.paused = false; }
-        let (rd, st2, on_end) = (sock.try_clone()?, self.st.clone(), self.on_end.clone());
+        let (st2, on_end) = (self.st.clone(), self.on_end.clone());
         std::thread::spawn(move || {
             for line in BufReader::new(rd).lines() {
                 let Ok(line) = line else { break };
@@ -133,5 +131,24 @@ impl Drop for Mpv {
             let _ = p.child.wait();
             let _ = std::fs::remove_file(&p.path);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn talks_to_mpv() {
+        // nothing to talk to
+        if Command::new("mpv").arg("--version").stdout(Stdio::null()).status().is_err() { return; }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let m = Mpv::start(tx, false).unwrap();
+        m.cmd(json!(["set_property", "volume", 37]));
+        for _ in 0..100 { if m.st.lock().unwrap().volume == 37.0 { break; } std::thread::sleep(Duration::from_millis(50)); }
+        assert_eq!(m.st.lock().unwrap().volume, 37.0);
+        m.cmd(json!(["quit"]));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), "closed");
+        assert!(m.closed());
     }
 }

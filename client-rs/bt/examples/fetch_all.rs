@@ -1,7 +1,7 @@
 //! Downloads every file of a torrent, waits until all of it is verified, and writes the files out.
 //!   cargo run --example fetch_all -- INFOHASH OUT_DIR SECS [PEER ...]
 
-use std::os::unix::fs::FileExt;
+use bt::os::At;
 use std::time::{Duration, Instant};
 
 #[tokio::main]

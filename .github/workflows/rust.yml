@@ -17,7 +17,12 @@ jobs:
       fail-fast: false
       matrix:
         dir: [crawler, client-rs]
-    runs-on: ubuntu-latest
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        # the crawler runs on servers
+        exclude:
+          - { dir: crawler, os: windows-latest }
+          - { dir: crawler, os: macos-latest }
+    runs-on: ${{ matrix.os }}
     defaults:
       run:
         working-directory: ${{ matrix.dir }}
@@ -28,17 +33,21 @@ jobs:
           path: |
             ~/.cargo/registry
             ${{ matrix.dir }}/target
-          key: ${{ runner.os }}-${{ matrix.dir }}-${{ hashFiles('${{ matrix.dir }}/Cargo.lock') }}
+          key: ${{ runner.os }}-${{ matrix.dir }}-${{ hashFiles(format('{0}/Cargo.lock', matrix.dir)) }}
           restore-keys: ${{ runner.os }}-${{ matrix.dir }}-
       - run: cargo build --release --locked
       - run: cargo test --release --locked
       # peers remembered between runs, on a loopback without a network
-      - if: matrix.dir == 'client-rs'
+      - if: matrix.dir == 'client-rs' && runner.os == 'Linux'
         run: |
           cargo build --release --locked -p bdx-bt --example remember_check
           sudo unshare -n sh -c 'ip link set lo up; target/release/examples/remember_check'
   desktop:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     defaults:
       run:
         working-directory: client-rs/desktop
@@ -51,5 +60,6 @@ jobs:
             client-rs/desktop/target
           key: ${{ runner.os }}-desktop-${{ hashFiles('client-rs/desktop/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-desktop-
-      - run: sudo apt-get update && sudo apt-get install -y libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
       - run: cargo test --locked

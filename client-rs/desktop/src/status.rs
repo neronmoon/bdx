@@ -65,10 +65,7 @@ pub fn disk(cache: &Path) -> (u64, Option<u64>) {
     fn size(d: &Path) -> u64 {
         std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| match e.metadata() {
             Ok(m) if m.is_dir() => size(&e.path()),
-            #[cfg(unix)]
-            Ok(m) => std::os::unix::fs::MetadataExt::blocks(&m) * 512,
-            #[cfg(not(unix))]
-            Ok(m) => m.len(),
+            Ok(m) => bt::os::taken(&e.path(), &m),
             Err(_) => 0,
         }).sum()
     }

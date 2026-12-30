@@ -9,6 +9,7 @@
 //! - while a file downloads we give back up to 1 MB/s (`torrent::set_upload`, 0 = off); a finished torrent uploads nothing.
 
 pub mod bencode;
+pub mod os;
 pub mod dht;
 pub mod tracker;
 pub mod peer;

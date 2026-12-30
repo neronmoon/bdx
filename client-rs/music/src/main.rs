@@ -565,7 +565,7 @@ fn main() -> std::io::Result<()> {
     let query = args.join(" ");
     let rt = tokio::runtime::Runtime::new()?;
     let _g = rt.enter();
-    let cache = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into())).join(if kind == Kind::Video { ".cache/bdx/video" } else { ".cache/bdx/music" });
+    let cache = bt::os::home().join(if kind == Kind::Video { ".cache/bdx/video" } else { ".cache/bdx/music" });
     let cache = std::env::var("BDX_CACHE").map(Into::into).unwrap_or(cache);
     let bt = rt.block_on(bt::Session::start(cache, if kind == Kind::Video { 6882 } else { 6881 }))?;
     let port = rt.block_on(bt::http::serve(bt.clone(), 0))?;

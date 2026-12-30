@@ -62,7 +62,7 @@ impl<T: Send + Sync + 'static> Asset<T> {
 fn dir() -> PathBuf {
     match std::env::var_os("BDX_ROOTS_CACHE").filter(|v| !v.is_empty()) {
         Some(v) => v.into(),
-        None => std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join(".cache/bdx/words"),
+        None => bt::os::home().join(".cache/bdx/words"),
     }
 }
 

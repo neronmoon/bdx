@@ -29,11 +29,11 @@ case $what in
   clients)
     cd client-rs
     cargo build --release --locked -p bdx -p bdx-music
-    pack bdx target/release/bdx target/release/bdx-music;;
+    pack bdx target/release/bdx$exe target/release/bdx-music$exe;;
   desktop)
     cd client-rs/desktop
     cargo build --release --locked
-    pack bdx-desktop target/release/bdx-desktop bdx-desktop.svg bdx-desktop.desktop README.md;;
+    pack bdx-desktop target/release/bdx-desktop$exe bdx-desktop.svg bdx-desktop.desktop README.md;;
   crawler)
     cd crawler
     cargo build --release --locked

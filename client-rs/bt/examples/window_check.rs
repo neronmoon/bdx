@@ -3,7 +3,7 @@
 //!   window_check OUT_DIR ORIGINAL PEER_PORT IH:FI [IH:FI ...]      the first torrent is the one played, the others have the same file
 
 use std::io::{Read, Write};
-use std::os::unix::fs::{FileExt, MetadataExt};
+use bt::os::{taken, At};
 use std::time::{Duration, Instant};
 
 const MB: u64 = 1 << 20;
@@ -44,7 +44,7 @@ impl Player {
 fn disk(d: &std::path::Path) -> Vec<u64> {
     let mut v = vec![];
     for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
-        if e.path().is_dir() { v.extend(disk(&e.path())); } else if e.file_name() == "data" { v.push(e.metadata().unwrap().blocks() * 512); }
+        if e.path().is_dir() { v.extend(disk(&e.path())); } else if e.file_name() == "data" { v.push(taken(&e.path(), &e.metadata().unwrap())); }
     }
     v
 }

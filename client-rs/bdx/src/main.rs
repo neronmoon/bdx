@@ -98,7 +98,7 @@ fn args() -> Result<Args, String> {
 pub fn index_base() -> String { std::env::var("BDX_INDEX").unwrap_or_else(|_| bdx_search::BASE.into()) }
 
 pub fn start_net(rt: &tokio::runtime::Runtime) -> std::io::Result<Arc<Net>> {
-    let cache = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into())).join(".cache/bdx/files");
+    let cache = bt::os::home().join(".cache/bdx/files");
     fetch::clean_cache(&cache);
     let bt = rt.block_on(bt::Session::start(cache.clone(), 6883))?;
     let port = rt.block_on(bt::http::serve(bt.clone(), 0))?;

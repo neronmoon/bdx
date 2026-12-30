@@ -77,6 +77,7 @@ fn udp_socket(port: u16, v6: bool) -> std::io::Result<std::net::UdpSocket> {
     let _ = s.set_recv_buffer_size(8 << 20);
     let _ = s.set_send_buffer_size(2 << 20);
     let bind = if v6 { let _ = s.set_only_v6(true); SocketAddr::from(([0u16; 8], port)) } else { SocketAddr::from(([0, 0, 0, 0], port)) };
+    crate::os::no_resets(&s);
     s.bind(&bind.into())?;
     s.set_nonblocking(true)?;
     Ok(s.into())

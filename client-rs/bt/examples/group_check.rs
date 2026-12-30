@@ -50,7 +50,7 @@ async fn main() {
     let (p0, p1) = (e.offset.div_ceil(info.piece_len), (e.offset + pos) / info.piece_len);
     let mut ok = 0; let mut badp = 0;
     let gf = std::fs::File::open(format!("{cache}/groups/{}-{fi}/data", a[1])).unwrap();
-    use std::os::unix::fs::FileExt;
+    use bt::os::At;
     for p in p0..p1.min(p0 + 400) {
         let (ps, pl) = (p * info.piece_len, info.piece_len.min(info.total - p * info.piece_len));
         if ps + pl > e.offset + pos { break; }

@@ -6,7 +6,7 @@ use crate::{hex, peer, tracker, v2};
 use sha1::{Digest, Sha1};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
-use std::os::unix::fs::FileExt;
+use crate::os::{punch, At};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -239,14 +239,6 @@ impl PeerRec {
 struct Win { behind: u64, ahead: u64, seen: Vec<(u64, Instant)> }
 const LINGER: Duration = Duration::from_secs(15);
 
-/// Gives the disk space of a range back; the file keeps its length. Linux only: elsewhere the space stays taken.
-pub(crate) fn punch(f: &std::fs::File, a: u64, b: u64) {
-    #[cfg(target_os = "linux")]
-    unsafe { libc::fallocate64(std::os::fd::AsRawFd::as_raw_fd(f), libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE, a as i64, (b - a) as i64); }
-    #[cfg(not(target_os = "linux"))]
-    let _ = (f, a, b);
-}
-
 /// Joins ranges that touch.
 pub(crate) fn runs(v: impl IntoIterator<Item = (u64, u64)>) -> Vec<(u64, u64)> {
     let mut out: Vec<(u64, u64)> = vec![];
@@ -437,7 +429,7 @@ impl Torrent {
     fn file(&self) -> std::io::Result<std::fs::File> {
         let mut f = self.file.lock().unwrap();
         if f.is_none() {
-            *f = Some(std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(self.dir.join("data"))?);
+            *f = Some(crate::os::sparse(&self.dir.join("data"))?);
         }
         f.as_ref().unwrap().try_clone()
     }

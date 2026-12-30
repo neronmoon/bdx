@@ -5,7 +5,6 @@
 
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
 #[tokio::main]
@@ -29,17 +28,16 @@ async fn main() {
             eprintln!("   [{:5.1}s] conns {} {:.1} MB/s have {:.0}/{:.0} MB", t0.elapsed().as_secs_f64(), x.peers, x.rate / 1048576.0, x.have as f64 / 1048576.0, x.size as f64 / 1048576.0);
         }
     });
-    let sock = format!("/tmp/bdx-seek-check-{}.sock", std::process::id());
+    let sock = bt::os::ipc_path(&format!("bdx-seek-check-{}", std::process::id()));
     // BDX_ALT="<ih>:<fi>,..." streams with alternative swarms of the same file
     let url = format!("http://127.0.0.1:{port}/stream/{}/{fi}{}", a[1], std::env::var("BDX_ALT").map(|x| format!("?alt={x}")).unwrap_or_default());
     let mut mpv = std::process::Command::new("mpv").args(["--no-config", "--vo=null", "--ao=null", "--idle=yes", "--cache=yes",
         "--demuxer-max-bytes=512MiB", "--demuxer-readahead-secs=60", "--network-timeout=120", "--msg-level=all=warn",
         &format!("--input-ipc-server={sock}")]).spawn().unwrap();
     let mut c = None;
-    for _ in 0..100 { if let Ok(x) = UnixStream::connect(&sock) { c = Some(x); break; } std::thread::sleep(Duration::from_millis(50)); }
-    let mut c = c.expect("mpv ipc");
+    for _ in 0..100 { if let Ok(x) = bt::os::ipc(&sock) { c = Some(x); break; } std::thread::sleep(Duration::from_millis(50)); }
+    let (rd, mut c) = c.expect("mpv ipc");
     let (tx, rx) = std::sync::mpsc::channel::<Value>();
-    let rd = c.try_clone().unwrap();
     std::thread::spawn(move || for l in BufReader::new(rd).lines() {
         let Ok(l) = l else { break };
         if let Ok(v) = serde_json::from_str::<Value>(&l) { let _ = tx.send(v); }

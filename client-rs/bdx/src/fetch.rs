@@ -74,7 +74,7 @@ pub fn safe_name(n: &str) -> String {
 }
 
 pub fn downloads_dir() -> PathBuf {
-    let home = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into()));
+    let home = bt::os::home();
     std::env::var("BDX_DOWNLOADS").ok().or_else(|| {
         let o = std::process::Command::new("xdg-user-dir").arg("DOWNLOAD").output().ok()?;
         Some(String::from_utf8_lossy(&o.stdout).trim().to_string())
@@ -82,10 +82,7 @@ pub fn downloads_dir() -> PathBuf {
 }
 
 /// Free bytes of the file system holding dir.
-pub fn free(dir: &Path) -> Option<u64> {
-    let o = std::process::Command::new("df").args(["-P", "-k"]).arg(dir).output().ok()?;
-    String::from_utf8_lossy(&o.stdout).lines().nth(1)?.split_whitespace().nth(3)?.parse::<u64>().ok().map(|k| k * 1024)
-}
+pub fn free(dir: &Path) -> Option<u64> { bt::os::free(dir) }
 
 /// dir/name, or dir/name (2) ... when another file has the name.
 fn free_path(dir: &Path, name: &str) -> PathBuf {

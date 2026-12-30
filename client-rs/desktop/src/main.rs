@@ -34,7 +34,7 @@ use std::sync::Arc;
 
 actions!(bdx, [FocusSearch, ToggleDownloads, ToggleSettings, Up, Down, PageUp, PageDown, Get, Play, CopyMagnet, ListFiles, Back, Quit]);
 
-fn home() -> PathBuf { PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into())) }
+use bt::os::home;
 
 /// Cmd on macOS, Ctrl elsewhere.
 #[cfg(target_os = "macos")]

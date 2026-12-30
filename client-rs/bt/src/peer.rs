@@ -40,8 +40,7 @@ pub async fn dial(a: SocketAddr, lp: Option<u16>, limit: Duration) -> Option<Tcp
     let bound = async {
         let lp = lp.filter(|_| a.is_ipv4())?;
         let s = tokio::net::TcpSocket::new_v4().ok()?;
-        s.set_reuseaddr(true).ok()?;
-        s.set_reuseport(true).ok()?;
+        crate::os::share_port(&s).ok()?;
         s.bind(SocketAddr::from(([0, 0, 0, 0], lp))).ok()?;
         Some(s.connect(a))
     }.await;

@@ -123,7 +123,7 @@ pub fn feeds(base: &str) -> Result<Vec<Feed>> {
     let txt = match std::env::var("BDX_FEEDS") {
         Ok(v) if v.trim_start().starts_with('[') => Some(v),
         Ok(p) if !p.is_empty() => Some(std::fs::read_to_string(&p)?),
-        _ => std::env::var("HOME").ok().and_then(|h| std::fs::read_to_string(format!("{h}/.config/bdx/feeds.json")).ok()),
+        _ => std::fs::read_to_string(bt::os::home().join(".config/bdx/feeds.json")).ok(),
     };
     let Some(txt) = txt else {
         let pubkey = if base.trim_end_matches('/') == BASE { unhex32(BASE_KEY) } else { None };
@@ -180,7 +180,7 @@ fn roots_dir(base: &str, feeds: &[Feed]) -> Option<std::path::PathBuf> {
     let d = match std::env::var("BDX_ROOTS_CACHE") {
         Ok(v) if v.is_empty() => return None,
         Ok(v) => v.into(),
-        Err(_) => std::path::PathBuf::from(std::env::var_os("HOME")?).join(".cache/bdx/roots"),
+        Err(_) => bt::os::home().join(".cache/bdx/roots"),
     };
     let mut key = base.to_string();
     for f in feeds { key += &format!("\n{:?} {}", f.pubkey, f.mirrors.join(" ")); }

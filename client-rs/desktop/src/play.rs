@@ -4,7 +4,6 @@ use crate::fetch::Net;
 use bdx_search::{Hit, Index};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -12,6 +11,12 @@ use std::time::Duration;
 
 /// What mpv reports, by its own property names.
 const PROPS: [&str; 7] = ["pause", "paused-for-cache", "cache-buffering-state", "time-pos", "duration", "demuxer-cache-time", "current-tracks/sub/external-filename"];
+
+/// Our end of the line to mpv.
+#[derive(Clone)]
+struct Line(Arc<Mutex<Box<dyn Write + Send>>>);
+impl std::fmt::Debug for Line { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("Line") } }
+impl Line { fn say(&self, command: Value) { let _ = self.0.lock().unwrap().write_all(format!("{}\n", json!({ "command": command })).as_bytes()); } }
 
 #[derive(Default, Clone, Debug)]
 pub struct Player {
@@ -31,7 +36,7 @@ pub struct Player {
     given: Vec<String>,
     queue: Vec<Value>,
     stop: bool,
-    sock: Option<Arc<UnixStream>>,
+    sock: Option<Line>,
 }
 
 impl Player {
@@ -51,7 +56,7 @@ impl Player {
     /// Sends what waits, once there is a film to add it to.
     fn flush(&mut self) {
         let Some(s) = self.sock.clone().filter(|_| self.pos.is_some()) else { return };
-        for c in self.queue.drain(..) { let _ = (&*s).write_all(format!("{}\n", json!({"command": c})).as_bytes()); }
+        for c in self.queue.drain(..) { s.say(c); }
     }
 
     /// The state in words. `found`: some peer or some data is there.
@@ -88,7 +93,7 @@ impl Stream {
         let player = Arc::new(Mutex::new(Player::default()));
         let (p, h) = (player.clone(), hit.clone());
         std::thread::spawn(move || {
-            let sock = std::env::temp_dir().join(format!("bdx-desktop-{}-{id}.sock", std::process::id()));
+            let sock = bt::os::ipc_path(&format!("bdx-desktop-{}-{id}", std::process::id()));
             let r = net.open(idx.as_deref(), &h).ok_or("bad infohash".to_string()).and_then(|url| run(&url, &title, &args, &sock, &p, || found(&net, &h)));
             let _ = std::fs::remove_file(&sock);
             p.lock().unwrap().end = Some(r);
@@ -123,7 +128,7 @@ impl Stream {
     pub fn stop(&self) {
         let mut p = self.player.lock().unwrap();
         p.stop = true;
-        if let Some(s) = &p.sock { let _ = (&**s).write_all(b"{\"command\":[\"quit\"]}\n"); }
+        if let Some(s) = &p.sock { s.say(json!(["quit"])); }
     }
 }
 
@@ -133,10 +138,10 @@ fn found(net: &Net, h: &Hit) -> bool {
     net.bt.holder(&ih, fi).or_else(|| Some((net.bt.get(&ih)?, fi))).is_some_and(|(t, f)| t.file_got(f) > 0)
 }
 
-fn run(url: &str, title: &str, args: &[String], sock: &Path, p: &Mutex<Player>, found: impl Fn() -> bool) -> Result<(), String> {
+fn run(url: &str, title: &str, args: &[String], sock: &str, p: &Mutex<Player>, found: impl Fn() -> bool) -> Result<(), String> {
     if p.lock().unwrap().stop { return Ok(()); }
     let mut c = Command::new("mpv").args(["--force-window=immediate", "--ytdl=no", "--cache=yes", "--network-timeout=120"]).args(args)
-        .arg(format!("--title={title}")).arg(format!("--force-media-title={title}")).arg(format!("--input-ipc-server={}", sock.display())).args(["--", url])
+        .arg(format!("--title={title}")).arg(format!("--force-media-title={title}")).arg(format!("--input-ipc-server={sock}")).args(["--", url])
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
         .map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { "mpv is not installed".to_string() } else { format!("mpv: {e}") })?;
     if let Some(s) = connect(sock, &mut c) { listen(s, p, &mut c); }
@@ -149,9 +154,9 @@ fn run(url: &str, title: &str, args: &[String], sock: &Path, p: &Mutex<Player>, 
 }
 
 /// mpv opens its socket a moment after it starts.
-fn connect(sock: &Path, c: &mut Child) -> Option<UnixStream> {
+fn connect(sock: &str, c: &mut Child) -> Option<bt::os::Ipc> {
     for _ in 0..200 {
-        if let Ok(s) = UnixStream::connect(sock) { return Some(s); }
+        if let Ok(s) = bt::os::ipc(sock) { return Some(s); }
         if c.try_wait().ok().flatten().is_some() { return None; }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -159,16 +164,16 @@ fn connect(sock: &Path, c: &mut Child) -> Option<UnixStream> {
 }
 
 /// Follows the player until it closes the socket.
-fn listen(s: UnixStream, p: &Mutex<Player>, c: &mut Child) {
-    let s = Arc::new(s);
-    for (i, n) in PROPS.iter().enumerate() { let _ = (&*s).write_all(format!("{}\n", json!({"command": ["observe_property", i + 1, n]})).as_bytes()); }
+fn listen((from, to): bt::os::Ipc, p: &Mutex<Player>, c: &mut Child) {
+    let s = Line(Arc::new(Mutex::new(to)));
+    for (i, n) in PROPS.iter().enumerate() { s.say(json!(["observe_property", i + 1, n])); }
     {
         let mut p = p.lock().unwrap();
         // stopped while it was starting
         if p.stop { let _ = c.kill(); return; }
-        p.sock = Some(s.clone());
+        p.sock = Some(s);
     }
-    for l in BufReader::new(&*s).lines() {
+    for l in BufReader::new(from).lines() {
         let Ok(l) = l else { break };
         let Ok(v) = serde_json::from_str::<Value>(&l) else { continue };
         if v["event"] == "property-change" { let mut p = p.lock().unwrap(); p.set(v["name"].as_str().unwrap_or(""), &v["data"]); if !p.queue.is_empty() { p.flush(); } }

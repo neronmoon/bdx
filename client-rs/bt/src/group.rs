@@ -8,7 +8,7 @@
 
 use crate::torrent::{Reader, Torrent};
 use std::collections::BTreeMap;
-use std::os::unix::fs::FileExt;
+use crate::os::At;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -69,7 +69,7 @@ impl Group {
         let gone: Vec<(u64, u64)> = st.filled.iter().map(|(s, x)| (*s, x.0))
             .filter(|(s, z)| { let i = keep.partition_point(|k| k.1 <= *s); !keep.get(i).is_some_and(|k| k.0 < *z) }).collect();
         for (s, _) in &gone { st.filled.remove(s); }
-        for (a, b) in crate::torrent::runs(gone) { crate::torrent::punch(&self.file, a, b); }
+        for (a, b) in crate::torrent::runs(gone) { crate::os::punch(&self.file, a, b); }
     }
 
     /// Every torrent's file in the group.
@@ -77,7 +77,7 @@ impl Group {
 
     pub fn new(dir: &Path, size: u64) -> std::io::Result<Arc<Group>> {
         std::fs::create_dir_all(dir)?;
-        let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join("data"))?;
+        let file = crate::os::sparse(&dir.join("data"))?;
         Ok(Arc::new(Group { size, file, data: Notify::new(),
             st: Mutex::new(GSt { members: vec![], filled: BTreeMap::new(), claims: BTreeMap::new() }) }))
     }

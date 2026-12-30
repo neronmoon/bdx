@@ -63,8 +63,9 @@ async fn releases_and_chats() {
     until("the first has a place", 10, || ns[0].store.seg().len > 0).await;
     let port = ns[0].net.port();
     for k in 1..8 { ns.push(begin(&d, k, at, Some(port))); }
-    for _ in 0..600 { if covered(&ns) { break; } tokio::time::sleep(Duration::from_millis(100)).await; }
-    assert!(covered(&ns) && ns.iter().all(|n| n.net.peers().len() == 7), "{:?}", ns.iter().map(|n| (n.net.peers().len(), n.store.seg(), n.store.ready())).collect::<Vec<_>>());
+    let ready = || covered(&ns) && ns.iter().all(|n| n.net.peers().len() == 7);
+    for _ in 0..600 { if ready() { break; } tokio::time::sleep(Duration::from_millis(100)).await; }
+    assert!(ready(), "{:?}", ns.iter().map(|n| (n.net.peers().len(), n.store.seg(), n.store.ready())).collect::<Vec<_>>());
 
     // subscriptions: words with a condition, an author, words of torrents
     let me = SigningKey::from_bytes(&[3; 32]);

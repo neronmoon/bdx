@@ -485,6 +485,153 @@ impl Source for Dumps {
     }
 }
 
+/// Dumps put in order on the disk: read twice whatever the size of a batch, with about 60 bytes of memory for a torrent.
+/// Copies of a torrent may be in any of them. For machines with little memory and time to spare.
+pub struct Sorted { np: Vec<u32>, batch: usize, file: std::fs::File, path: PathBuf, /// by batch: where its blocks are
+    at: Vec<Vec<(u64, u32)>> }
+
+impl Drop for Sorted { fn drop(&mut self) { let _ = std::fs::remove_file(&self.path); } }
+
+/// Lines in pieces of a few MB: number of the first one, and what f makes of each.
+fn blocks<T: Send>(p: &Path, f: impl Fn(&str) -> T + Sync, mut g: impl FnMut(usize, Vec<T>) -> Result<()>) -> Result<()> {
+    let mut r = dump::open(p)?;
+    let mut n = 0;
+    loop {
+        let (mut b, mut ends) = (vec![], vec![0]);
+        while b.len() < 4 << 20 {
+            if std::io::BufRead::read_until(&mut r, b'\n', &mut b).with_context(|| p.display().to_string())? == 0 { break; }
+            ends.push(b.len());
+        }
+        if b.is_empty() { return Ok(()); }
+        let v = ends.par_windows(2).map(|w| f(std::str::from_utf8(&b[w[0]..w[1]]).unwrap_or(""))).collect();
+        g(n, v)?;
+        n += ends.len() - 1;
+    }
+}
+
+impl Sorted {
+    /// scratch: a file for the torrents, about as large as the dumps.
+    pub fn open(paths: &[PathBuf], scratch: &Path, batch: usize) -> Result<Sorted> {
+        use std::io::{Read, Seek, Write};
+        struct Line { ih: [u8; 20], np: u32, line: u32, body: u32, addr: u8 }
+        let mut all: Vec<Line> = vec![];
+        let mut nets = crate::addr::Nets::default();
+        // addresses of every line, in order: whom to refuse is known only at the end
+        let far = scratch.with_extension("addr");
+        let mut w = std::io::BufWriter::new(std::fs::File::create(&far)?);
+        let mut from = vec![0usize];
+        for p in paths {
+            let base = *from.last().unwrap();
+            let mut n = 0;
+            blocks(p, |l| { let (t, bad) = Tor::sort(l); (t.map(|t| (t.ih, t.np, t.body.len() as u32, t.addr)), bad) }, |first, v| {
+                n = first + v.len();
+                for (i, (t, bad)) in v.into_iter().enumerate() {
+                    nets.count(&bad, true);
+                    let Some((ih, np, body, addr)) = t else { w.write_all(&[0])?; continue };
+                    nets.count(&addr, false);
+                    w.write_all(&[addr.len() as u8])?;
+                    w.write_all(&addr)?;
+                    all.push(Line { ih, np, line: u32::try_from(base + first + i)?, body, addr: addr.len() as u8 });
+                }
+                Ok(())
+            })?;
+            from.push(base + n);
+        }
+        w.flush()?;
+        drop(w);
+        let lines = *from.last().unwrap();
+        let mut refused = vec![0u64; lines.div_ceil(64)];
+        let mut r = std::io::BufReader::new(std::fs::File::open(&far)?);
+        for i in 0..lines {
+            let (mut n, mut a) = ([0], [0; 255]);
+            r.read_exact(&mut n)?;
+            let a = &mut a[..n[0] as usize];
+            r.read_exact(a)?;
+            if nets.refuse(a) { refused[i / 64] |= 1 << (i % 64); }
+        }
+        drop((r, nets));
+        std::fs::remove_file(&far)?;
+        // of the copies the fullest one, of equal ones the first; peers of the most popular
+        all.par_sort_unstable_by_key(|l| (l.ih, l.line));
+        all.dedup_by(|b, a| {
+            if a.ih != b.ih { return false; }
+            a.np = a.np.max(b.np);
+            if (b.body, b.addr) > (a.body, a.addr) { (a.body, a.addr, a.line) = (b.body, b.addr, b.line); }
+            true
+        });
+        all.retain(|l| refused[l.line as usize / 64] >> (l.line % 64) & 1 == 0);
+        all.par_sort_unstable_by_key(|l| (std::cmp::Reverse(l.np), l.ih));
+        let mut place = vec![u32::MAX; lines];
+        for (i, l) in all.iter().enumerate() { place[l.line as usize] = i as u32; }
+        let np: Vec<u32> = all.iter().map(|l| l.np).collect();
+        drop((all, refused));
+
+        let mut s = Sorted { at: vec![vec![]; np.len().div_ceil(batch)], np, batch, file: std::fs::File::options().read(true).write(true).create(true).truncate(true).open(scratch)?, path: scratch.into() };
+        let mut wait: Vec<Vec<u8>> = vec![vec![]; s.at.len()];
+        let mut z = zstd::bulk::Compressor::new(3)?;
+        let mut end = 0u64;
+        let mut flush = |file: &mut std::fs::File, at: &mut Vec<(u64, u32)>, b: &mut Vec<u8>| -> Result<()> {
+            let c = z.compress(b)?;
+            file.write_all(&(b.len() as u32).to_le_bytes())?;
+            file.write_all(&c)?;
+            at.push((end, c.len() as u32));
+            end += 4 + c.len() as u64;
+            // a large torrent must not leave its room behind
+            *b = vec![];
+            Ok(())
+        };
+        s.file.rewind()?;
+        for (p, base) in paths.iter().zip(&from) {
+            blocks(p, |l| Tor::parse(l), |first, v| {
+                for (i, t) in v.into_iter().enumerate() {
+                    let n = *place.get(base + first + i).context("a dump that changes")?;
+                    if n == u32::MAX { continue; }
+                    let t = t.context("a dump that changes")?;
+                    let k = n as usize / batch;
+                    let b = &mut wait[k];
+                    b.extend_from_slice(&n.to_le_bytes());
+                    b.extend_from_slice(&t.ih);
+                    put_var(b, t.size);
+                    put_var(b, t.time);
+                    put_str(b, &t.addr);
+                    put_str(b, &t.body);
+                    if b.len() >= 1 << 16 { flush(&mut s.file, &mut s.at[k], b)?; }
+                }
+                Ok(())
+            })?;
+        }
+        for (k, b) in wait.iter_mut().enumerate() { if !b.is_empty() { flush(&mut s.file, &mut s.at[k], b)?; } }
+        Ok(s)
+    }
+}
+
+impl Source for Sorted {
+    fn len(&self) -> usize { self.np.len() }
+    fn load(&self, r: std::ops::Range<usize>) -> Result<std::borrow::Cow<'_, [Tor]>> {
+        use std::io::{Read, Seek, SeekFrom};
+        if r.is_empty() { return Ok(vec![].into()); }
+        anyhow::ensure!(r.start % self.batch == 0 && r.len() <= self.batch, "another batch");
+        let mut v: Vec<(u32, Tor)> = Vec::with_capacity(r.len());
+        let mut f = &self.file;
+        for (at, n) in &self.at[r.start / self.batch] {
+            f.seek(SeekFrom::Start(*at))?;
+            let mut b = vec![0; 4 + *n as usize];
+            f.read_exact(&mut b)?;
+            let raw = zstd::bulk::decompress(&b[4..], u32::from_le_bytes(b[..4].try_into().unwrap()) as usize)?;
+            let mut c = Cur(&raw);
+            while !c.0.is_empty() {
+                let n = u32::from_le_bytes(c.take(4)?.try_into().unwrap());
+                let ih = c.take(20)?.try_into().unwrap();
+                let (size, time) = (c.var()?, c.var()?);
+                v.push((n, Tor { ih, np: self.np[n as usize], size, time, addr: c.str()?.to_vec(), body: c.str()?.to_vec() }));
+            }
+        }
+        v.par_sort_unstable_by_key(|x| x.0);
+        anyhow::ensure!(v.len() == r.len(), "a broken scratch file");
+        Ok(v.into_iter().map(|x| x.1).collect())
+    }
+}
+
 /// Lists of one batch for one range of hashes: gap to the hash before, how many, gaps between groups.
 struct Run { left: Vec<u8>, at: usize, hash: u32, gids: Vec<u32>, base: u32 }
 
@@ -504,14 +651,16 @@ impl Run {
 
 /// batch: torrents in memory at once.
 pub fn build(src: &dyn Source, out: &Path, batch: usize) -> Result<Report> {
+    use std::io::Write;
     std::fs::create_dir_all(out)?;
     let tmp = out.join("tmp");
     std::fs::create_dir_all(&tmp)?;
     let (mut rec, mut tor, mut live) = (Out::new(out, "rec"), Out::new(out, "tor"), Out::new(out, "live"));
     let (mut files, mut groups, mut sectors) = (0, 0, 0u32);
-    let mut hints: HashMap<Vec<u8>, u32> = HashMap::new();
     let mut starts = vec![];
-    let mut addrs = vec![];
+    // words for corrections and addresses wait on the disk too, by hash and by key
+    let side = |n: &str| (0..PARTS).map(|h| Ok(std::io::BufWriter::new(std::fs::File::create(tmp.join(format!("{n}{h}")))?))).collect::<Result<Vec<_>>>();
+    let (mut hints, mut addrs, mut addr_bytes) = (side("hint")?, side("addr")?, 0);
     let batches = src.len().div_ceil(batch).max(1);
     for n in 0..batches {
         let range = n * batch..((n + 1) * batch).min(src.len());
@@ -530,10 +679,17 @@ pub fn build(src: &dyn Source, out: &Path, batch: usize) -> Result<Report> {
             groups += c.groups;
         }
         live.put(&tors.iter().map(|t| peers_byte(t.np)).collect::<Vec<_>>())?;
-        addrs.extend(tors.iter().filter(|t| !t.addr.is_empty()).map(|t| (crate::addr::key(&t.ih), t.addr.clone())));
+        for t in tors.iter().filter(|t| !t.addr.is_empty()) {
+            let (k, w) = (crate::addr::key(&t.ih), &t.addr);
+            let o = &mut addrs[k[0] as usize * PARTS / 256];
+            o.write_all(&k)?;
+            o.write_all(&[w.len() as u8])?;
+            o.write_all(w)?;
+            addr_bytes += 7 + w.len();
+        }
         drop(tors);
         let base = starts[n];
-        let seen: Vec<Vec<(Vec<u8>, u32)>> = (0..PARTS).into_par_iter().map(|h| -> Result<_> {
+        hints.par_iter_mut().enumerate().map(|(h, hints)| -> Result<()> {
             let mut m: HashMap<&[u8], Vec<u32>> = HashMap::new();
             for (c, b) in chunks.iter().zip(&bases) {
                 let mut r = &c.words[h][..];
@@ -548,9 +704,8 @@ pub fn build(src: &dyn Source, out: &Path, batch: usize) -> Result<Report> {
             let mut o = zstd::Encoder::new(std::fs::File::create(tmp.join(format!("{h}.{n}")))?, 1)?;
             let (mut buf, mut prev) = (vec![], 0);
             let few = if batches > 1 { 2 } else { HINT_MIN };
-            let mut seen = vec![];
             for same in v.chunk_by_mut(|a, b| a.0 == b.0) {
-                for x in same.iter() { if x.2.len() >= few && hintable(x.1) { seen.push((x.1.to_vec(), x.2.len() as u32)); } }
+                for x in same.iter() { if x.2.len() >= few && hintable(x.1) { hints.write_all(&[x.1.len() as u8])?; hints.write_all(x.1)?; hints.write_all(&(x.2.len() as u32).to_le_bytes())?; } }
                 // words with the same hash share a list: records tell them apart
                 let (one, rest) = same.split_first_mut().unwrap();
                 if !rest.is_empty() { for r in rest { one.2.append(&mut r.2); } one.2.sort_unstable(); one.2.dedup(); }
@@ -563,16 +718,16 @@ pub fn build(src: &dyn Source, out: &Path, batch: usize) -> Result<Report> {
             }
             std::io::Write::write_all(&mut o, &buf)?;
             o.finish()?;
-            Ok(seen)
-        }).collect::<Result<_>>()?;
-        for (w, k) in seen.into_iter().flatten() { *hints.entry(w).or_default() += k; }
+            Ok(())
+        }).collect::<Result<()>>()?;
         if batches > 1 { eprintln!("batch {} of {batches}: {} torrents, {} groups", n + 1, range.end, groups); }
     }
     let mut sizes = vec![rec.end()?, tor.end()?, live.end()?];
 
     let (mut post, mut terms, mut more) = (Out::new(out, "post"), Out::new(out, "terms"), vec![]);
     let (mut words, mut per_part) = (0u64, 0u32);
-    for some in (0..PARTS).collect::<Vec<_>>().chunks(4) {
+    // fewer at once where there are fewer cores: such a machine has little memory as well
+    for some in (0..PARTS).collect::<Vec<_>>().chunks(rayon::current_num_threads().clamp(1, 4)) {
         let made: Vec<(Vec<u8>, Vec<(u32, Place)>)> = some.par_iter().map(|h| merge(&tmp, *h, &starts)).collect::<Result<_>>()?;
         for (&h, (lists, mut items)) in some.iter().zip(made) {
             for i in &mut items { if let Place::List { at, .. } = &mut i.1 { *at += post.at; } }
@@ -586,19 +741,47 @@ pub fn build(src: &dyn Source, out: &Path, batch: usize) -> Result<Report> {
     }
     terms.put(&more)?;
     sizes.extend([post.end()?, terms.end()?]);
-    std::fs::remove_dir(&tmp)?;
     let least = HINT_MIN.max((groups / 600_000) as usize) as u32;
-    let e = hint_entries(&hints.into_iter().filter(|h| h.1 >= least).collect::<Vec<_>>());
-    let (b, hint_pages) = pages(&e, |x| x.0, |v| v.iter().flat_map(|x| x.1.iter().copied()).collect(), true, 0.85);
+    let mut often = vec![];
+    for (h, mut w) in hints.into_iter().enumerate() {
+        w.flush()?;
+        drop(w);
+        let p = tmp.join(format!("hint{h}"));
+        let b = std::fs::read(&p)?;
+        let mut m: HashMap<&[u8], u32> = HashMap::new();
+        let mut c = Cur(&b);
+        while !c.0.is_empty() { let n = c.u8()? as usize; let w = c.take(n)?; *m.entry(w).or_default() += u32::from_le_bytes(c.take(4)?.try_into().unwrap()); }
+        often.extend(m.into_iter().filter(|h| h.1 >= least).map(|(w, n)| (w.to_vec(), n)));
+        std::fs::remove_file(p)?;
+    }
+    let (b, hint_pages) = hint_pages(often);
     let mut hint = Out::new(out, "hint");
     hint.put(&b)?;
     sizes.push(hint.end()?);
+    drop(b);
     // nodes do not keep addresses of others
-    if !addrs.is_empty() {
-        let mut o = Out::new(out, "addr");
-        o.put(&crate::addr::make(addrs))?;
+    let (mut o, mut p) = (Out::new(out, "addr"), crate::addr::Pages::new(addr_bytes));
+    for (h, mut w) in addrs.into_iter().enumerate() {
+        w.flush()?;
+        drop(w);
+        let f = tmp.join(format!("addr{h}"));
+        let b = std::fs::read(&f)?;
+        let mut v: Vec<(&[u8], &[u8])> = vec![];
+        let mut c = Cur(&b);
+        while !c.0.is_empty() { let k = c.take(10)?; let n = c.u8()? as usize; v.push((k, c.take(n)?)); }
+        v.sort_unstable();
+        let mut done = vec![];
+        for (k, a) in v { p.put(k.try_into().unwrap(), a, &mut done); }
+        o.put(&done)?;
+        std::fs::remove_file(f)?;
+    }
+    if addr_bytes > 0 {
+        let mut done = vec![];
+        p.end(&mut done);
+        o.put(&done)?;
         sizes.push(o.end()?);
     }
+    std::fs::remove_dir(&tmp)?;
     let meta = serde_json::json!({"v": 1, "rules": text::RULES, "dict": dict_id(), "torrents": src.len(), "groups": groups, "files": files, "words": words,
         "sectors": sectors, "term_pages": per_part * PARTS as u32, "hint_pages": hint_pages, "sizes": sizes.iter().map(|s| (s.0.to_string(), s.1.into())).collect::<serde_json::Map<_, _>>()});
     std::fs::write(out.join("seg.json"), serde_json::to_string(&meta)?)?;
@@ -637,20 +820,19 @@ fn hintable(w: &[u8]) -> bool {
     std::str::from_utf8(w).is_ok_and(|w| { let n = w.chars().count(); (4..=20).contains(&n) && w.chars().all(char::is_alphabetic) })
 }
 
-/// Words with their counts under the hash of each form that lacks one letter, and under their own.
-pub fn hint_entries(words: &[(Vec<u8>, u32)]) -> Vec<(u32, Vec<u8>)> {
-    let mut e: Vec<(u32, Vec<u8>)> = words.par_iter().flat_map_iter(|(w, n)| {
-        let s = std::str::from_utf8(w).unwrap();
-        let mut o = vec![];
-        put_str(&mut o, w);
-        o.push(peers_byte(*n));
-        let mut keys: Vec<u32> = text::deletes(s).iter().map(|d| crc(d.as_bytes())).chain([crc(w)]).collect();
+/// Pages of words with their counts, under the hash of each form that lacks one letter, and under their own.
+fn hint_pages(mut words: Vec<(Vec<u8>, u32)>) -> (Vec<u8>, u32) {
+    // in the order of their bytes in a page, so that numbers compare as words do
+    let rec = |w: &(Vec<u8>, u32)| { let mut o = vec![]; put_str(&mut o, &w.0); o.push(peers_byte(w.1)); o };
+    words.par_sort_by_cached_key(rec);
+    let mut e: Vec<(u32, u32)> = words.par_iter().enumerate().flat_map_iter(|(i, w)| {
+        let mut keys: Vec<u32> = text::deletes(std::str::from_utf8(&w.0).unwrap()).iter().map(|d| crc(d.as_bytes())).chain([crc(&w.0)]).collect();
         keys.sort_unstable();
         keys.dedup();
-        keys.into_iter().map(move |k| (k, o.clone()))
+        keys.into_iter().map(move |k| (k, i as u32))
     }).collect();
     e.par_sort_unstable();
-    e
+    pages(&e, |x| x.0, |v| v.iter().flat_map(|x| rec(&words[x.1 as usize])).collect(), true, 0.85)
 }
 
 /// Bytes that names have in common, for deflate: the end of the dictionary is the cheapest to point at.

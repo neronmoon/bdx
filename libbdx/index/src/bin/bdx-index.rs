@@ -97,7 +97,8 @@ fn paths(a: &[String]) -> Vec<PathBuf> { a.iter().map(PathBuf::from).collect() }
 fn make(dir: &str, dumps: &[PathBuf]) -> Result<()> {
     let t = Instant::now();
     let batch: usize = std::env::var("BATCH").ok().map_or(Ok(400_000), |b| b.parse())?;
-    let src: Box<dyn build::Source> = if dumps.len() > 1 { Box::new(build::Dumps::open(dumps)?) } else { Box::new(build::load(dumps)?) };
+    // SCRATCH: a file to put the torrents in order in, where memory is short
+    let src: Box<dyn build::Source> = if let Ok(s) = std::env::var("SCRATCH") { Box::new(build::Sorted::open(dumps, Path::new(&s), batch)?) } else if dumps.len() > 1 { Box::new(build::Dumps::open(dumps)?) } else { Box::new(build::load(dumps)?) };
     eprintln!("{} torrents read in {:.0?}", src.len(), t.elapsed());
     let r = build::build(&*src, Path::new(dir), batch)?;
     let all: u64 = r.sizes.iter().map(|s| s.1).sum();

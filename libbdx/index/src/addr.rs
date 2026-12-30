@@ -36,24 +36,35 @@ pub fn place(ih: &[u8; 20], size: u64) -> u64 { page(&ih[8..], size / PAGE as u6
 /// The bytes of an infohash that lead to its addresses.
 pub fn key(ih: &[u8; 20]) -> [u8; 10] { ih[8..18].try_into().unwrap() }
 
+/// Pages one after another: what is put must come in the order of keys.
+pub struct Pages { pages: usize, now: usize, page: Vec<u8> }
+
+impl Pages {
+    /// bytes: of all entries, 7 for each and its addresses.
+    pub fn new(bytes: usize) -> Pages {
+        // room to spare: torrents are not spread quite evenly
+        Pages { pages: bytes.div_ceil(PAGE * 4 / 5).max(1), now: 0, page: vec![] }
+    }
+    fn go(&mut self, to: usize, out: &mut Vec<u8>) {
+        while self.now < to { self.page.resize(PAGE, 0); out.append(&mut self.page); self.now += 1; }
+    }
+    /// Pages that are ready go to out.
+    pub fn put(&mut self, key: &[u8; 10], a: &[u8], out: &mut Vec<u8>) {
+        self.go(page(key, self.pages as u64) as usize, out);
+        if self.page.len() + 7 + a.len() > PAGE { return; }
+        self.page.extend_from_slice(&key[4..]);
+        self.page.push((a.len() / 6) as u8);
+        self.page.extend_from_slice(a);
+    }
+    pub fn end(mut self, out: &mut Vec<u8>) { self.go(self.pages, out); }
+}
+
 /// The file out of (key, addresses).
 pub fn make(mut all: Vec<([u8; 10], Vec<u8>)>) -> Vec<u8> {
     all.sort_unstable();
-    // room to spare: torrents are not spread quite evenly
-    let pages = all.iter().map(|a| 7 + a.1.len()).sum::<usize>().div_ceil(PAGE * 4 / 5).max(1);
-    let mut out = vec![0; pages * PAGE];
-    let (mut now, mut at) = (0, 0);
-    for (ih, a) in &all {
-        let p = page(ih, pages as u64) as usize;
-        if p != now { (now, at) = (p, 0); }
-        let n = 7 + a.len();
-        if at + n > PAGE { continue; }
-        let to = &mut out[p * PAGE + at..][..n];
-        to[..6].copy_from_slice(&ih[4..]);
-        to[6] = (a.len() / 6) as u8;
-        to[7..].copy_from_slice(a);
-        at += n;
-    }
+    let (mut p, mut out) = (Pages::new(all.iter().map(|a| 7 + a.1.len()).sum()), vec![]);
+    for (k, a) in &all { p.put(k, a, &mut out); }
+    p.end(&mut out);
     out
 }
 

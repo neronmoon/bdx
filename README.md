@@ -16,7 +16,10 @@ server at all.
 | `bdx` | the same in a terminal, also for scripts | Linux; Windows and macOS experimental |
 | `bdx-music`, `bdx-video` | terminal players that pick the best version of a song or film | Linux; Windows and macOS experimental |
 
-There are no ready-made builds of the programs yet. You need [Rust](https://rustup.rs), a C compiler and, for playing, [mpv](https://mpv.io).
+![bdx-desktop: a search for Big Buck Bunny](docs/bdx-desktop.png)
+
+Trial builds for Linux, Windows and macOS are on the [releases page](https://github.com/neronmoon/bdx/releases). Playing needs
+[mpv](https://mpv.io). To build them yourself you need [Rust](https://rustup.rs) and a C compiler:
 
 ```sh
 git clone https://github.com/neronmoon/bdx && cd bdx
@@ -45,7 +48,7 @@ swarm see your address, as with any BitTorrent client. bdx itself collects nothi
 |---|---|
 | Crawler, index on a CDN, terminal clients | in use |
 | `bdx-desktop` | in use |
-| qBittorrent plugin | works with qBittorrent 5; not released yet |
+| qBittorrent plugin | works with qBittorrent 5; in the trial release |
 | [libbdx](libbdx): the network of nodes, releases, chats, subscriptions | an experiment. Passes its tests with up to 1000 nodes on one machine; has not run on a live network |
 
 The clients still read the first index format (`/live` on the server), the plugin and libbdx the second one (`/net`), described in

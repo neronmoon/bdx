@@ -31,13 +31,14 @@ pub struct Api { pub node: Arc<Node>, dir: PathBuf, /// Why it rests: traffic co
 fn s<'a>(p: &'a Value, k: &str) -> Result<&'a str> { p[k].as_str().with_context(|| format!("no {k}")) }
 fn id(p: &Value, k: &str) -> Result<Ih> { key_in(s(p, k)?).with_context(|| format!("a bad {k}")) }
 
-/// {"dir": …, "disk": bytes, "upload": bytes/s, "role": auto|node|helper (keeps nothing)|client (only asks), "port": n, "mirrors": [address or {url, key}], "join": [address], "connections": n, "crawl": packets/s, "trackers": [http://host:port that show all they have], "dht": bool, "router": bool,
+/// {"dir": …, "disk": bytes, "upload": bytes/s, "role": client (only asks)|node (keeps a part of the index and answers others)|helper (keeps nothing, looks for new torrents); without it and without "disk" it is a client: nobody takes part unasked, "port": n, "mirrors": [address or {url, key}], "join": [address], "connections": n, "crawl": packets/s, "trackers": [http://host:port that show all they have], "dht": bool, "router": bool,
 ///  "publish": {"to": folder or https://host/bucket/prefix, "id", "secret", "region": for S3, "url": how others reach it, "every": s, "records": s an area of the records may lag behind (a week), 0: without records}}
 pub fn options(c: &Value) -> Result<Options> {
     let mut o = Options::new(s(c, "dir")?.as_ref());
     let n = |k: &str| -> Result<Option<u64>> { match &c[k] { Value::Null => Ok(None), v => Ok(Some(v.as_u64().with_context(|| format!("a bad {k}"))?)) } };
-    match c["role"].as_str() { None if c["role"].is_null() => {} Some("auto" | "node") => {} Some("helper") => o.rules.limit = 0, Some("client") => { o.rules.limit = 0; o.work.packets = 0.0; } _ => bail!("a bad role") }
-    if let Some(v) = n("disk")? { ensure!(v == 0 || !matches!(c["role"].as_str(), Some("helper" | "client")), "this role keeps nothing"); o.rules.limit = v; }
+    let role = match c["role"].as_str() { None if c["role"].is_null() => Some(if n("disk")?.is_some_and(|d| d > 0) { "node" } else { "client" }), r => r };
+    match role { Some("auto" | "node") => {} Some("helper") => o.rules.limit = 0, Some("client") => { o.rules.limit = 0; o.work.packets = 0.0; o.open = false; } _ => bail!("a bad role") }
+    if let Some(v) = n("disk")? { ensure!(v == 0 || !matches!(role, Some("helper" | "client")), "this role keeps nothing"); o.rules.limit = v; }
     if let Some(v) = n("upload")? { o.upload = v; }
     if let Some(v) = n("port")? { o.port = v.try_into()?; }
     if let Some(v) = n("connections")? { o.most = v as usize; o.rules.links = o.rules.links.min(v as usize / 2); }
@@ -145,9 +146,12 @@ impl Api {
             "configure" => {
                 let number = |k: &str| -> Result<Option<u64>> { match &p[k] { Value::Null => Ok(None), v => Ok(Some(v.as_u64().with_context(|| format!("a bad {k}"))?)) } };
                 let yes = |k: &str| -> Result<Option<bool>> { match &p[k] { Value::Null => Ok(None), v => Ok(Some(v.as_bool().with_context(|| format!("a bad {k}"))?)) } };
-                for k in p.as_object().context("no settings")?.keys() { ensure!(["disk", "upload", "crawl", "metered", "battery"].contains(&k.as_str()), "{k} cannot be changed while the node works"); }
-                let (disk, upload, metered, battery) = (number("disk")?, number("upload")?, yes("metered")?, yes("battery")?);
-                let crawl = match &p["crawl"] { Value::Null => None, v => Some(v.as_f64().filter(|c| *c >= 0.0).context("a bad crawl")?) };
+                for k in p.as_object().context("no settings")?.keys() { ensure!(["role", "disk", "upload", "crawl", "metered", "battery"].contains(&k.as_str()), "{k} cannot be changed while the node works"); }
+                // as at the start; what is told besides it goes over it
+                let usual = Options::new(&self.dir);
+                let (space, walk) = match p["role"].as_str() { None if p["role"].is_null() => (None, None), Some("auto" | "node") => (Some(usual.rules.limit), Some(usual.work.packets)), Some("helper") => (Some(0), Some(usual.work.packets)), Some("client") => (Some(0), Some(0.0)), _ => bail!("a bad role") };
+                let (disk, upload, metered, battery) = (number("disk")?.or(space), number("upload")?, yes("metered")?, yes("battery")?);
+                let crawl = match &p["crawl"] { Value::Null => None, v => Some(v.as_f64().filter(|c| *c >= 0.0).context("a bad crawl")?) }.or(walk);
                 if let Some(v) = disk { n.keep.limit.store(v, Relaxed); }
                 if let Some(v) = upload { n.served.meter.rate.store(v, Relaxed); }
                 if let (Some(v), Some(g)) = (crawl, &n.gather) { g.rate.store((v * 1000.0) as u64, Relaxed); }

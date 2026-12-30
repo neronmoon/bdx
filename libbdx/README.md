@@ -39,10 +39,14 @@ The list is in `api/src/lib.rs`.
 
 ```python
 import bdx                                   # api/bdx.py, needs only the standard library
-node = bdx.Node("target/release/libbdx.so", dir="data", mirrors=["https://bdx.balc.one/net"])
+node = bdx.Node("target/release/libbdx.so", dir="data", mirrors=["https://bdx.balc.one/net"])   # only searches
 for hit in node.call("search", text="big buck bunny", limit=20)["hits"]:
     print(hit["peers"], hit["name"], hit["magnet"])
 ```
+
+**Taking part.** Until the application says otherwise it only searches: nothing is kept, the DHT is not walked, no index is served.
+`node.call("configure", role="node", disk=1 << 30, upload=100_000)` turns taking part on while it works, `role="client"` turns it off.
+Ask the person once before that, and name the space and the traffic: a node answers strangers, and they see its address.
 
 The library has no address of a copy in it: the application gives them. The C interface is `api/bdx.h`, five functions. The method
 `http` opens the same methods, RSS and Torznab on 127.0.0.1, with a token.

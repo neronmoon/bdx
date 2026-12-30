@@ -20,7 +20,7 @@ sys.path.insert(0, os.path.join(HERE, ".."))
 import bdx  # noqa: E402
 
 LIB = os.path.join(OUT, {"darwin": "libbdx.dylib", "win32": "bdx.dll"}.get(sys.platform, "libbdx.so"))
-QUIET = {"dht": False, "router": False, "crawl": 0, "disk": 1 << 40}
+QUIET = {"role": "node", "dht": False, "router": False, "crawl": 0, "disk": 1 << 40}
 
 
 class Line:
@@ -155,6 +155,11 @@ def checks(n):
     assert n.call("suggest", text="ujh")["texts"] == [] and n.call("suggest", text="ufh")["texts"] == ["гарри"], n.call("suggest", text="ufh")
     r = n.call("configure", upload=50000, battery=True)
     assert r["upload"] == 50000 and r["resting"] and not n.call("configure", battery=False)["resting"], r
+    r = n.call("configure", role="client")
+    assert r["disk"] == 0 and r["crawl"] == 0, r
+    r = n.call("configure", role="node", disk=1 << 30)
+    assert r["disk"] == 1 << 30, r
+    refused(n.call, "configure", role="king")
     refused(n.call, "configure", port=5)
     refused(n.call, "configure", disk=-1)
     f = n.call("parse_name", name="Show.S01E02.1080p.WEB-DL.H.264.mkv")["fields"]

@@ -5,7 +5,8 @@ use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, Runtime, TokioRuntime, UdpPoller};
 use std::collections::HashMap;
 use std::io::{self, IoSliceMut};
-use std::net::{IpAddr, Ipv6Addr, SocketAddr, UdpSocket};
+use crate::way::Way;
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll, Waker};
@@ -18,6 +19,7 @@ pub type Raw = (SocketAddr, usize, Vec<u8>);
 struct Sock { quic: Arc<dyn AsyncUdpSocket>, raw: UdpSocket, v6: bool, since: Instant }
 
 pub struct Mux {
+    pub way: Way,
     /// The first is the main one. More are open for a while when a router gives every connection a port of its own.
     socks: RwLock<Vec<Option<Sock>>>,
     routes: RwLock<HashMap<SocketAddr, usize>>,
@@ -31,23 +33,15 @@ pub fn plain(a: SocketAddr) -> SocketAddr { SocketAddr::new(a.ip().to_canonical(
 
 fn is_quic(b: &[u8]) -> bool { b.len() > 20 && (b[0] & 0x80 != 0 || b[0] & 0x40 != 0 && b[1] & 0x80 != 0) }
 
-fn open(port: u16) -> io::Result<(UdpSocket, bool)> {
-    use socket2::{Domain, Protocol, Socket, Type};
-    // both kinds of addresses on one socket where the system can do it
-    let both = || -> io::Result<UdpSocket> {
-        let s = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
-        s.set_only_v6(false)?;
-        s.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)).into())?;
-        Ok(s.into())
-    };
-    let (s, v6) = match both() { Ok(s) => (s, true), Err(_) => (UdpSocket::bind(("0.0.0.0", port))?, false) };
+fn open(w: &Way, port: u16) -> io::Result<(UdpSocket, bool)> {
+    let (s, v6) = crate::way::udp(w, port)?;
     s.set_nonblocking(true)?;
     Ok((s, v6))
 }
 
 impl Sock {
-    fn new(port: u16) -> io::Result<Sock> {
-        let (s, v6) = open(port)?;
+    fn new(w: &Way, port: u16) -> io::Result<Sock> {
+        let (s, v6) = open(w, port)?;
         let raw = s.try_clone()?;
         let _ = socket2::SockRef::from(&s).set_recv_buffer_size(if port == 0 { 64 << 10 } else { 2 << 20 });
         Ok(Sock { quic: TokioRuntime.wrap_udp_socket(s)?, raw, v6, since: Instant::now() })
@@ -58,13 +52,13 @@ impl Sock {
 }
 
 impl Mux {
-    pub fn bind(port: u16) -> io::Result<(Arc<Mux>, mpsc::UnboundedReceiver<Raw>)> {
+    pub fn bind(way: Way, port: u16) -> io::Result<(Arc<Mux>, mpsc::UnboundedReceiver<Raw>)> {
         let (out, rx) = mpsc::unbounded_channel();
         // port 0: any, but buffers of the main socket are still large
-        let s = Sock::new(port)?;
+        let s = Sock::new(&way, port)?;
         let _ = socket2::SockRef::from(&s.raw).set_recv_buffer_size(2 << 20);
         let _ = socket2::SockRef::from(&s.raw).set_send_buffer_size(1 << 20);
-        Ok((Arc::new(Mux { socks: RwLock::new(vec![Some(s)]), routes: Default::default(), wakers: Default::default(), out }), rx))
+        Ok((Arc::new(Mux { way, socks: RwLock::new(vec![Some(s)]), routes: Default::default(), wakers: Default::default(), out }), rx))
     }
 
     pub fn port(&self) -> u16 { self.local_addr().map_or(0, |a| a.port()) }
@@ -79,7 +73,7 @@ impl Mux {
     /// Opens more ports; returns their numbers.
     pub fn more(&self, n: usize) -> Vec<usize> {
         let mut s = self.socks.write().unwrap();
-        let ids = (0..n).map_while(|_| Sock::new(0).ok()).map(|x| {
+        let ids = (0..n).map_while(|_| Sock::new(&self.way, 0).ok()).map(|x| {
             let at = (1..s.len()).find(|&i| s[i].is_none()).unwrap_or(s.len());
             if at == s.len() { s.push(Some(x)) } else { s[at] = Some(x) }
             at

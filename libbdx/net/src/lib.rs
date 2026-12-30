@@ -7,6 +7,7 @@ mod dht;
 pub mod proto;
 pub mod router;
 mod sock;
+pub mod way;
 mod tls;
 
 pub use dht::{Dht, Samples};
@@ -17,6 +18,7 @@ use anyhow::{bail, Context, Result};
 use bdx_index::bencode::B;
 use ed25519_dalek::SigningKey;
 use sock::{plain, Mux};
+use way::Way as Exit;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
@@ -52,6 +54,8 @@ pub struct Config {
     pub most: usize,
     /// Addresses known from elsewhere: a port opened on the router.
     pub addr: Vec<SocketAddr>,
+    /// How packets may leave.
+    pub way: Exit,
 }
 
 /// A node we are connected to.
@@ -123,10 +127,10 @@ pub fn global(ip: IpAddr) -> bool {
 }
 
 /// Addresses of this computer that others may use, found without sending anything.
-fn own(port: u16) -> Vec<SocketAddr> {
+fn own(w: &Exit, port: u16) -> Vec<SocketAddr> {
     ["8.8.8.8:53", "[2001:4860:4860::8888]:53"].iter().filter_map(|to| {
         let to: SocketAddr = to.parse().unwrap();
-        let s = std::net::UdpSocket::bind(if to.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }).ok()?;
+        let s = way::udp_to(w, to.is_ipv4()).ok()?;
         s.connect(to).ok()?;
         Some(SocketAddr::new(s.local_addr().ok()?.ip(), port))
     }).collect()
@@ -144,7 +148,7 @@ impl Net {
         let t = Arc::new(t);
         server.transport_config(t.clone()).max_incoming(256);
         client.transport_config(t);
-        let (mux, raw) = Mux::bind(c.port)?;
+        let (mux, raw) = Mux::bind(c.way, c.port)?;
         let mut ec = quinn::EndpointConfig::default();
         ec.cid_generator(|| Box::new(sock::Cids)).grease_quic_bit(false);
         let mut end = quinn::Endpoint::new_with_abstract_socket(ec, Some(server), mux.clone(), Arc::new(quinn::TokioRuntime))?;
@@ -163,6 +167,7 @@ impl Net {
     }
 
     pub fn port(&self) -> u16 { self.mux.port() }
+    pub fn way(&self) -> &Exit { &self.mux.way }
     pub fn card(&self) -> Card { self.me.read().unwrap().clone() }
     pub fn peers(&self) -> Vec<Arc<Peer>> { self.peers.read().unwrap().values().filter(|p| p.alive()).cloned().collect() }
     pub fn peer(&self, id: &Id) -> Option<Arc<Peer>> { self.peers.read().unwrap().get(id).filter(|p| p.alive()).cloned() }
@@ -199,7 +204,7 @@ impl Net {
         let seen = self.seen.lock().unwrap();
         // each says it for its own address; the same address twice proves nothing, and IPv6 has no NAT
         let v: Vec<SocketAddr> = seen.values().filter(|a| a.is_ipv4()).copied().collect();
-        let mine = own(self.port());
+        let mine = own(self.way(), self.port());
         if v.iter().any(|a| mine.contains(a) && global(a.ip())) { return Nat::Open; }
         if v.len() < 2 { return Nat::Unknown; }
         let mut n: HashMap<SocketAddr, usize> = HashMap::new();
@@ -216,7 +221,7 @@ impl Net {
         n.sort_by_key(|x| (std::cmp::Reverse(x.1), x.0));
         for v4 in [true, false] { a.extend(n.iter().filter(|x| x.0.is_ipv4() == v4).take(1).map(|x| x.0)); }
         // an address at home helps those who are at home too
-        a.extend(own(self.port()));
+        a.extend(own(self.way(), self.port()));
         let mut had = HashSet::new();
         a.retain(|x| had.insert(*x));
         a.truncate(6);
@@ -297,7 +302,7 @@ impl Net {
         if card.id == self.id { bail!("it is us"); }
         if let Some(p) = self.peer(&card.id) { return Ok((p, Way::Direct)); }
         let mut run = tokio::task::JoinSet::new();
-        let mine = own(self.port());
+        let mine = own(self.way(), self.port());
         let has6 = mine.iter().any(|a| a.is_ipv6() && global(a.ip()));
         let out: HashSet<IpAddr> = self.card().addr.iter().map(|a| a.ip()).collect();
         let mut delay = Duration::ZERO;

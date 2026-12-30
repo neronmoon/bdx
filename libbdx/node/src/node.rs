@@ -10,6 +10,7 @@ use crate::store::Store;
 use anyhow::{Context, Result};
 use bdx_index::bencode::B;
 use bdx_index::search::Query;
+use bdx_net::way::Way;
 use bdx_net::{Card, Config, Dht, Net, Seg};
 use sha1::{Digest, Sha1};
 use std::net::SocketAddr;
@@ -43,10 +44,12 @@ pub struct Options {
     pub routers: Vec<String>,
     /// Asks the home router to open the port.
     pub open: bool,
+    /// How packets may leave this computer. Behind a proxy only copies are read: UDP, and so the network of nodes, does not pass through it.
+    pub way: Way,
 }
 
 impl Options {
-    pub fn new(dir: &Path) -> Options { Options { dir: dir.into(), port: 0, most: 800, upload: 100_000, rules: Rules::default(), work: Work::default(), mirrors: vec![], publish: None, join: vec![], dht: true, routers: vec![], open: true } }
+    pub fn new(dir: &Path) -> Options { Options { dir: dir.into(), port: 0, most: 800, upload: 100_000, rules: Rules::default(), work: Work::default(), mirrors: vec![], publish: None, join: vec![], dht: true, routers: vec![], open: true, way: Way::default() } }
 }
 
 pub struct Node { pub net: Arc<Net>, pub store: Arc<Store>, pub keep: Arc<Keeper>, pub ask: Asker, pub dht: Option<Arc<Dht>>, pub gather: Option<Arc<Gather>>, pub social: Arc<Social>, pub mirrors: Vec<(String, Option<[u8; 32]>)>, /// copies that we heard of
@@ -84,7 +87,7 @@ fn key(dir: &Path, name: &str) -> Result<ed25519_dalek::SigningKey> {
 
 /// The copies as one: the first that opens. It is looked at anew every hour, and after a failure.
 /// Those that the application gave come first, then those that others told of.
-fn whole(mirrors: Vec<(String, Option<[u8; 32]>)>, others: Arc<Mirrors>, last: PathBuf) -> (Whole, NearWhole, Bulk, AddrWhole) {
+fn whole(mirrors: Vec<(String, Option<[u8; 32]>)>, others: Arc<Mirrors>, last: PathBuf, way: Way) -> (Whole, NearWhole, Bulk, AddrWhole) {
     // the copy has a runtime of its own, which must not be dropped inside another
     struct Held(Option<bdx_cdn::Cdn>);
     impl Drop for Held { fn drop(&mut self) { let c = self.0.take(); std::thread::spawn(move || drop(c)); } }
@@ -99,7 +102,7 @@ fn whole(mirrors: Vec<(String, Option<[u8; 32]>)>, others: Arc<Mirrors>, last: P
         let mut n = now.lock().unwrap();
         if let Some((c, t)) = &*n { if t.elapsed() < Duration::from_secs(3600) { return Ok(c.clone()); } }
         let mut err = anyhow::anyhow!("no copy");
-        for (u, k) in mirrors.iter() { match bdx_cdn::Cdn::open(u, *k) { Ok(c) => {
+        for (u, k) in mirrors.iter() { match bdx_cdn::Cdn::open_by(u, *k, &way) { Ok(c) => {
             // the infohashes in it are the way to the same files when no copy is left
             let new = last.with_extension("new");
             let _ = std::fs::write(&new, &c.raw).and_then(|_| std::fs::rename(&new, &last));
@@ -109,7 +112,7 @@ fn whole(mirrors: Vec<(String, Option<[u8; 32]>)>, others: Arc<Mirrors>, last: P
         if let Some((c, _)) = &*n { return Ok(c.clone()); }
         let mut f = failed.lock().unwrap();
         if f.is_none_or(|t: std::time::Instant| t.elapsed() > Duration::from_secs(60)) {
-            for m in others.list().into_iter().take(8) { match bdx_cdn::Cdn::open(&m.url, Some(m.key)) { Ok(c) => { let c = Arc::new(Held(Some(c))); *n = Some((c.clone(), std::time::Instant::now())); return Ok(c); } Err(e) => err = e } }
+            for m in others.list().into_iter().take(8) { match bdx_cdn::Cdn::open_by(&m.url, Some(m.key), &way) { Ok(c) => { let c = Arc::new(Held(Some(c))); *n = Some((c.clone(), std::time::Instant::now())); return Ok(c); } Err(e) => err = e } }
             *f = Some(std::time::Instant::now());
         }
         Err(err)
@@ -134,10 +137,16 @@ fn whole(mirrors: Vec<(String, Option<[u8; 32]>)>, others: Arc<Mirrors>, last: P
 
 impl Node {
     /// Must be called inside a tokio runtime.
-    pub fn start(o: Options) -> Result<Arc<Node>> {
+    pub fn start(mut o: Options) -> Result<Arc<Node>> {
+        o.way.check().map_err(anyhow::Error::msg)?;
+        if o.way.proxy.is_some() {
+            anyhow::ensure!(o.rules.limit == 0 && o.publish.is_none(), "behind a proxy a node can only ask copies");
+            (o.dht, o.open) = (false, false);
+            o.join.clear();
+        }
         std::fs::create_dir_all(&o.dir)?;
         let store = Arc::new(Store::open(&o.dir.join("index"))?);
-        let net = Net::start(Config { key: key(&o.dir, "node.key")?, port: o.port, seg: store.seg(), most: o.most, addr: vec![] })?;
+        let net = Net::start(Config { key: key(&o.dir, "node.key")?, port: o.port, seg: store.seg(), most: o.most, addr: vec![], way: o.way.clone() })?;
         let (every, local) = ((o.rules.every / 4).max(Duration::from_millis(200)), o.work.local);
         let served = Served::start(&net, store.clone(), o.upload);
         let keep = Keeper::start(net.clone(), store.clone(), o.rules, o.join);
@@ -151,8 +160,8 @@ impl Node {
         let mirrors = o.mirrors.clone();
         let others = Mirrors::start(&net, dht.clone(), o.dir.join("mirrors"), !mirrors.is_empty(), every * 40, local);
         let _ = served.mirrors.set(others.clone());
-        let publisher = o.publish.map(|p| Publisher::new(store.clone(), others.clone(), p, key(&o.dir, "copy.key")?, o.dir.join("published"), local)).transpose()?.map(Arc::new);
-        let (w, near, b, addr) = whole(o.mirrors, others.clone(), o.dir.join("circle.bin"));
+        let publisher = o.publish.map(|p| Publisher::new(store.clone(), others.clone(), p, key(&o.dir, "copy.key")?, o.dir.join("published"), local, &o.way)).transpose()?.map(Arc::new);
+        let (w, near, b, addr) = whole(o.mirrors, others.clone(), o.dir.join("circle.bin"), o.way.clone());
         // records are taken only from a copy that the application gave: a stranger's must not keep a new node waiting
         if !mirrors.is_empty() { let _ = keep.bulk.set(b); }
         let mut ask = Asker::new(net.clone(), Some(w));
@@ -210,10 +219,10 @@ impl Node {
             n.save();
         } });
         if o.open {
-            let w = Arc::downgrade(&n);
+            let (w, way) = (Arc::downgrade(&n), o.way);
             tokio::spawn(async move { loop {
                 let Some(port) = w.upgrade().filter(|n| !n.stop.load(Relaxed)).map(|n| n.net.port()) else { return };
-                if let Ok((a, _)) = bdx_net::router::open(port).await { if let Some(n) = w.upgrade() { n.net.add_addr(a); } }
+                if let Ok((a, _)) = bdx_net::router::open(&way, port).await { if let Some(n) = w.upgrade() { n.net.add_addr(a); } }
                 tokio::time::sleep(Duration::from_secs(bdx_net::router::LEASE as u64 / 2)).await;
             } });
         }

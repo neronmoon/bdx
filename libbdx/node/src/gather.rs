@@ -226,7 +226,7 @@ impl Gather {
             // some of the list at random: other readers take others
             let (mut some, mut n): (Vec<Ih>, usize) = (vec![], 0);
             let new = |ih: &Ih| self.store.has(ih).is_none() && self.tried.lock().unwrap().get(&short(ih)).is_none_or(|t| t.0 <= Instant::now());
-            let _ = crate::tracker::list(t, Duration::from_secs(120), |ih| {
+            let _ = crate::tracker::list(self.net.way(), t, Duration::from_secs(120), |ih| {
                 if !new(&ih) { return; }
                 n += 1;
                 if some.len() < TAKE { some.push(ih); } else { let i = rand::thread_rng().gen_range(0..n); if i < TAKE { some[i] = ih; } }
@@ -310,7 +310,8 @@ impl Gather {
         let mut run = tokio::task::JoinSet::new();
         for a in peers.iter().filter(|a| self.allowed(a)).take(8).copied() {
             { let _t = self.turn.lock().await; tokio::time::sleep(self.work.dial).await; }
-            run.spawn(async move { crate::meta::fetch(ih, a, Duration::from_secs(20)).await.ok().filter(|i| sha1::Sha1::digest(i)[..] == ih || Sha256::digest(i)[..20] == ih).map(|i| (a, i)) });
+            let w = self.net.way().clone();
+            run.spawn(async move { crate::meta::fetch(&w, ih, a, Duration::from_secs(20)).await.ok().filter(|i| sha1::Sha1::digest(i)[..] == ih || Sha256::digest(i)[..20] == ih).map(|i| (a, i)) });
             while let Some(r) = run.try_join_next() { if let Ok(Some(i)) = r { return Some(i); } }
         }
         while let Some(r) = run.join_next().await { if let Ok(Some(i)) = r { return Some(i); } }
@@ -331,7 +332,7 @@ impl Gather {
         if !doubt && self.store.has(&ih).is_some() { return Ok(()); }
         let mut peers = j.peers;
         // the node that named it often knows its peers
-        if peers.is_empty() { match &j.node { From::Node(n) => peers = self.dht.peers_at(*n, ih).await, From::Tracker(t) => peers = crate::tracker::peers(t, ih).await.unwrap_or_default(), From::Nobody => {} } }
+        if peers.is_empty() { match &j.node { From::Node(n) => peers = self.dht.peers_at(*n, ih).await, From::Tracker(t) => peers = crate::tracker::peers(self.net.way(), t, ih).await.unwrap_or_default(), From::Nobody => {} } }
         let mut all = false;
         if peers.is_empty() { peers = self.dht.find(ih, false, Duration::from_secs(8)).await; all = true; }
         peers.retain(|a| self.allowed(a));
@@ -561,7 +562,7 @@ impl Gather {
                     let Some(n) = g.dht.count(ih, Duration::from_secs(8)).await else { return };
                     let mut n = n as u32;
                     if n == 0 {
-                        if !g.work.trackers.is_empty() { n = crate::meta::scrape(&g.work.trackers, ih).await.unwrap_or(0); }
+                        if !g.work.trackers.is_empty() { n = crate::meta::scrape(g.net.way(), &g.work.trackers, ih).await.unwrap_or(0); }
                     }
                     g.said(ih, g.net.id, n);
                     let b = B::dict([("counts", B::Bytes([&ih[..], &n.to_le_bytes()].concat()))]);

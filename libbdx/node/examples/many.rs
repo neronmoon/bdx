@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 fn net(k: u32, seg: Seg, most: usize) -> Arc<Net> {
     let mut key = [7u8; 32];
     key[..4].copy_from_slice(&k.to_le_bytes());
-    Net::start(Config { key: ed25519_dalek::SigningKey::from_bytes(&key), port: 0, seg, most, addr: vec![] }).unwrap()
+    Net::start(Config { key: ed25519_dalek::SigningKey::from_bytes(&key), port: 0, seg, most, addr: vec![], way: Default::default() }).unwrap()
 }
 fn pick(v: &mut [f64], x: f64) -> f64 { v.sort_by(|a, b| a.total_cmp(b)); v[((v.len() - 1) as f64 * x) as usize] }
 

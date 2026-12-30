@@ -11,6 +11,7 @@ use bdx_index::json;
 use bdx_index::json::{fields_in, fields_out, hex, key_in};
 use bdx_index::v1::{self, conds, hit};
 pub use bdx_index::v1::magnet;
+use bdx_net::way::Way;
 use bdx_net::Seg;
 use bdx_node::docs::Kind;
 use bdx_node::node::{Node, Options};
@@ -32,6 +33,7 @@ fn s<'a>(p: &'a Value, k: &str) -> Result<&'a str> { p[k].as_str().with_context(
 fn id(p: &Value, k: &str) -> Result<Ih> { key_in(s(p, k)?).with_context(|| format!("a bad {k}")) }
 
 /// {"dir": …, "disk": bytes, "upload": bytes/s, "role": client (only asks)|node (keeps a part of the index and answers others)|helper (keeps nothing, looks for new torrents); without it and without "disk" it is a client: nobody takes part unasked, "port": n, "mirrors": [address or {url, key}], "join": [address], "connections": n, "crawl": packets/s, "trackers": [http://host:port that show all they have], "dht": bool, "router": bool,
+///  "address": our own address that everything is sent from, "interface": its name (Linux), "proxy": socks5h://… or http://… — what cannot leave that way does not leave; behind a proxy only copies are asked,
 ///  "publish": {"to": folder or https://host/bucket/prefix, "id", "secret", "region": for S3, "url": how others reach it, "every": s, "records": s an area of the records may lag behind (a week), 0: without records}}
 pub fn options(c: &Value) -> Result<Options> {
     let mut o = Options::new(s(c, "dir")?.as_ref());
@@ -51,6 +53,8 @@ pub fn options(c: &Value) -> Result<Options> {
     }
     if let Some(v) = c["dht"].as_bool() { o.dht = v; }
     if let Some(v) = c["router"].as_bool() { o.open = v; }
+    let word = |k: &str| -> Result<Option<String>> { match &c[k] { Value::Null => Ok(None), v => Ok(Some(v.as_str().with_context(|| format!("a bad {k}"))?.into())) } };
+    o.way = Way { ip: word("address")?.map(|a| a.parse().context("a bad address")).transpose()?, device: word("interface")?, proxy: word("proxy")? };
     for m in c["mirrors"].as_array().into_iter().flatten() {
         let (u, k) = match m { Value::String(u) => (u.clone(), None), m => (s(m, "url")?.to_string(), m["key"].as_str().map(|k| json::unhex(k).and_then(|k| k.try_into().ok()).context("a bad key of a mirror")).transpose()?) };
         o.mirrors.push((u, k));
@@ -152,6 +156,7 @@ impl Api {
                 let (space, walk) = match p["role"].as_str() { None if p["role"].is_null() => (None, None), Some("auto" | "node") => (Some(usual.rules.limit), Some(usual.work.packets)), Some("helper") => (Some(0), Some(usual.work.packets)), Some("client") => (Some(0), Some(0.0)), _ => bail!("a bad role") };
                 let (disk, upload, metered, battery) = (number("disk")?.or(space), number("upload")?, yes("metered")?, yes("battery")?);
                 let crawl = match &p["crawl"] { Value::Null => None, v => Some(v.as_f64().filter(|c| *c >= 0.0).context("a bad crawl")?) }.or(walk);
+                ensure!(n.net.way().proxy.is_none() || disk.unwrap_or(0) == 0 && crawl.unwrap_or(0.0) == 0.0, "behind a proxy a node can only ask copies");
                 if let Some(v) = disk { n.keep.limit.store(v, Relaxed); }
                 if let Some(v) = upload { n.served.meter.rate.store(v, Relaxed); }
                 if let (Some(v), Some(g)) = (crawl, &n.gather) { g.rate.store((v * 1000.0) as u64, Relaxed); }
@@ -258,7 +263,7 @@ impl Api {
             "release_draft" => {
                 let mut b = B::dict([]);
                 if let Some(f) = p["path"].as_str() { let f = PathBuf::from(f); b = tokio::task::spawn_blocking(move || inspect::inspect(&f)).await??.2; }
-                if let B::Dict(d) = draft::draft(s(p, "from")?, p["lang"].as_str().unwrap_or("en")).await? { for (k, v) in d { let k = std::str::from_utf8(&k)?; b.set(k, v); } }
+                if let B::Dict(d) = draft::draft(n.net.way(), s(p, "from")?, p["lang"].as_str().unwrap_or("en")).await? { for (k, v) in d { let k = std::str::from_utf8(&k)?; b.set(k, v); } }
                 json!({ "fields": fields_out(&b) })
             }
             // copies of the index that the application gave, those that others told of, and why ours was not sent

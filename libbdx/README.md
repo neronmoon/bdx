@@ -48,6 +48,11 @@ for hit in node.call("search", text="big buck bunny", limit=20)["hits"]:
 `node.call("configure", role="node", disk=1 << 30, upload=100_000)` turns taking part on while it works, `role="client"` turns it off.
 Ask the person once before that, and name the space and the traffic: a node answers strangers, and they see its address.
 
+**VPN and proxy.** `address="10.8.0.2"` (our own address) or `interface="tun0"` (Linux) hold every socket of the library to that way: what cannot
+leave there does not leave at all, and if the address is gone the node does not start. An address holds the packets to a VPN only if the system
+routes them so; an interface always does. With `proxy="socks5h://127.0.0.1:1080"` (or `http://`) only copies are asked, names of hosts included:
+the network of nodes needs UDP and is off. Without a proxy names are looked up by the system. `Cdn::open_by` takes the same settings.
+
 The library has no address of a copy in it: the application gives them. The C interface is `api/bdx.h`, five functions. The method
 `http` opens the same methods, RSS and Torznab on 127.0.0.1, with a token.
 

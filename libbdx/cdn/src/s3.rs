@@ -40,11 +40,11 @@ fn sign(s: (&str, &str, &str), method: &str, path: &str, heads: &[(&str, &str)],
 }
 
 impl S3 {
-    pub fn new(base: &str, id: &str, secret: &str, region: &str) -> Result<S3> {
+    pub fn new(base: &str, id: &str, secret: &str, region: &str, way: &crate::Way) -> Result<S3> {
         // the names of our files need no escaping, so neither may the prefix
         let rest = base.strip_prefix("https://").or(base.strip_prefix("http://127.0.0.1:")).context("only https")?;
         ensure!(rest.contains('/') && rest.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.~/:".contains(&c)), "a bad address of a store");
-        Ok(S3 { http: reqwest::Client::builder().user_agent("bdx").connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(600)).build()?, base: base.trim_end_matches('/').into(), id: id.into(), secret: secret.into(), region: region.into() })
+        Ok(S3 { http: crate::client(way)?.user_agent("bdx").connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(600)).build()?, base: base.trim_end_matches('/').into(), id: id.into(), secret: secret.into(), region: region.into() })
     }
 
     async fn send(&self, method: &str, name: &str, body: Vec<u8>, cache: Option<&str>) -> Result<()> {

@@ -3,14 +3,14 @@ use anyhow::{bail, Context, Result};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpStream, UdpSocket};
+use crate::way::{self, Way};
 use tokio::time::timeout;
 
 /// For how long the port stays open unless asked again.
 pub const LEASE: u32 = 7200;
 const WAIT: Duration = Duration::from_millis(700);
 
-fn home() -> Option<Ipv4Addr> { crate::own(1).iter().find_map(|a| match a.ip() { IpAddr::V4(i) if i.is_private() => Some(i), _ => None }) }
+fn home(w: &Way) -> Option<Ipv4Addr> { crate::own(w, 1).iter().find_map(|a| match a.ip() { IpAddr::V4(i) if i.is_private() => Some(i), _ => None }) }
 
 /// The router: from the system where it says so, otherwise the usual first address of the network.
 fn gateway(me: Ipv4Addr) -> Ipv4Addr {
@@ -20,15 +20,15 @@ fn gateway(me: Ipv4Addr) -> Ipv4Addr {
     })).unwrap_or_else(|| { let o = me.octets(); Ipv4Addr::new(o[0], o[1], o[2], 1) })
 }
 
-async fn exchange(to: SocketAddr, b: &[u8]) -> Result<Vec<u8>> {
-    let s = UdpSocket::bind("0.0.0.0:0").await?;
+async fn exchange(w: &Way, to: SocketAddr, b: &[u8]) -> Result<Vec<u8>> {
+    let s = way::udp_tokio(w).await?;
     s.connect(to).await?;
     let mut r = [0; 1100];
     for _ in 0..2 { s.send(b).await?; if let Ok(n) = timeout(WAIT, s.recv(&mut r)).await { return Ok(r[..n?].to_vec()); } }
     bail!("no answer")
 }
 
-async fn pcp(gw: SocketAddr, me: Ipv4Addr, port: u16) -> Result<SocketAddr> {
+async fn pcp(w: &Way, gw: SocketAddr, me: Ipv4Addr, port: u16) -> Result<SocketAddr> {
     let nonce: [u8; 12] = rand::random();
     let mut b = vec![2, 1, 0, 0];
     b.extend_from_slice(&LEASE.to_be_bytes());
@@ -38,28 +38,28 @@ async fn pcp(gw: SocketAddr, me: Ipv4Addr, port: u16) -> Result<SocketAddr> {
     b.extend_from_slice(&port.to_be_bytes());
     b.extend_from_slice(&port.to_be_bytes());
     b.extend_from_slice(&Ipv4Addr::UNSPECIFIED.to_ipv6_mapped().octets());
-    let r = exchange(gw, &b).await?;
+    let r = exchange(w, gw, &b).await?;
     if r.len() < 60 || r[0] != 2 || r[1] != 0x81 || r[3] != 0 || r[24..36] != nonce { bail!("PCP refused"); }
     let ip: [u8; 16] = r[44..60].try_into()?;
     Ok((IpAddr::from(ip).to_canonical(), u16::from_be_bytes([r[42], r[43]])).into())
 }
 
-async fn natpmp(gw: SocketAddr, port: u16) -> Result<SocketAddr> {
-    let r = exchange(gw, &[0, 0]).await?;
+async fn natpmp(w: &Way, gw: SocketAddr, port: u16) -> Result<SocketAddr> {
+    let r = exchange(w, gw, &[0, 0]).await?;
     if r.len() < 12 || r[1] != 128 || r[2..4] != [0, 0] { bail!("NAT-PMP refused"); }
     let ip = Ipv4Addr::new(r[8], r[9], r[10], r[11]);
     let mut b = vec![0, 1, 0, 0];
     b.extend_from_slice(&port.to_be_bytes());
     b.extend_from_slice(&port.to_be_bytes());
     b.extend_from_slice(&LEASE.to_be_bytes());
-    let r = exchange(gw, &b).await?;
+    let r = exchange(w, gw, &b).await?;
     if r.len() < 16 || r[1] != 129 || r[2..4] != [0, 0] { bail!("NAT-PMP refused"); }
     Ok((ip, u16::from_be_bytes([r[10], r[11]])).into())
 }
 
-async fn http(host: &str, req: String) -> Result<String> {
+async fn http(w: &Way, host: &str, req: String) -> Result<String> {
     timeout(Duration::from_secs(3), async {
-        let mut s = TcpStream::connect(host).await?;
+        let mut s = way::tcp_host(w, host).await?;
         s.write_all(req.as_bytes()).await?;
         let mut b = vec![];
         // some routers never close the connection
@@ -77,8 +77,8 @@ fn url(u: &str) -> Option<(String, String)> {
     Some((if h.contains(':') { h.into() } else { format!("{h}:80") }, p.into()))
 }
 
-async fn upnp(gw: Ipv4Addr, me: Ipv4Addr, port: u16) -> Result<SocketAddr> {
-    let s = UdpSocket::bind((me, 0)).await?;
+async fn upnp(w: &Way, gw: Ipv4Addr, me: Ipv4Addr, port: u16) -> Result<SocketAddr> {
+    let s = way::udp_tokio(w).await?;
     for st in ["urn:schemas-upnp-org:device:InternetGatewayDevice:1", "urn:schemas-upnp-org:device:InternetGatewayDevice:2"] {
         let m = format!("M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: {st}\r\n\r\n");
         for to in [Ipv4Addr::new(239, 255, 255, 250), gw] { let _ = s.send_to(m.as_bytes(), (to, 1900)).await; }
@@ -93,29 +93,29 @@ async fn upnp(gw: Ipv4Addr, me: Ipv4Addr, port: u16) -> Result<SocketAddr> {
             if let Some(u) = u.filter(|u| u.0.starts_with(&format!("{}:", from.ip()))) { return Ok::<_, anyhow::Error>(u); }
         }
     }).await.context("no UPnP router")??;
-    let d = http(&host, format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n")).await?;
+    let d = http(w, &host, format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n")).await?;
     let (kind, ctl) = d.split("<service>").skip(1).find_map(|s| { let k = tag(s, "serviceType")?; (k.contains(":WANIPConnection:") || k.contains(":WANPPPConnection:")).then_some((k, tag(s, "controlURL")?)) }).context("no such service")?;
     let ctl = url(ctl).map_or_else(|| if ctl.starts_with('/') { ctl.to_string() } else { format!("/{ctl}") }, |u| u.1);
     let call = |act: &str, args: String| {
         let body = format!("<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><u:{act} xmlns:u=\"{kind}\">{args}</u:{act}></s:Body></s:Envelope>");
         format!("POST {ctl} HTTP/1.1\r\nHost: {host}\r\nContent-Type: text/xml; charset=\"utf-8\"\r\nSOAPAction: \"{kind}#{act}\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
     };
-    let ip: IpAddr = tag(&http(&host, call("GetExternalIPAddress", String::new())).await?, "NewExternalIPAddress").context("no outer address")?.parse()?;
+    let ip: IpAddr = tag(&http(w, &host, call("GetExternalIPAddress", String::new())).await?, "NewExternalIPAddress").context("no outer address")?.parse()?;
     // routers that know no leases take 0
     for lease in [LEASE, 0] {
         let args = format!("<NewRemoteHost></NewRemoteHost><NewExternalPort>{port}</NewExternalPort><NewProtocol>UDP</NewProtocol><NewInternalPort>{port}</NewInternalPort><NewInternalClient>{me}</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>bdx</NewPortMappingDescription><NewLeaseDuration>{lease}</NewLeaseDuration>");
-        if http(&host, call("AddPortMapping", args)).await?.contains("AddPortMappingResponse") { return Ok((ip, port).into()); }
+        if http(w, &host, call("AddPortMapping", args)).await?.contains("AddPortMappingResponse") { return Ok((ip, port).into()); }
     }
     bail!("the router refused")
 }
 
 /// Opens the port; returns the address it has outside and how it was done.
-pub async fn open(port: u16) -> Result<(SocketAddr, &'static str)> {
-    let me = home().context("no home network")?;
+pub async fn open(w: &Way, port: u16) -> Result<(SocketAddr, &'static str)> {
+    let me = home(w).context("no home network")?;
     let gw = gateway(me);
     let at: SocketAddr = (gw, 5351).into();
     // whoever answers first in this order
-    let (a, b, c) = tokio::join!(pcp(at, me, port), natpmp(at, port), upnp(gw, me, port));
+    let (a, b, c) = tokio::join!(pcp(w, at, me, port), natpmp(w, at, port), upnp(w, gw, me, port));
     for (r, how) in [(a, "PCP"), (b, "NAT-PMP"), (c, "UPnP")] {
         // an outer address that is itself private: one more router further on, the port leads nowhere
         if let Ok(x) = r { if crate::global(x.ip()) || cfg!(test) { return Ok((x, how)); } }
@@ -126,6 +126,7 @@ pub async fn open(port: u16) -> Result<(SocketAddr, &'static str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::net::UdpSocket;
 
     #[test]
     fn parts() {
@@ -147,7 +148,7 @@ mod tests {
                 s.send_to(&r, from).await.unwrap();
             }
         });
-        assert_eq!(natpmp(at, 777).await.unwrap(), "5.6.7.8:12345".parse().unwrap());
-        assert!(pcp(at, Ipv4Addr::LOCALHOST, 777).await.is_err());
+        assert_eq!(natpmp(&Way::default(), at, 777).await.unwrap(), "5.6.7.8:12345".parse().unwrap());
+        assert!(pcp(&Way::default(), at, Ipv4Addr::LOCALHOST, 777).await.is_err());
     }
 }

@@ -19,7 +19,7 @@ fn start(dir: &PathBuf, k: u32, first: &[u16]) -> Node {
     key[..4].copy_from_slice(&k.to_le_bytes());
     key[31] = k as u8;
     let store = Arc::new(Store::open(&dir.join(format!("l{k}"))).unwrap());
-    let net = Net::start(Config { key: ed25519_dalek::SigningKey::from_bytes(&key), port: 0, seg: store.seg(), most: 800, addr: vec![] }).unwrap();
+    let net = Net::start(Config { key: ed25519_dalek::SigningKey::from_bytes(&key), port: 0, seg: store.seg(), most: 800, addr: vec![], way: Default::default() }).unwrap();
     let s = Served::start(&net, store.clone(), 0);
     let keep = Keeper::start(net.clone(), store.clone(), rules(k), first.iter().map(|p| ([127, 0, 0, 1], *p).into()).collect());
     Node { net, store, keep, _s: s, k }

@@ -34,3 +34,6 @@ jobs:
       # the same checks from Rust, C, Python and over HTTP
       - if: runner.os != 'Windows'
         run: cargo build --release --locked -p bdx-api --examples && python3 api/tests/faces.py
+      # what is told to leave one way does not leave another; needs the live copy
+      - if: runner.os == 'Linux'
+        run: sudo apt-get install -y strace && python3 api/tests/way.py

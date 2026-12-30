@@ -8,6 +8,7 @@ use bdx_index::bencode::B;
 use bdx_index::circle::{self, Circle};
 use bdx_index::records::{self, Records};
 use bdx_index::torrent;
+use bdx_net::way::Way;
 use bdx_net::Seg;
 use ed25519_dalek::SigningKey;
 use std::collections::HashMap;
@@ -81,8 +82,8 @@ fn write_areas(p: &Path, a: &Areas) -> Result<()> {
 pub struct Publisher { store: Arc<Store>, mirrors: Arc<Mirrors>, how: Publish, out: Out, key: SigningKey, file: PathBuf, local: bool, parts: tokio::sync::Mutex<HashMap<u32, (circle::Part, Vec<u8>)>> }
 
 impl Publisher {
-    pub fn new(store: Arc<Store>, mirrors: Arc<Mirrors>, how: Publish, key: SigningKey, file: PathBuf, local: bool) -> Result<Publisher> {
-        let out = match &how.to { Where::Folder(d) => Out::Folder(d.clone()), Where::Store { url, id, secret, region } => Out::S3(S3::new(url, id, secret, region)?) };
+    pub fn new(store: Arc<Store>, mirrors: Arc<Mirrors>, how: Publish, key: SigningKey, file: PathBuf, local: bool, way: &Way) -> Result<Publisher> {
+        let out = match &how.to { Where::Folder(d) => Out::Folder(d.clone()), Where::Store { url, id, secret, region } => Out::S3(S3::new(url, id, secret, region, way)?) };
         // told at the start, not after the first gigabytes
         Mirror::make(&how.url, crate::social::now() as i64, &key, local)?;
         Ok(Publisher { store, mirrors, how, out, key, file, local, parts: Default::default() })

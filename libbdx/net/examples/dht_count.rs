@@ -7,7 +7,7 @@ use std::{sync::Arc, time::Duration};
 #[tokio::main]
 async fn main() {
     let at_once = std::env::args().nth(1).and_then(|n| n.parse().ok()).unwrap_or(8);
-    let net = Net::start(Config { key: ed25519_dalek::SigningKey::from_bytes(&rand::random()), port: 0, seg: Seg { from: 0, len: 0 }, most: 10, addr: vec![] }).unwrap();
+    let net = Net::start(Config { key: ed25519_dalek::SigningKey::from_bytes(&rand::random()), port: 0, seg: Seg { from: 0, len: 0 }, most: 10, addr: vec![], way: Default::default() }).unwrap();
     let dht = Dht::start(&net, None, vec![]);
     tokio::time::sleep(Duration::from_secs(10)).await;
     eprintln!("{} nodes", dht.len());

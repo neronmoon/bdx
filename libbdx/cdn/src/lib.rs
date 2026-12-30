@@ -102,14 +102,30 @@ impl Files for Part<'_> {
     }
 }
 
+pub use bdx_index::way::Way;
+
+/// What HTTP goes through: everything the library asks for keeps to the way of the user.
+pub fn client(w: &Way) -> Result<reqwest::ClientBuilder> {
+    w.check().map_err(anyhow::Error::msg)?;
+    let mut c = reqwest::Client::builder();
+    if let Some(p) = &w.proxy { c = c.proxy(reqwest::Proxy::all(p)?); } else if !w.free() { c = c.no_proxy(); }
+    if w.ip.is_some() { c = c.local_address(w.ip); }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if let Some(d) = &w.device { c = c.interface(d); }
+    Ok(c)
+}
+
 impl Cdn {
     /// base: the address of the folder with circle.bin; key: who must have signed it, None: anyone.
-    pub fn open(base: &str, key: Option<[u8; 32]>) -> Result<Cdn> {
+    pub fn open(base: &str, key: Option<[u8; 32]>) -> Result<Cdn> { Cdn::open_by(base, key, &Way::default()) }
+
+    /// The same through one interface, from one address or through a proxy.
+    pub fn open_by(base: &str, key: Option<[u8; 32]>, way: &Way) -> Result<Cdn> {
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("bdx-cdn").enable_all().build()?;
-        let conns = (0..CONNS).map(|_| reqwest::Client::builder().user_agent("bdx").connect_timeout(Duration::from_secs(5))
+        let conns = (0..CONNS).map(|_| client(way)?.user_agent("bdx").connect_timeout(Duration::from_secs(5))
             .http2_initial_stream_window_size(4 << 20).http2_initial_connection_window_size(32 << 20)
             .http2_keep_alive_interval(Duration::from_secs(10)).http2_keep_alive_timeout(Duration::from_secs(5))
-            .pool_idle_timeout(Duration::from_secs(300)).build()).collect::<Result<_, _>>()?;
+            .pool_idle_timeout(Duration::from_secs(300)).build().map_err(anyhow::Error::from)).collect::<Result<_>>()?;
         let net = Arc::new(Net { conns, next: Default::default(), usual: Default::default(), lately: Default::default(), reads: Default::default(), again: Default::default(), bytes: Default::default() });
         let base = base.trim_end_matches('/').to_string();
         // every connection reads it: the first query finds them open

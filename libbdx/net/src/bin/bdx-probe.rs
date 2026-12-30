@@ -29,9 +29,9 @@ async fn main() -> anyhow::Result<()> {
         }
     }
     let secret: [u8; 32] = key.map_or_else(rand::random, |k| [k; 32]);
-    let n = Net::start(Config { key: ed25519_dalek::SigningKey::from_bytes(&secret), port, seg: Seg::default(), most: 800, addr: vec![] })?;
+    let n = Net::start(Config { key: ed25519_dalek::SigningKey::from_bytes(&secret), port, seg: Seg::default(), most: 800, addr: vec![], way: Default::default() })?;
     println!("node {} port {}", short(&n.id), n.port());
-    if open { match router::open(n.port()).await { Ok((a, how)) => { n.add_addr(a); println!("router: opened a port by {how}"); } Err(e) => println!("router: {e}") } }
+    if open { match router::open(n.way(), n.port()).await { Ok((a, how)) => { n.add_addr(a); println!("router: opened a port by {how}"); } Err(e) => println!("router: {e}") } }
     let d = dht.then(|| Dht::start(&n, None, vec![]));
     let end = Instant::now() + Duration::from_secs_f64(minutes * 60.0);
     let mut asked: Option<Instant> = None;

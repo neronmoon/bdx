@@ -24,4 +24,5 @@ pub mod text;
 pub mod torrent;
 pub mod v1;
 pub mod vary;
+pub mod way;
 mod ucd;

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 fn node(k: u8, most: usize) -> Arc<Net> {
-    Net::start(Config { key: ed25519_dalek::SigningKey::from_bytes(&[k; 32]), port: 0, seg: Seg { from: k as u16 * 1000, len: 1000 }, most, addr: vec![] }).unwrap()
+    Net::start(Config { key: ed25519_dalek::SigningKey::from_bytes(&[k; 32]), port: 0, seg: Seg { from: k as u16 * 1000, len: 1000 }, most, addr: vec![], way: Default::default() }).unwrap()
 }
 fn at(n: &Net) -> std::net::SocketAddr { ([127, 0, 0, 1], n.port()).into() }
 const T: Duration = Duration::from_secs(5);

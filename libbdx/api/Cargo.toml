@@ -16,6 +16,7 @@ path = "src/bin/bdx-node.rs"
 
 [dependencies]
 anyhow = "1"
+bdx-cdn = { path = "../cdn" }
 bdx-index = { path = "../index" }
 bdx-net = { path = "../net" }
 bdx-node = { path = "../node" }

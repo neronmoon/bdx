@@ -121,7 +121,7 @@ async fn come_and_go() {
     live.lock().unwrap().insert(bad, i);
 
     // a neighbour with other intentions: a record that no peer confirms, over a true torrent that nobody has yet
-    let liar = Net::start(Config { key: ed25519_dalek::SigningKey::from_bytes(&[9; 32]), port: 0, seg: Seg { from: 0, len: 65536 }, most: 100, addr: vec![] }).unwrap();
+    let liar = Net::start(Config { key: ed25519_dalek::SigningKey::from_bytes(&[9; 32]), port: 0, seg: Seg { from: 0, len: 65536 }, most: 100, addr: vec![], way: Default::default() }).unwrap();
     let (ih, i) = info("The true name");
     let first = ns.iter().find(|n| n.store.seg().has(part_of(&ih))).unwrap();
     let p = liar.connect_to((Ipv4Addr::LOCALHOST, first.net.port()).into()).await.unwrap();
@@ -286,7 +286,7 @@ async fn a_helper() {
     live.lock().unwrap().extend(made[..20].iter().cloned());
     let helper = begin(&d, 9, &[sees], Some(ns[0].net.port()), |o| { tune(o); o.rules.limit = 0; });
     // someone says that a dead one is alive and names a peer that does not have it
-    let liar = Net::start(Config { key: ed25519_dalek::SigningKey::from_bytes(&[9; 32]), port: 0, seg: Seg { from: 0, len: 65536 }, most: 100, addr: vec![] }).unwrap();
+    let liar = Net::start(Config { key: ed25519_dalek::SigningKey::from_bytes(&[9; 32]), port: 0, seg: Seg { from: 0, len: 65536 }, most: 100, addr: vec![], way: Default::default() }).unwrap();
     let mut to = vec![];
     for n in &ns { to.push(liar.connect_to((Ipv4Addr::LOCALHOST, n.net.port()).into()).await.unwrap()); }
     let lies = { let (to, ihs) = (to.clone(), ihs[20..].to_vec()); tokio::spawn(async move { loop { for p in &to { for ih in &ihs { let _ = p.ask("checked", B::dict([("ih", B::str(ih)), ("peers", B::List(vec![proto::put_addr(peer)]))]), Duration::from_secs(5)).await; } } tokio::time::sleep(Duration::from_millis(500)).await; } }) };
@@ -319,7 +319,7 @@ async fn silent_holders() {
     for (i, ih) in ihs.iter().enumerate() { for n in &ns { n.store.put(tor(*ih, &format!("Film {i}"), 1, &[("a.mkv".into(), 5)], 1, 1).unwrap()).unwrap(); } }
     let mut liars = vec![];
     for k in 0..6u8 {
-        let l = Net::start(Config { key: ed25519_dalek::SigningKey::from_bytes(&[90 + k; 32]), port: 0, seg: Seg { from: 0, len: 65536 }, most: 100, addr: vec![] }).unwrap();
+        let l = Net::start(Config { key: ed25519_dalek::SigningKey::from_bytes(&[90 + k; 32]), port: 0, seg: Seg { from: 0, len: 65536 }, most: 100, addr: vec![], way: Default::default() }).unwrap();
         for n in &ns { l.connect_to((Ipv4Addr::LOCALHOST, n.net.port()).into()).await.unwrap(); }
         liars.push(l);
     }

@@ -75,12 +75,12 @@ fn values<'a>(e: &'a Value, p: &str) -> Vec<&'a Value> {
 fn label(e: &Value, lang: &str) -> Option<String> { [lang, "en", "mul"].iter().find_map(|l| e["labels"][l]["value"].as_str()).map(String::from) }
 
 /// Fields of the work that has this number. Only the number leaves the computer.
-pub async fn draft(from: &str, lang: &str) -> Result<B> {
+pub async fn draft(way: &bdx_net::way::Way, from: &str, lang: &str) -> Result<B> {
     let (cat, no) = number(from)?;
     ensure!((2..=8).contains(&lang.len()) && lang.bytes().all(|c| c.is_ascii_lowercase() || c == b'-'), "a bad lang");
     let mut ids = B::dict([(&cat[..], B::str(&no))]);
     let alone = |ids: B| B::dict([("ids", ids)]);
-    let http = reqwest::Client::builder().user_agent("bdx").connect_timeout(Duration::from_secs(5)).timeout(Duration::from_secs(15)).build()?;
+    let http = bdx_cdn::client(way)?.user_agent("bdx").connect_timeout(Duration::from_secs(5)).timeout(Duration::from_secs(15)).build()?;
     let q = if cat == "wikidata" { no.clone() } else {
         let Some(p) = IDS.iter().find(|i| i.0 == cat && !i.1.is_empty()).map(|i| i.1) else { return Ok(alone(ids)) };
         // ISBN is written with dashes there, and nobody knows where they stand

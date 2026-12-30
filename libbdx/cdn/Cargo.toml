@@ -17,7 +17,7 @@ path = "src/bin/bdx-cdn.rs"
 anyhow = "1"
 bdx-index = { path = "../index" }
 rayon = "1"
-reqwest = { version = "0.12", default-features = false, features = ["http2", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["http2", "rustls-tls", "socks"] }
 serde_json = "1"
 sha2 = "0.10"
 tokio = { version = "1", features = ["rt-multi-thread", "time", "macros", "sync"] }

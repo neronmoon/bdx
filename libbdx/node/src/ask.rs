@@ -126,16 +126,16 @@ pub fn cover(peers: &[(Arc<Peer>, Seg, Duration)], s: Seg, avoid: &HashSet<Id>) 
 impl Asker {
     pub fn new(net: Arc<Net>, whole: Option<Whole>) -> Asker { Asker { near_whole: None, addr_whole: None, net, whole, whole_on: Arc::new(AtomicBool::new(true)), limit: Duration::from_secs(1), doubt: 5, own: None, silent: Default::default(), pace: Default::default(), count: Default::default() } }
 
-    pub async fn find(&self, q: &Query, limit: usize) -> Answer { self.watch(q, limit, None).await }
+    pub async fn find(&self, q: &Query, limit: usize) -> Answer { match caught(self.watch(q, limit, None, false)).await { Some(a) => a, None => self.watch(q, limit, None, true).await } }
 
-    /// The same, and the list as it grows goes to the channel.
-    pub async fn watch(&self, q: &Query, limit: usize, tell: Option<mpsc::UnboundedSender<Vec<Hit>>>) -> Answer {
+    /// The same, and the list as it grows goes to the channel. bare: only the copy is asked, nothing of the node is touched.
+    async fn watch(&self, q: &Query, limit: usize, tell: Option<mpsc::UnboundedSender<Vec<Hit>>>, bare: bool) -> Answer {
         let start = Instant::now();
         let mut a = Answer::default();
         if q.terms.is_empty() { return a; }
         let body = wire::query(q);
-        let silent = self.silent.lock().unwrap().clone();
-        let peers: Vec<(Arc<Peer>, Seg, Duration)> = self.net.peers().into_iter().map(|p| { let (s, r) = (p.card().seg, p.rtt() + Duration::from_millis(500) * silent.get(&p.id).map_or(0, |n| (*n).min(10))); (p, s, r) }).filter(|x| x.1.len > 0).collect();
+        let silent = if bare { HashMap::new() } else { self.silent.lock().unwrap().clone() };
+        let peers: Vec<(Arc<Peer>, Seg, Duration)> = if bare { vec![] } else { self.net.peers() }.into_iter().map(|p| { let (s, r) = (p.card().seg, p.rtt() + Duration::from_millis(500) * silent.get(&p.id).map_or(0, |n| (*n).min(10))); (p, s, r) }).filter(|x| x.1.len > 0).collect();
         // with nobody but the copy to answer, a late answer is better than none: it may only be opening
         let alone = peers.is_empty() && self.whole.is_some() && self.whole_on.load(Relaxed);
         let end = start + if alone { self.limit.max(ALONE) } else { self.limit };
@@ -156,7 +156,7 @@ impl Asker {
         };
         let mut begin = Seg { from: rand::random(), len: 65536 };
         // our own records are the nearest
-        if let Some(s) = self.own.as_ref().filter(|s| s.ready().len > 0) {
+        if let Some(s) = self.own.as_ref().filter(|s| !bare && s.ready().len > 0) {
             let (s, q, seg) = (s.clone(), q.clone(), s.ready());
             begin = Seg { from: seg.from.wrapping_add(seg.len as u16), len: 65536 - seg.len };
             run.spawn(async move { Got::Own(seg, tokio::task::spawn_blocking(move || s.find(&q, seg, limit)).await.unwrap_or_else(|e| Err(e.into()))) });
@@ -282,15 +282,20 @@ impl Asker {
 
     /// The same among torrents whose names say what the conditions ask for.
     pub async fn search_where(&self, text: &str, conds: &[bdx_index::fields::Cond], limit: usize, tell: Option<mpsc::UnboundedSender<Vec<Hit>>>) -> (Answer, Option<String>) {
+        // a mistake of ours in the node must not take away the search over a copy
+        match caught(self.look(text, conds, limit, tell.clone(), false)).await { Some(r) => r, None => self.look(text, conds, limit, tell, true).await }
+    }
+
+    async fn look(&self, text: &str, conds: &[bdx_index::fields::Cond], limit: usize, tell: Option<mpsc::UnboundedSender<Vec<Hit>>>, bare: bool) -> (Answer, Option<String>) {
         use bdx_index::vary;
         let wide = vary::wider(text, limit);
         let plain = vary::written(text).with(conds);
         let mut a = match vary::numbered(text) {
-            None => self.watch(&plain, wide, tell).await,
+            None => self.watch(&plain, wide, tell, bare).await,
             // both at once: one after the other could take twice as long
             Some(q) => {
                 let q = q.with(conds);
-                let (mut a, b) = tokio::join!(self.watch(&q, wide, tell), self.watch(&plain, wide, None));
+                let (mut a, b) = tokio::join!(self.watch(&q, wide, tell, bare), self.watch(&plain, wide, None, bare));
                 if a.hits.len() < vary::FEW.min(limit) {
                     for h in b.hits { if a.hits.iter().all(|x| x.ih != h.ih) { a.hits.push(h); } }
                     a.more |= b.more;
@@ -303,8 +308,8 @@ impl Asker {
         let d = vary::doubts(text);
         let mut said = None;
         if a.hits.len() < vary::FEW.min(limit) && !d.is_empty() {
-            if let Some((q, s)) = vary::second(text, &d, &self.near(&d).await) {
-                let b = self.watch(&q.with(conds), wide, None).await;
+            if let Some((q, s)) = vary::second(text, &d, &self.near(&d, bare).await) {
+                let b = self.watch(&q.with(conds), wide, None, bare).await;
                 let n = a.hits.len();
                 for h in b.hits { if a.hits.iter().all(|x| x.ih != h.ih) { a.hits.push(h); } }
                 if a.hits.len() > n { said = Some(s); }
@@ -317,10 +322,10 @@ impl Asker {
     }
 
     /// What several nodes know about words: counts add up, they keep different torrents.
-    async fn near(&self, words: &[String]) -> Vec<Vec<bdx_index::vary::Near>> {
+    async fn near(&self, words: &[String], bare: bool) -> Vec<Vec<bdx_index::vary::Near>> {
         let mut sum: Vec<HashMap<String, (u32, usize)>> = vec![HashMap::new(); words.len()];
         let mut run: JoinSet<Option<Vec<Vec<bdx_index::vary::Near>>>> = JoinSet::new();
-        let mut peers = self.net.peers();
+        let mut peers = if bare { vec![] } else { self.net.peers() };
         peers.sort_by_key(|p| (std::cmp::Reverse(p.card().seg.len / 1000), p.rtt()));
         for p in peers.into_iter().filter(|p| p.card().seg.len > 0).take(8) {
             let b = B::dict([("words", B::List(words.iter().map(B::str).collect()))]);
@@ -329,7 +334,7 @@ impl Asker {
                 r.get("near")?.list()?.iter().map(|v| v.list()?.iter().take(12).map(|n| { let n = n.list()?; Some((n.first()?.text()?.to_string(), n.get(1)?.int()?.clamp(0, 1 << 24) as u32, n.get(2)?.int()?.clamp(0, 9) as usize)) }).collect()).collect()
             });
         }
-        if let Some(s) = self.own.clone() { let w = words.to_vec(); run.spawn(async move { tokio::task::spawn_blocking(move || s.near(&w.iter().map(|w| w.as_str()).collect::<Vec<_>>()).ok()).await.ok()? }); }
+        if let Some(s) = self.own.clone().filter(|_| !bare) { let w = words.to_vec(); run.spawn(async move { tokio::task::spawn_blocking(move || s.near(&w.iter().map(|w| w.as_str()).collect::<Vec<_>>()).ok()).await.ok()? }); }
         if let Some(f) = self.near_whole.as_ref().filter(|_| self.whole_on.load(Relaxed)) { let f = f(words.to_vec()); run.spawn(async move { tokio::time::timeout(Duration::from_millis(1500), f).await.ok()?.ok() }); }
         while let Some(r) = run.join_next().await {
             for (i, v) in r.ok().flatten().unwrap_or_default().into_iter().enumerate().take(words.len()) { for (w, n, k) in v { let e = sum[i].entry(w).or_insert((0, k)); e.0 += n; } }
@@ -353,9 +358,34 @@ impl Asker {
     }
 }
 
+/// None: it panicked. Whoever embeds the library sees an answer, not the end of the program.
+async fn caught<T>(f: impl Future<Output = T>) -> Option<T> {
+    let mut f = std::pin::pin!(f);
+    std::future::poll_fn(|cx| match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f.as_mut().poll(cx))) { Ok(p) => p.map(Some), Err(_) => std::task::Poll::Ready(None) }).await
+}
+
 fn top(rows: &HashMap<[u8; 20], Hit>, limit: usize) -> Vec<Hit> {
     let mut v: Vec<&Hit> = rows.values().collect();
     v.sort_by_key(|h| rank(h.peers, &h.ih));
     v.truncate(limit);
     v.into_iter().cloned().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A lock that a panic has spoilt stops everything in the node that needs it, but not the search over a copy.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn copy_after_a_panic() {
+        let net = Net::start(bdx_net::Config { key: ed25519_dalek::SigningKey::from_bytes(&[7; 32]), port: 0, seg: Seg { from: 0, len: 0 }, most: 10, addr: vec![], way: Default::default() }).unwrap();
+        let hit = Hit { ih: [5; 20], name: "Film".into(), tid: 0, plen: 0, size: 1, time: 0, total: 1, peers: 3, files: vec![] };
+        let whole: Whole = Arc::new(move |_, _| { let h = hit.clone(); Box::pin(async move { Ok((vec![h], false)) }) });
+        let a = Arc::new(Asker::new(net, Some(whole)));
+        assert_eq!(a.search("film", 10, None).await.0.hits.len(), 1);
+        let b = a.clone();
+        assert!(std::thread::spawn(move || { let _l = b.silent.lock().unwrap(); panic!("on purpose"); }).join().is_err() && a.silent.is_poisoned());
+        let (r, _) = a.search("film", 10, None).await;
+        assert!(r.whole && r.hits.len() == 1 && a.find(&bdx_index::vary::written("film"), 10).await.hits.len() == 1);
+    }
 }

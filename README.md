@@ -1,86 +1,99 @@
 # bdx — Bit inDeX
 
-Search every file shared in public BitTorrent swarms, and stream it right away.
+Search every file in public torrents, not only their titles, and play or download what you find.
 
-bdx crawls the BitTorrent DHT for torrent metadata, publishes a full-text index of every file name as **static files**
-(any CDN or HTTP server with Range support), and answers a search in **at most two rounds of parallel range reads**,
-with typo tolerance and prefix search. The client then streams the chosen file from several swarms at once.
+bdx finds torrents in the BitTorrent DHT and by asking public trackers, reads their lists of files from the swarms and makes them
+searchable: about 12 million torrents with 780 million files at the end of 2026. There is nothing to register for and no site
+to visit: the index is a set of static files that programs read directly, and it is being turned into a network that needs no
+server at all.
+
+## Use it
+
+| | What it is | Works on |
+|---|---|---|
+| [qBittorrent plugin](libbdx/plugin) | search inside qBittorrent; one Python file | where qBittorrent does |
+| [`bdx-desktop`](client-rs/desktop) | an application: search, play while downloading, download | Linux |
+| `bdx` | the same in a terminal, also for scripts | Linux |
+| `bdx-music`, `bdx-video` | terminal players that pick the best version of a song or film | Linux |
+
+There are no ready-made builds of the programs yet. You need [Rust](https://rustup.rs), a C compiler and, for playing, [mpv](https://mpv.io).
+
+```sh
+git clone https://github.com/neronmoon/bdx && cd bdx
+client-rs/desktop/install.sh        # bdx-desktop, into ~/.local/bin and the application menu
+client-rs/install.sh                # bdx, bdx-music and bdx-video, into ~/.local/bin
+```
+
+The plugin needs no building: take [`bdx.py`](libbdx/plugin/bdx.py) and install it in qBittorrent, Search tab → Search plugins….
+The libraries that `bdx-desktop` needs are in [its README](client-rs/desktop/README.md).
+
+```sh
+bdx "ubuntu 26.04"                      # terminal interface
+bdx -p --type books linux bible         # print results; --json, --sort size|peers, -k N
+bdx --get 1 --type books linux bible    # download the first one into ~/Downloads
+bdx-music big buck bunny
+```
+
+A file that is in several torrents is downloaded from all of their swarms at once, and the copies are compared byte by byte.
+
+**What others see.** Who runs the index server, or the nodes you ask, sees your address and the text of your search. Peers in a
+swarm see your address, as with any BitTorrent client. bdx itself collects nothing.
+
+## What is ready
+
+| Part | State |
+|---|---|
+| Crawler, index on a CDN, terminal clients | in use |
+| `bdx-desktop` | in use, young |
+| qBittorrent plugin | works with qBittorrent 5; not released yet |
+| [libbdx](libbdx): the network of nodes, releases, chats, subscriptions | an experiment. Passes its tests with up to 1000 nodes on one machine; has not run on a live network |
+
+The clients still read the first index format (`/live` on the server), the plugin and libbdx the second one (`/net`), described in
+`docs/`. The first will go when the clients have moved.
 
 ## How it works
 
 ```
-DHT (BEP 5/51) ──► crawler ──► metadata (BEP 9) ──► publisher ──► index segments on R2/CDN ──► search client ──► stream
-                                                                     ▲
-                       other crawlers ──► ingest ──► collector ──────┘   (signed manifest, mirrors, DHT pointer)
+BitTorrent DHT, trackers ──► crawler ──► lists of files from peers ──► index: static files ──► CDN ──► clients
+                                                                                                  │
+                                        libbdx: nodes keep parts of the index and answer ◄───────┘
 ```
 
-- **Crawler** (`crawler/`, Rust): samples infohashes from the DHT (BEP 51 and passive listening), finds peers with
-  iterative `get_peers`, fetches metadata over TCP, uTP, MSE and WebTorrent, and keeps swarm liveness fresh.
-  Every infohash is deduplicated; queues live on disk and survive restarts.
-- **Publisher** (`crawler/src/pubr.rs`): streams new metadata into immutable index segments every minute and merges
-  them size-tiered. A search hit is visible 1–2 minutes after its metadata arrives.
-- **Index format** (`crawler/src/segidx.rs`): word buckets with ready result records, a SymSpell-style deletion index
-  for typos and a prefix index, zstd with trained dictionaries. Segments also carry a file-size table (copies of the
-  same file across torrents) and known peers per torrent.
-- **Search client** (`client-rs/search`, Rust library): searches all segments in parallel, exact words first, typo pass
-  only when needed; typical latency 0.1 s for exact queries, ~1 s with typos.
-- **Client** (`client-rs/bdx`, `bdx`): search files of every type, play them, download them with hash checks, browse a
-  torrent's files, or take the magnet link. Terminal UI, plain or JSON output.
-- **Player** (`client-rs/music`, `bdx-music` / `bdx-video`): terminal UI for music and video built on its own
-  BitTorrent library (`client-rs/bt`): DHT, UDP trackers, PEX, holepunch, uTP, streaming reads, and one file
-  downloaded from several swarms at once with byte-level proof that the copies match.
+- **A torrent cannot be forged**: the infohash is the hash of its list of files, and everyone checks it.
+- **A search is a few parallel reads** of small ranges, so any web server that supports `Range` will do as a host.
+- **Anyone can host a copy.** The list of files is signed by whoever publishes it.
+- **In the network** each node keeps a stretch of the index and compares it with others who keep the same.
 
-## Decentralization
+Read more: [the protocol](docs/protocol.md), [the index format](docs/index-format.md), [fields of releases](docs/release-fields.md),
+[running a crawler and mirrors](dist/README.md).
 
-The index does not depend on one server (`dist/`, see [dist/README.md](dist/README.md)):
+## What is where
 
-1. **Anyone can crawl**: `bdx-crawler --push <ingest URL>` sends raw info dictionaries; a collector recomputes each
-   infohash itself, so nobody can attach a name or files to someone else's torrent. A published Bloom filter keeps
-   crawlers from fetching what the index already has.
-2. **Mirrors**: manifests are signed (ed25519) and segments are content-addressed; `bdx-crawler mirror` copies an
-   index to any directory served over HTTP, and the client fails over between mirrors and verifies what it reads.
-3. **Federation**: the client searches several publishers (feeds) at once, each pinned by its public key.
-4. **Peer-to-peer**: every segment is also a torrent with web seeds, and the newest manifest snapshot is announced as a
-   signed mutable item in the DHT (BEP 44/46), so the index can be found with nothing but the publisher's key.
-
-## Build
-
-```sh
-# crawler, publisher, collector and tools
-cd crawler && cargo build --release            # target/release/bdx-crawler
-
-# clients (playing needs mpv); installs bdx, bdx-music and bdx-video into ~/.local/bin
-client-rs/install.sh
-```
-
-## Run
-
-```sh
-bdx "ubuntu 26.04"                   # search everything: terminal UI
-bdx -p --type books "linux bible"    # print results; --json, --sort size|peers, -k N
-bdx --get 1 --type books "linux bible"   # download the first result into ~/Downloads
-bdx-music "linkin park numb"         # search and play
-bdx-video "some movie 2019"          # films and series, mpv opens a window
-
-# crawl and publish to an S3-compatible bucket (R2_ACCOUNT, R2_KEY, R2_SECRET in the environment)
-bdx-crawler --duration 0 --pps 3000 --out data/ih.bin --pub-bucket <bucket> --pub-prefix live --pub-dicts <dicts dir>
-
-# contribute to someone else's index
-bdx-crawler --push https://<ingest>/push --filter https://<index>/filter.bin
-```
-
-The crawler has no `--help`: see the header of `crawler/src/main.rs` for every flag.
-Be careful with crawl rates on hosted servers: providers treat many outgoing connections to different addresses as
-scanning. `--dial-rate` caps new connections per second.
-
-## Layout
-
-| Path | What |
+| Path | |
 |---|---|
-| `crawler/` | DHT crawler, metadata fetcher, index builder and publisher, collector, mirror and DHT tools |
-| `client-rs/search` | search client library |
-| `client-rs/bt` | BitTorrent streaming library |
-| `client-rs/bdx` | `bdx`, search client for all file types |
-| `client-rs/music` | `bdx-music` / `bdx-video` terminal player |
-| `dist/ingest` | Cloudflare Worker that accepts metadata from crawlers |
-| `dist/serve.py`, `dist/seed.py`, `dist/p2p_check.py` | Range-capable static server and BitTorrent seeder for mirrors; end-to-end check of the peer-to-peer path |
+| `libbdx/` | the library: index format, reading from a CDN, network, node; C, Python and HTTP interfaces; the plugin |
+| `client-rs/bt` | a BitTorrent library made for streaming: DHT, trackers, PEX, hole punching, uTP, v2 torrents, one file from several swarms |
+| `client-rs/search` | search over the first index format |
+| `client-rs/bdx`, `music`, `desktop` | the clients |
+| `crawler/` | the crawler and the publisher of the first format |
+| `dist/` | taking in what other crawlers find, mirrors, seeding |
+
+## Running a crawler
+
+```sh
+cd crawler && cargo build --release
+target/release/bdx-crawler --duration 3600 --pps 600 --dial-rate 80 --out ih.bin --meta-out meta.jsonl
+```
+
+There is no `--help`: all flags are in the header of `crawler/src/main.rs`. **Be careful with the rates.** Hosting providers take
+many connections to different addresses for scanning and cut servers off; home routers run out of memory for connections.
+`--dial-rate` limits new connections per second.
+
+## Content
+
+bdx stores names and sizes of files, not files. It lists what is publicly shared, whatever it is; what you may download depends on
+where you live. Names with signs of sexualised material involving children are refused by every part of bdx.
+
+## License
+
+[MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), at your option. To take part, see [CONTRIBUTING.md](CONTRIBUTING.md).

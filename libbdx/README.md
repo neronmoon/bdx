@@ -1,18 +1,63 @@
 # libbdx
 
-A library for the distributed bdx index: search over the files of public torrents without a central server.
-Work in progress; nothing here is stable yet.
+A library for the distributed bdx index: search over the files of public torrents without a central server, releases that can be
+updated, chats and subscriptions.
 
-- `index/` — the file format: building a segment, searching it from a disk, `bdx-index` tools.
-- `plugin/bdxindex.py` — the same search in plain Python, for the qBittorrent plugin.
+**An experiment.** It passes its tests with up to 1000 nodes on one machine with emulated delays, losses and routers, but has not
+run on a live network. The interface and the protocol will change before 1.0.
 
+| Folder | |
+|---|---|
+| `index/` | the file format: building, searching from a disk; `bdx-index` |
+| `cdn/` | searching a copy over HTTP/2; `bdx-cdn` |
+| `net/` | QUIC between nodes, routers, entry through the DHT |
+| `node/` | a node: storage, keeping in step, search, releases, chats; `bdx-node` |
+| `api/` | one set of methods with JSON, from C, Python and local HTTP |
+| `plugin/` | the [qBittorrent plugin](plugin), plain Python |
+
+The design is in [`docs/protocol.md`](../docs/protocol.md) and [`docs/index-format.md`](../docs/index-format.md).
+
+## Try it
+
+```sh
+cargo build --release
+target/release/bdx-cdn https://bdx.balc.one/net big buck bunny                  # search the copy on the CDN
+target/release/bdx-node data --limit 500 --mirror https://bdx.balc.one/net      # a node; type a query and press Enter
 ```
-cargo test --release
-bdx-index build SEGMENT dump.jsonl.zst        # {"ih", "name", "files": [[path, size]], "plen", "np"} per line
+
+A node joins the public BitTorrent DHT, opens a port on the router and collects torrents. `--no-dht` and `--no-router` turn these
+off; `--limit 0` keeps nothing on the disk.
+
+## From other programs
+
+Everything is a method with parameters and an answer in JSON: `search`, `torrent`, `subscribe`, `release_put`, `messages`, `status`…
+The list is in `api/src/lib.rs`.
+
+```python
+import bdx                                   # api/bdx.py, needs only the standard library
+node = bdx.Node("target/release/libbdx.so", dir="data", mirrors=["https://bdx.balc.one/net"])
+for hit in node.call("search", text="big buck bunny", limit=20)["hits"]:
+    print(hit["peers"], hit["name"], hit["magnet"])
+```
+
+The library has no address of a copy in it: the application gives them. The C interface is `api/bdx.h`, five functions. The method
+`http` opens the same methods, RSS and Torznab on 127.0.0.1, with a token.
+
+## An index of your own
+
+```sh
+bdx-index build SEGMENT dump.jsonl.zst        # a line of the dump: {"ih", "name", "files": [[path, size]], "plen", "np": peers}
 bdx-index find SEGMENT big buck bunny
 bdx-index queries 1000 dump.jsonl.zst > q.txt
-bdx-index check SEGMENT q.txt dump.jsonl.zst  # answers against a full scan: PASS or FAIL
-bdx-index answers SEGMENT q.txt > a.jsonl && python3 plugin/test_same.py SEGMENT a.jsonl
+bdx-index check SEGMENT q.txt dump.jsonl.zst  # compares the answers with a full scan: PASS or FAIL
+bdx-index circle KEY circle.bin https://example.com/bdx SEGMENT    # signs the list of files of a copy
 ```
 
-Licensed under MIT or Apache-2.0, at your option.
+## Tests
+
+```sh
+cargo test --release
+cargo build --release -p bdx-api --examples && python3 api/tests/faces.py    # the same from Rust, C, Python and HTTP
+```
+
+They use only this computer, no outside network.

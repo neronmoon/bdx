@@ -10,7 +10,7 @@ jobs:
   same:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: sh .github/same.sh
   test:
     strategy:
@@ -22,7 +22,14 @@ jobs:
       run:
         working-directory: ${{ matrix.dir }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ${{ matrix.dir }}/target
+          key: ${{ runner.os }}-${{ matrix.dir }}-${{ hashFiles('${{ matrix.dir }}/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-${{ matrix.dir }}-
       - run: cargo build --release --locked
       - run: cargo test --release --locked
       # peers remembered between runs, on a loopback without a network
@@ -30,3 +37,19 @@ jobs:
         run: |
           cargo build --release --locked -p bdx-bt --example remember_check
           sudo unshare -n sh -c 'ip link set lo up; target/release/examples/remember_check'
+  desktop:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: client-rs/desktop
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            client-rs/desktop/target
+          key: ${{ runner.os }}-desktop-${{ hashFiles('client-rs/desktop/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-desktop-
+      - run: sudo apt-get update && sudo apt-get install -y libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
+      - run: cargo test --locked

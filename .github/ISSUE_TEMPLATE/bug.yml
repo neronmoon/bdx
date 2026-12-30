@@ -1,0 +1,21 @@
+name: Something is wrong
+description: A bug in one of the programs, the plugin or the library
+body:
+  - type: dropdown
+    attributes:
+      label: Where
+      options: [qBittorrent plugin, bdx-desktop, bdx, bdx-music / bdx-video, libbdx, crawler, other]
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: What happened, and what should have happened
+      description: The query, the steps, the message. Remove from it whatever you do not want to be public.
+    validations:
+      required: true
+  - type: input
+    attributes:
+      label: Version and system
+      placeholder: commit 1a2b3c4, Ubuntu 26.04, qBittorrent 5.3.1
+    validations:
+      required: true

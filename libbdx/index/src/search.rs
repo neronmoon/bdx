@@ -8,11 +8,12 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum F { Terms, Post, Rec, Tor, Live, Hint }
+pub enum F { Terms, Post, Rec, Tor, Live, Hint, /// see addr.rs; may be missing
+    Addr }
 
 impl F {
     pub fn name(self) -> &'static str {
-        match self { F::Terms => "terms", F::Post => "post", F::Rec => "rec", F::Tor => "tor", F::Live => "live", F::Hint => "hint" }
+        match self { F::Terms => "terms", F::Post => "post", F::Rec => "rec", F::Tor => "tor", F::Live => "live", F::Hint => "hint", F::Addr => "addr" }
     }
 }
 

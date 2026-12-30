@@ -9,6 +9,7 @@
 //!   hint.bin   pages by a word less one letter: the words it may stand for
 //!   seg.json   counts and numbers of pages
 //! Torrents are numbered from the most popular one, and groups follow them: the start of any list is what people want.
+pub mod addr;
 pub mod banned;
 pub mod bencode;
 pub mod build;

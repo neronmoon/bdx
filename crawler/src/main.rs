@@ -51,6 +51,7 @@ mod lists;
 mod mmsg;
 mod nodes;
 mod banned;
+mod nets;
 mod bencode;
 mod bloom;
 mod crowd;
@@ -2206,7 +2207,8 @@ async fn main() {
             }
             stats.meta_ok.fetch_add(1, Relaxed);
             stats.files.fetch_add(m.files.len() as u64, Relaxed);
-            let line = if slim { json!({"ih": hex(&ih)}) } else { json!({"ih": hex(&ih), "name": m.name, "plen": m.piece_len, "t": now_s(), "via": via, "np": np, "pa": pa.iter().filter(|a| a.port() != 0).take(8).map(|a| a.to_string()).collect::<Vec<_>>(),
+            // one that must not be shown is only remembered as done
+            let line = if slim || !nets::keep(&m, pa) { json!({"ih": hex(&ih)}) } else { json!({"ih": hex(&ih), "name": m.name, "plen": m.piece_len, "t": now_s(), "via": via, "np": np, "pa": pa.iter().filter(|a| a.port() != 0).take(8).map(|a| a.to_string()).collect::<Vec<_>>(),
                 "files": m.files.iter().enumerate().map(|(i, (p, l))| match m.roots.get(i).filter(|r| !r.is_empty()) {
                     Some(r) => json!([p, l, r]), None => json!([p, l]) }).collect::<Vec<_>>()}) };
             let _ = writeln!(meta_out.lock().unwrap(), "{line}");

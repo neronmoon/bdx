@@ -1,7 +1,7 @@
 //! All parts together: a node that finds the network by itself, keeps its share and searches.
 use crate::mirrors::Mirrors;
 use crate::publish::{Publish, Publisher};
-use crate::ask::{Answer, Asker, NearWhole, Whole};
+use crate::ask::{AddrWhole, Answer, Asker, NearWhole, Whole};
 use crate::gather::{Gather, Work};
 use crate::keep::{Bulk, Keeper, Rules};
 use crate::serve::Served;
@@ -84,7 +84,7 @@ fn key(dir: &Path, name: &str) -> Result<ed25519_dalek::SigningKey> {
 
 /// The copies as one: the first that opens. It is looked at anew every hour, and after a failure.
 /// Those that the application gave come first, then those that others told of.
-fn whole(mirrors: Vec<(String, Option<[u8; 32]>)>, others: Arc<Mirrors>, last: PathBuf) -> (Whole, NearWhole, Bulk) {
+fn whole(mirrors: Vec<(String, Option<[u8; 32]>)>, others: Arc<Mirrors>, last: PathBuf) -> (Whole, NearWhole, Bulk, AddrWhole) {
     // the copy has a runtime of its own, which must not be dropped inside another
     struct Held(Option<bdx_cdn::Cdn>);
     impl Drop for Held { fn drop(&mut self) { let c = self.0.take(); std::thread::spawn(move || drop(c)); } }
@@ -120,6 +120,8 @@ fn whole(mirrors: Vec<(String, Option<[u8; 32]>)>, others: Arc<Mirrors>, last: P
     let near: NearWhole = Arc::new(move |w: Vec<String>| { let (g, n) = (g.clone(), n.clone()); Box::pin(async move { tokio::task::spawn_blocking(move || g(&n)?.0.as_ref().unwrap().near(&w.iter().map(|w| w.as_str()).collect::<Vec<_>>())).await? }) });
     let (g, n) = (get.clone(), now.clone());
     let bulk: Bulk = Arc::new(move |from, len| { let (g, n) = (g.clone(), n.clone()); Box::pin(async move { tokio::task::spawn_blocking(move || g(&n)?.0.as_ref().unwrap().records(from, len)).await? }) });
+    let (g, n) = (get.clone(), now.clone());
+    let addr: AddrWhole = Arc::new(move |ih| { let (g, n) = (g.clone(), n.clone()); Box::pin(async move { tokio::task::spawn_blocking(move || g(&n)?.0.as_ref().unwrap().addresses(&ih)).await? }) });
     let find: Whole = Arc::new(move |q: Query, k: usize| {
         let (g, n) = (get.clone(), now.clone());
         Box::pin(async move { tokio::task::spawn_blocking(move || {
@@ -127,7 +129,7 @@ fn whole(mirrors: Vec<(String, Option<[u8; 32]>)>, others: Arc<Mirrors>, last: P
             match c.0.as_ref().unwrap().find(&q, k) { Ok(f) => Ok((f.hits, f.more)), Err(e) => { *n.lock().unwrap() = None; Err(e) } }
         }).await? })
     });
-    (find, near, bulk)
+    (find, near, bulk, addr)
 }
 
 impl Node {
@@ -150,11 +152,12 @@ impl Node {
         let others = Mirrors::start(&net, dht.clone(), o.dir.join("mirrors"), !mirrors.is_empty(), every * 40, local);
         let _ = served.mirrors.set(others.clone());
         let publisher = o.publish.map(|p| Publisher::new(store.clone(), others.clone(), p, key(&o.dir, "copy.key")?, o.dir.join("published"), local)).transpose()?.map(Arc::new);
-        let (w, near, b) = whole(o.mirrors, others.clone(), o.dir.join("circle.bin"));
+        let (w, near, b, addr) = whole(o.mirrors, others.clone(), o.dir.join("circle.bin"));
         // records are taken only from a copy that the application gave: a stranger's must not keep a new node waiting
         if !mirrors.is_empty() { let _ = keep.bulk.set(b); }
         let mut ask = Asker::new(net.clone(), Some(w));
         ask.near_whole = Some(near);
+        ask.addr_whole = Some(addr);
         ask.whole_on = others.on.clone();
         ask.own = Some(store.clone());
         let n = Arc::new(Node { ask, net, store, keep, dht, gather, social, mirrors, others, published: Default::default(), dir: o.dir, stop: Default::default(), served });

@@ -147,6 +147,20 @@ impl Cdn {
         Ok(merge(got, limit))
     }
 
+    /// Peers that had the torrent when it was found.
+    pub fn addresses(&self, ih: &[u8; 20]) -> Result<Vec<std::net::SocketAddrV4>> {
+        use bdx_index::addr;
+        let mut out: Vec<std::net::SocketAddrV4> = vec![];
+        // the later an index comes, the newer is what it has
+        for p in self.circle.parts.iter().rev() {
+            let size: u64 = p.pieces.iter().filter(|f| f.name.starts_with("addr.")).map(|f| f.size).sum();
+            if size < addr::PAGE as u64 { continue; }
+            let b = Part { cdn: self, path: p.path.clone() }.read(&[(F::Addr, addr::place(ih, size), addr::PAGE)])?;
+            for a in addr::find(&b[0], ih)? { if !out.contains(&a) { out.push(a); } }
+        }
+        Ok(out)
+    }
+
     /// Records of these parts of the circle, for a node that has nobody else to take them from.
     pub fn records(&self, from: u16, len: u32) -> Result<Vec<Tor>> {
         use bdx_index::records::{self, HEAD};

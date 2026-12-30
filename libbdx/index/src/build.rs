@@ -19,7 +19,8 @@ const PARTS: usize = 64;
 /// A torrent packed into one piece of memory: millions of small strings would take several times more.
 pub struct Tor { pub ih: [u8; 20], pub np: u32, /// all files together
     pub size: u64, /// when it was found, unix time
-    pub time: u64, body: Vec<u8> }
+    pub time: u64, /// peers that had it, 6 bytes each: see addr.rs
+    pub addr: Vec<u8>, body: Vec<u8> }
 
 pub struct FileRef<'a> { pub path: &'a [u8], pub size: u64, pub root: Option<&'a [u8]>, pub no: u32 }
 
@@ -32,10 +33,26 @@ fn cut(s: &str, n: usize) -> &str {
 
 fn unhex(s: &str) -> Option<Vec<u8>> { (0..s.len() / 2).map(|i| u8::from_str_radix(s.get(i * 2..i * 2 + 2)?, 16).ok()).collect() }
 
+/// The error of Tor::info for a name that must not be shown.
+#[derive(Debug)]
+pub struct Refused;
+impl std::fmt::Display for Refused { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("a name that must not be shown") } }
+impl std::error::Error for Refused {}
+
+fn refused(v: &serde_json::Value) -> bool { v["name"].as_str().is_some_and(banned::name) || v["files"].as_array().is_some_and(|l| l.iter().any(|f| f[0].as_str().is_some_and(banned::name))) }
+
 impl Tor {
     /// None: not a torrent, or a name that must not be shown.
     pub fn parse(line: &str) -> Option<Tor> {
         Tor::json(&serde_json::from_str(line).ok()?)
+    }
+
+    /// The same; of one that is refused for a name, only who has it.
+    fn sort(line: &str) -> (Option<Tor>, Vec<u8>) {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { return (None, vec![]) };
+        let t = Tor::json(&v);
+        let bad = t.is_none() && refused(&v);
+        (t, if bad { crate::addr::of(&v["pa"]) } else { vec![] })
     }
 
     fn json(v: &serde_json::Value) -> Option<Tor> {
@@ -64,7 +81,7 @@ impl Tor {
         }
         if kept == 0 { return None; }
         body.shrink_to_fit();
-        Some(Tor { ih: unhex(v["ih"].as_str()?)?.try_into().ok()?, np: v["np"].as_u64().or(v["seeders"].as_u64()).unwrap_or(0) as u32, size: all, time: v["t"].as_u64().unwrap_or(0), body })
+        Some(Tor { ih: unhex(v["ih"].as_str()?)?.try_into().ok()?, np: v["np"].as_u64().or(v["seeders"].as_u64()).unwrap_or(0) as u32, size: all, time: v["t"].as_u64().unwrap_or(0), addr: crate::addr::of(&v["pa"]), body })
     }
 
     /// From the info of a torrent, whose hash must be this.
@@ -98,12 +115,13 @@ impl Tor {
         let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
         let v = serde_json::json!({ "ih": hex(&ih), "name": name, "plen": int(&d, "piece length"), "np": np, "t": time,
             "files": files.iter().map(|f| match &f.2 { Some(r) => serde_json::json!([f.0, f.1, hex(r)]), None => serde_json::json!([f.0, f.1]) }).collect::<Vec<_>>() });
-        Tor::json(&v).context("no files, or a name that must not be shown")
+        if refused(&v) { return Err(Refused.into()); }
+        Tor::json(&v).context("no files")
     }
 
     /// From bytes that came over the network: they must be exactly what a builder would have made.
     pub fn new(ih: [u8; 20], np: u32, time: u64, body: Vec<u8>) -> Result<Tor> {
-        let mut t = Tor { ih, np, size: 0, time, body };
+        let mut t = Tor { ih, np, size: 0, time, addr: vec![], body };
         let mut c = Cur(&t.body);
         let text = |b: &[u8]| -> Result<()> { let s = std::str::from_utf8(b)?; anyhow::ensure!(b.len() <= PATH_MAX, "a long name"); anyhow::ensure!(!banned::name(s), "a banned name"); Ok(()) };
         text(c.str()?)?;
@@ -147,7 +165,7 @@ impl Tor {
     pub fn of(groups: &[crate::search::Group]) -> Option<Tor> {
         let g = groups.first()?;
         let files: Vec<FileRef> = groups.iter().flat_map(|g| &g.files).map(|f| FileRef { path: f.path.as_bytes(), size: f.size, root: f.root.as_ref().map(|r| &r[..]), no: f.no }).collect();
-        Some(Tor { ih: g.ih, np: g.peers, size: g.size, time: g.time, body: Tor::pack(g.name.as_bytes(), g.plen, g.total as usize, files.iter()) })
+        Some(Tor { ih: g.ih, np: g.peers, size: g.size, time: g.time, addr: vec![], body: Tor::pack(g.name.as_bytes(), g.plen, g.total as usize, files.iter()) })
     }
 
     /// Everything at once, for a query against a torrent that is not in an index yet.
@@ -178,6 +196,7 @@ impl Tor {
 pub fn load(paths: &[PathBuf]) -> Result<Vec<Tor>> {
     let mut at: HashMap<[u8; 20], usize> = HashMap::new();
     let mut out: Vec<Tor> = vec![];
+    let mut nets = crate::addr::Nets::default();
     for p in paths {
         let mut r = dump::open(p)?;
         loop {
@@ -188,14 +207,18 @@ pub fn load(paths: &[PathBuf]) -> Result<Vec<Tor>> {
                 lines.push(l);
             }
             if lines.is_empty() { break; }
-            for t in lines.par_iter().filter_map(|l| Tor::parse(l)).collect::<Vec<_>>() {
+            for (t, bad) in lines.par_iter().map(|l| Tor::sort(l)).collect::<Vec<_>>() {
+                nets.count(&bad, true);
+                let Some(t) = t else { continue };
+                nets.count(&t.addr, false);
                 match at.get(&t.ih) {
-                    Some(&i) => { let np = out[i].np.max(t.np); if t.body.len() > out[i].body.len() { out[i] = t; } out[i].np = np; }
+                    Some(&i) => { let np = out[i].np.max(t.np); if (t.body.len(), t.addr.len()) > (out[i].body.len(), out[i].addr.len()) { out[i] = t; } out[i].np = np; }
                     None => { at.insert(t.ih, out.len()); out.push(t); }
                 }
             }
         }
     }
+    out.retain(|t| !nets.refuse(&t.addr));
     out.par_sort_by_key(|t| (std::cmp::Reverse(t.np), t.ih));
     Ok(out)
 }
@@ -383,7 +406,7 @@ pub trait Source {
     fn load(&self, range: std::ops::Range<usize>) -> Result<std::borrow::Cow<'_, [Tor]>>;
 }
 
-impl Clone for Tor { fn clone(&self) -> Tor { Tor { ih: self.ih, np: self.np, size: self.size, time: self.time, body: self.body.clone() } } }
+impl Clone for Tor { fn clone(&self) -> Tor { Tor { ih: self.ih, np: self.np, size: self.size, time: self.time, addr: self.addr.clone(), body: self.body.clone() } } }
 
 impl Source for Vec<Tor> {
     fn len(&self) -> usize { self[..].len() }
@@ -409,21 +432,32 @@ impl Dumps {
     /// Copies of a torrent must be in the same dump.
     pub fn open(paths: &[PathBuf]) -> Result<Dumps> {
         // of every dump: how many lines, and of each torrent: peers, hash, line
-        let all: Vec<(usize, Vec<(u32, [u8; 20], u32)>)> = paths.par_iter().map(|p| {
-            let mut m: HashMap<[u8; 20], (u32, u32, usize)> = HashMap::new();
+        type Line = (u32, [u8; 20], u32, Vec<u8>);
+        let all: Vec<(usize, Vec<Line>, crate::addr::Nets)> = paths.par_iter().map(|p| {
+            let mut m: HashMap<[u8; 20], (u32, u32, (usize, usize), Vec<u8>)> = HashMap::new();
+            let mut nets = crate::addr::Nets::default();
             let mut n = 0;
             lines(p, |i, l| {
                 n = i + 1;
-                let Some(t) = std::str::from_utf8(l).ok().and_then(Tor::parse) else { return Ok(()) };
-                let e = m.entry(t.ih).or_insert((0, 0, 0));
+                let Ok(l) = std::str::from_utf8(l) else { return Ok(()) };
+                let (t, bad) = Tor::sort(l);
+                nets.count(&bad, true);
+                let Some(t) = t else { return Ok(()) };
+                nets.count(&t.addr, false);
+                let e = m.entry(t.ih).or_insert((0, 0, (0, 0), vec![]));
                 e.0 = e.0.max(t.np);
-                if t.body.len() > e.2 { (e.1, e.2) = (i as u32, t.body.len()); }
+                let full = (t.body.len(), t.addr.len());
+                if full > e.2 { (e.1, e.2, e.3) = (i as u32, full, t.addr); }
                 Ok(())
             })?;
-            Ok((n, m.into_iter().map(|(ih, (np, line, _))| (np, ih, line)).collect()))
+            Ok((n, m.into_iter().map(|(ih, (np, line, _, addr))| (np, ih, line, addr)).collect(), nets))
         }).collect::<Result<_>>()?;
+        let mut all = all;
+        let mut nets = crate::addr::Nets::default();
+        for a in &mut all { nets.add(std::mem::take(&mut a.2)); }
+        for a in &mut all { a.1.retain(|t| !nets.refuse(&t.3)); }
         let mut place: Vec<Vec<u32>> = all.iter().map(|a| vec![u32::MAX; a.0]).collect();
-        let mut order: Vec<(std::cmp::Reverse<u32>, [u8; 20], u16, u32)> = all.into_iter().enumerate().flat_map(|(d, a)| a.1.into_iter().map(move |(np, ih, line)| (std::cmp::Reverse(np), ih, d as u16, line))).collect();
+        let mut order: Vec<(std::cmp::Reverse<u32>, [u8; 20], u16, u32)> = all.into_iter().enumerate().flat_map(|(d, a)| a.1.into_iter().map(move |(np, ih, line, _)| (std::cmp::Reverse(np), ih, d as u16, line))).collect();
         order.par_sort_unstable();
         for (i, o) in order.iter().enumerate() { place[o.2 as usize][o.3 as usize] = i as u32; }
         Ok(Dumps { paths: paths.to_vec(), place, np: order.iter().map(|o| o.0 .0).collect() })
@@ -477,6 +511,7 @@ pub fn build(src: &dyn Source, out: &Path, batch: usize) -> Result<Report> {
     let (mut files, mut groups, mut sectors) = (0, 0, 0u32);
     let mut hints: HashMap<Vec<u8>, u32> = HashMap::new();
     let mut starts = vec![];
+    let mut addrs = vec![];
     let batches = src.len().div_ceil(batch).max(1);
     for n in 0..batches {
         let range = n * batch..((n + 1) * batch).min(src.len());
@@ -495,6 +530,7 @@ pub fn build(src: &dyn Source, out: &Path, batch: usize) -> Result<Report> {
             groups += c.groups;
         }
         live.put(&tors.iter().map(|t| peers_byte(t.np)).collect::<Vec<_>>())?;
+        addrs.extend(tors.iter().filter(|t| !t.addr.is_empty()).map(|t| (crate::addr::key(&t.ih), t.addr.clone())));
         drop(tors);
         let base = starts[n];
         let seen: Vec<Vec<(Vec<u8>, u32)>> = (0..PARTS).into_par_iter().map(|h| -> Result<_> {
@@ -557,6 +593,12 @@ pub fn build(src: &dyn Source, out: &Path, batch: usize) -> Result<Report> {
     let mut hint = Out::new(out, "hint");
     hint.put(&b)?;
     sizes.push(hint.end()?);
+    // nodes do not keep addresses of others
+    if !addrs.is_empty() {
+        let mut o = Out::new(out, "addr");
+        o.put(&crate::addr::make(addrs))?;
+        sizes.push(o.end()?);
+    }
     let meta = serde_json::json!({"v": 1, "rules": text::RULES, "dict": dict_id(), "torrents": src.len(), "groups": groups, "files": files, "words": words,
         "sectors": sectors, "term_pages": per_part * PARTS as u32, "hint_pages": hint_pages, "sizes": sizes.iter().map(|s| (s.0.to_string(), s.1.into())).collect::<serde_json::Map<_, _>>()});
     std::fs::write(out.join("seg.json"), serde_json::to_string(&meta)?)?;

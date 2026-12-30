@@ -4,6 +4,7 @@ use crate::place;
 use crate::store::{pack, part_of, sum, unpack, Ih, Put, Store};
 use anyhow::Result;
 use bdx_index::bencode::B;
+use bdx_index::addr::Nets;
 use bdx_index::build::Tor;
 use bdx_net::{global, proto, Dht, Id, Net, Peer, Refusal};
 use rand::Rng;
@@ -108,6 +109,8 @@ pub struct Gather {
     tried: Mutex<HashMap<Short, (Instant, u32)>>,
     /// Torrents whose only source is this address.
     single: Mutex<HashMap<[u8; 9], Vec<Instant>>>,
+    /// Who gave torrents that must not be shown.
+    nets: Mutex<Nets>,
     /// Looked for on behalf of holders, and when.
     looked: Mutex<HashMap<Short, Instant>>,
     /// Trackers and the hour when we read them last.
@@ -134,7 +137,7 @@ fn hash(parts: &[&[u8]]) -> u64 { let mut h = Sha256::new(); for p in parts { h.
 
 impl Gather {
     pub fn start(net: Arc<Net>, store: Arc<Store>, dht: Arc<Dht>, work: Work, file: PathBuf, rest: Arc<AtomicBool>) -> Arc<Gather> {
-        let g = Arc::new(Gather { rate: AtomicU64::new((work.packets * 1000.0) as u64), rest, net, store, dht, work, file, pool: Default::default(), jobs: Default::default(), busy: Default::default(), ready: Default::default(), tried: Default::default(), single: Default::default(), turn: Default::default(), read: Default::default(), looked: Default::default(),
+        let g = Arc::new(Gather { rate: AtomicU64::new((work.packets * 1000.0) as u64), rest, net, store, dht, work, file, pool: Default::default(), jobs: Default::default(), busy: Default::default(), ready: Default::default(), tried: Default::default(), single: Default::default(), nets: Default::default(), turn: Default::default(), read: Default::default(), looked: Default::default(),
             dead: Default::default(), counts: Default::default(), done: Default::default(), found: Default::default(), given: Default::default(), forged: Default::default(), buried: Default::default(), helped: Default::default(), seen: Default::default(), stop: Default::default() });
         g.load();
         macro_rules! forever { ($wait:expr, |$g:ident| $body:expr) => {{
@@ -303,9 +306,7 @@ impl Gather {
     }
 
     /// The description from the first peer that gives it.
-    async fn fetch(&self, ih: Ih, peers: &[SocketAddr]) -> Option<Vec<u8>> { self.fetch_from(ih, peers).await.map(|x| x.1) }
-
-    async fn fetch_from(&self, ih: Ih, peers: &[SocketAddr]) -> Option<(SocketAddr, Vec<u8>)> {
+    async fn fetch(&self, ih: Ih, peers: &[SocketAddr]) -> Option<(SocketAddr, Vec<u8>)> {
         let mut run = tokio::task::JoinSet::new();
         for a in peers.iter().filter(|a| self.allowed(a)).take(8).copied() {
             { let _t = self.turn.lock().await; tokio::time::sleep(self.work.dial).await; }
@@ -319,7 +320,7 @@ impl Gather {
     /// Which text a torrent names as its own, as its peers have it; None: nobody shares it now.
     pub async fn says(&self, ih: Ih) -> Option<Option<[u8; 32]>> {
         let peers = self.dht.find(ih, false, Duration::from_secs(8)).await;
-        let info = self.fetch(ih, &peers).await?;
+        let (_, info) = self.fetch(ih, &peers).await?;
         Some(B::loose(&info).ok().and_then(|i| i.get("bdx")?.get("d")?.bytes()?.try_into().ok()))
     }
 
@@ -355,12 +356,14 @@ impl Gather {
             peers = more;
             peers.extend(had.into_iter().filter(|a| !peers.contains(a)).collect::<Vec<_>>());
         }
-        let Some(info) = info else { self.later(&ih, Duration::from_secs(3600)); return Ok(()) };
+        let Some((from, info)) = info else { self.later(&ih, Duration::from_secs(3600)); return Ok(()) };
         let time = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?.as_secs();
         let t = match Tor::info(&info, ih, peers.len() as u32, time) {
-            Ok(t) => t,
+            Ok(t) if self.keep(from, false) => t,
             // nothing to keep, or it must not be kept
-            Err(_) => { if doubt && self.store.has(&ih).is_some() { self.store.remove(&[ih])?; } self.later(&ih, DAY * 7); return Ok(()); }
+            r => {
+                if r.is_err_and(|e| e.is::<bdx_index::build::Refused>()) { self.keep(from, true); }
+                if doubt && self.store.has(&ih).is_some() { self.store.remove(&[ih])?; } self.later(&ih, DAY * 7); return Ok(()); }
         };
         if let Why::Doubt(from) = j.why {
             match self.store.has(&ih) {
@@ -388,6 +391,14 @@ impl Gather {
             for p in self.holders(part) { let b = b.clone(); tokio::spawn(async move { let _ = p.ask("record", b, Duration::from_secs(10)).await; }); }
         }
         Ok(())
+    }
+
+    /// Counts a torrent that this peer gave us; false: its network mostly has what must not be shown.
+    fn keep(&self, from: SocketAddr, refused: bool) -> bool {
+        let SocketAddr::V4(a) = from else { return !refused };
+        let (a, mut n) = (bdx_index::addr::pack([a]), self.nets.lock().unwrap());
+        n.count(&a, refused);
+        !n.refuse(&a)
     }
 
     /// One more torrent that only this address has: our share of what the whole circle allows it.
@@ -484,7 +495,7 @@ impl Gather {
             }
             let before = self.dht.sent.load(Relaxed);
             let peers = self.dht.find(ih, false, Duration::from_secs(8)).await;
-            if let Some((a, _)) = self.fetch_from(ih, &peers).await {
+            if let Some((a, _)) = self.fetch(ih, &peers).await {
                 let b = B::dict([("ih", B::str(ih)), ("peers", B::List(vec![proto::put_addr(a)]))]);
                 let mut h = self.holders(part_of(&ih));
                 rand::seq::SliceRandom::shuffle(&mut h[..], &mut rand::thread_rng());

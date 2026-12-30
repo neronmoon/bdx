@@ -32,8 +32,12 @@ pub type Whole = Arc<dyn Fn(Query, usize) -> Pin<Box<dyn Future<Output = Result<
 /// The same copy about words.
 pub type NearWhole = Arc<dyn Fn(Vec<String>) -> Pin<Box<dyn Future<Output = Result<Vec<Vec<bdx_index::vary::Near>>>> + Send>> + Send + Sync>;
 
+/// And about the peers of a torrent, for those who want to download it.
+pub type AddrWhole = Arc<dyn Fn(crate::store::Ih) -> Pin<Box<dyn Future<Output = Result<Vec<std::net::SocketAddrV4>>> + Send>> + Send + Sync>;
+
 pub struct Asker {
     pub near_whole: Option<NearWhole>,
+    pub addr_whole: Option<AddrWhole>,
     pub net: Arc<Net>,
     pub whole: Option<Whole>,
     /// There is a copy to ask: none may be known at first.
@@ -119,7 +123,7 @@ pub fn cover(peers: &[(Arc<Peer>, Seg, Duration)], s: Seg, avoid: &HashSet<Id>) 
 }
 
 impl Asker {
-    pub fn new(net: Arc<Net>, whole: Option<Whole>) -> Asker { Asker { near_whole: None, net, whole, whole_on: Arc::new(AtomicBool::new(true)), limit: Duration::from_secs(1), doubt: 5, own: None, silent: Default::default(), pace: Default::default(), count: Default::default() } }
+    pub fn new(net: Arc<Net>, whole: Option<Whole>) -> Asker { Asker { near_whole: None, addr_whole: None, net, whole, whole_on: Arc::new(AtomicBool::new(true)), limit: Duration::from_secs(1), doubt: 5, own: None, silent: Default::default(), pace: Default::default(), count: Default::default() } }
 
     pub async fn find(&self, q: &Query, limit: usize) -> Answer { self.watch(q, limit, None).await }
 

@@ -1,7 +1,8 @@
 //! How long the address of a peer lives, and whether it helps: for each torrent of a list (age, infohash, addresses) the
 //! stored addresses are dialed, and apart from that the DHT is asked and its peers are dialed. Only handshakes: nothing is
 //! downloaded and we are announced nowhere.
-//!   peer_age LIST [torrents at once] > out.tsv     age, infohash, stored, of them answer, first s, DHT named, of them answer, first s
+//!   peer_age LIST [torrents at once] > out.tsv     age, infohash, stored, of them answer, first s, DHT named, of them answer, first s,
+//!   peers in the swarm by the trackers (asked without being announced)
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -43,10 +44,19 @@ async fn main() {
     let utp = bt::utp::Utp::bind(0, false).await.unwrap();
     tokio::time::sleep(Duration::from_secs(15)).await;
     eprintln!("{} DHT nodes", dht.node_count());
+    let list: Vec<Vec<String>> = std::fs::read_to_string(&a[1]).unwrap().lines().map(|l| l.split(' ').map(String::from).collect()).collect();
+    let hashes: Vec<[u8; 20]> = list.iter().map(|p| bt::unhex(&p[1]).unwrap()).collect();
+    let mut ask = tokio::task::JoinSet::new();
+    for url in bt::tracker::TRACKERS {
+        let hashes = hashes.clone();
+        ask.spawn(async move { let mut v = vec![]; for c in hashes.chunks(bt::tracker::SCRAPE_MAX) { v.extend(bt::tracker::scrape(url, c).await.unwrap_or(vec![(0, 0); c.len()])); } v });
+    }
+    let mut known = vec![0; list.len()];
+    while let Some(v) = ask.join_next().await { for (k, x) in known.iter_mut().zip(v.unwrap()) { *k = (*k).max(x.0 + x.1); } }
+    eprintln!("the trackers know {} of {}", known.iter().filter(|k| **k > 0).count(), list.len());
     let sem = Arc::new(tokio::sync::Semaphore::new(at_once));
     let mut run = tokio::task::JoinSet::new();
-    for l in std::fs::read_to_string(&a[1]).unwrap().lines() {
-        let p: Vec<String> = l.split(' ').map(String::from).collect();
+    for (p, known) in list.into_iter().zip(known) {
         let (dht, utp, permit) = (dht.clone(), utp.clone(), sem.clone().acquire_owned().await.unwrap());
         run.spawn(async move {
             let ih = bt::unhex(&p[1]).unwrap();
@@ -74,7 +84,7 @@ async fn main() {
             // one after the other, or a peer named by both would refuse the second connection; who goes first is by chance
             let (o, d) = if rand::random() { let o = old.await; (o, new.await) } else { let d = new.await; (old.await, d) };
             let f = |x: Option<f64>| x.map_or("-".into(), |x| format!("{x:.2}"));
-            println!("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", p[0], p[1], stored.len(), o.0, f(o.1), d.0, d.1, f(d.2));
+            println!("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{known}", p[0], p[1], stored.len(), o.0, f(o.1), d.0, d.1, f(d.2));
             drop(permit);
         });
     }

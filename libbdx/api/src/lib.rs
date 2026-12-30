@@ -274,6 +274,12 @@ impl Api {
             }
             // copies of the index that the application gave, those that others told of, and why ours was not sent
             "mirrors" => json!({ "found": n.others.list().iter().map(|m| json!({ "url": m.url, "key": hex(&m.key), "time": m.t })).collect::<Vec<_>>(), "publishing": n.published.lock().unwrap().clone(), "mirrors": n.mirrors.iter().map(|m| json!({ "url": m.0, "key": m.1.map(|k| hex(&k)) })).collect::<Vec<_>>() }),
+            // peers that had it when it was found, from a copy of the index: to try before the DHT and trackers answer
+            "addresses" => {
+                let f = n.ask.addr_whole.as_ref().context("no copy")?;
+                let v = tokio::time::timeout(std::time::Duration::from_secs(5), f(id(p, "ih")?)).await??;
+                json!({ "peers": v.iter().map(|a| a.to_string()).collect::<Vec<_>>() })
+            }
             "release_get" => release(&n.social.release(id(p, "rid")?).await.context("not found")?),
             "releases" => { let (v, checked) = n.social.find(&want(p)?, limit).await; json!({ "releases": v.iter().map(release).collect::<Vec<_>>(), "checked": checked as f64 / 65536.0 }) }
             "subscribe" => json!({ "sid": n.social.subscribe(topic(p)?) }),

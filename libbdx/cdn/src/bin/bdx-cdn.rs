@@ -1,4 +1,5 @@
 //! bdx-cdn ADDRESS QUERY...          searches a copy
+//! bdx-cdn ADDRESS --peers INFOHASH   peers that had it when it was found
 //! bdx-cdn ADDRESS --answers QUERIES N   first N answers to each query of a file, a line of infohash:peers
 //! bdx-cdn ADDRESS --time QUERIES N   times the first N queries of a file, each word read for the first time
 use anyhow::{bail, Result};
@@ -13,6 +14,14 @@ fn main() -> Result<()> {
     let c = Cdn::open(&a[0], None)?;
     eprintln!("open {:.0?}: {} torrents", t.elapsed(), c.circle.parts.iter().map(|p| p.meta.torrents as u64).sum::<u64>());
     if a[1] == "--time" { return time(&c, &a[2], a[3].parse()?); }
+    if a[1] == "--peers" {
+        let ih: Vec<u8> = (0..20).map(|i| Ok(u8::from_str_radix(a[2].get(i * 2..i * 2 + 2).unwrap_or("?"), 16)?)).collect::<Result<_>>()?;
+        let t = Instant::now();
+        let l = c.addresses(&ih.try_into().unwrap())?;
+        eprintln!("{:.0?}", t.elapsed());
+        for p in l { println!("{p}"); }
+        return Ok(());
+    }
     if a[1] == "--answers" {
         for q in std::fs::read_to_string(&a[2])?.lines() {
             let f = c.find(&Query::parse(q), a[3].parse()?)?;

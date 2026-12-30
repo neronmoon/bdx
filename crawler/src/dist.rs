@@ -162,6 +162,8 @@ pub fn filter_fetcher(url: String, secs: u64, set: impl Fn(Bloom) + Send + 'stat
 /// One metadata log line (the crawler's format) from a verified info dict.
 fn meta_line(ih: &[u8; 20], info: &[u8], via: &str, np: u64, pa: &[String], t: u64) -> Option<String> {
     let m = crate::meta::parse(info)?;
+    let from: Vec<std::net::SocketAddr> = pa.iter().filter_map(|a| a.parse().ok()).collect();
+    if !crate::nets::keep(&m, &from) { return Some(json!({"ih": hex(ih)}).to_string()); }
     Some(json!({"ih": hex(ih), "name": m.name, "plen": m.piece_len, "t": t, "via": via, "np": np, "pa": pa.iter().take(8).collect::<Vec<_>>(),
         "files": m.files.iter().enumerate().map(|(i, (p, l))| match m.roots.get(i).filter(|r| !r.is_empty()) {
             Some(r) => json!([p, l, r]), None => json!([p, l]) }).collect::<Vec<_>>()}).to_string())

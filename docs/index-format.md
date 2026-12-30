@@ -19,6 +19,7 @@ object before it answers the first request for a range of it, so pieces must be 
 | `tor` | the first group of each torrent, u32 | number of the torrent × 4 |
 | `live` | peers of each torrent, u8 | number of the torrent |
 | `hint` | words for correcting typos | page by the crc32 of a word, or of a word without one letter |
+| `addr` | peers of each torrent; only in copies, and may be missing | page by the infohash |
 
 **Torrents are numbered from the most popular one**, and groups follow them. The start of any list is what people want.
 
@@ -48,6 +49,18 @@ for each word with a list: u32 count, u40 place in post, u32 length
 Words themselves are not stored. Two words with one hash give two entries; the records show which was meant.
 
 Entries of `hint`, with the dictionary: `str word | u8 number of groups`, on the scale of peers.
+
+### Pages of `addr`, 4096 bytes
+
+Up to 4 peers that had the torrent when it was found. A client can try them before the DHT and trackers answer: after three days
+one of them still answers for a quarter of all torrents. A search does not read this file, and nodes do not keep it.
+
+```
+page  = bytes 8–11 of the infohash, big-endian × pages >> 32
+entry = bytes 12–17 of the infohash | u8 n | n × (IPv4, u16 port, both big-endian)
+```
+
+Entries go one after another up to the end of the page or to one with `n` = 0. What did not fit is left out.
 
 ### Lists in `post`
 

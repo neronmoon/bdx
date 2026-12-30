@@ -12,9 +12,9 @@ server at all.
 | | What it is | Works on |
 |---|---|---|
 | [qBittorrent plugin](libbdx/plugin) | search inside qBittorrent; one Python file | where qBittorrent does |
-| [`bdx-desktop`](client-rs/desktop) | an application: search, play while downloading, download | Linux; Windows and macOS untested |
-| `bdx` | the same in a terminal, also for scripts | Linux; Windows and macOS untested |
-| `bdx-music`, `bdx-video` | terminal players that pick the best version of a song or film | Linux; Windows and macOS untested |
+| [`bdx-desktop`](client-rs/desktop) | an application: search, play while downloading, download | Linux; Windows and macOS experimental |
+| `bdx` | the same in a terminal, also for scripts | Linux; Windows and macOS experimental |
+| `bdx-music`, `bdx-video` | terminal players that pick the best version of a song or film | Linux; Windows and macOS experimental |
 
 There are no ready-made builds of the programs yet. You need [Rust](https://rustup.rs), a C compiler and, for playing, [mpv](https://mpv.io).
 
@@ -44,7 +44,7 @@ swarm see your address, as with any BitTorrent client. bdx itself collects nothi
 | Part | State |
 |---|---|
 | Crawler, index on a CDN, terminal clients | in use |
-| `bdx-desktop` | in use, young |
+| `bdx-desktop` | in use |
 | qBittorrent plugin | works with qBittorrent 5; not released yet |
 | [libbdx](libbdx): the network of nodes, releases, chats, subscriptions | an experiment. Passes its tests with up to 1000 nodes on one machine; has not run on a live network |
 

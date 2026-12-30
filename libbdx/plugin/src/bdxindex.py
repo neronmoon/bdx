@@ -5,7 +5,7 @@ from itertools import accumulate
 PAGE, SECTOR, SLOTS, BLOCK = 2048, 8192, 256, 1024
 PIECE = 16 << 20
 WHOLE, WORD_MAX, LAST = 64 << 10, 40, 0xffffffff
-RULES = 1
+RULES = 2  # 2: also "word_4" for a digit that stands alone after a word
 
 # letters with diacritics by what they fold to
 _LATIN = """ss:ß a:àáâãäåāăąǎǟǡǻȁȃȧḁạảấầẩẫậắằẳẵặ ae:æ c:çćĉċčḉ e:èéêëēĕėęěȅȇȩḕḗḙḛḝẹẻẽếềểễệ i:ìíîïĩīĭįıǐȉȋḭḯỉị d:ðďđḋḍḏḑḓ n:ñńņňŋǹṅṇṉṋ o:òóôõöøōŏőơǒǫǭȍȏȫȭȯȱṍṏṑṓọỏốồổỗộớờởỡợ u:ùúûüũūŭůűųưǔǖǘǚǜȕȗṳṵṷṹṻụủứừửữự y:ýÿŷȳẏẙỳỵỷỹ th:þ g:ĝğġģǧǵḡ h:ĥħȟḣḥḧḩḫẖ j:ĵǰ k:ķǩḱḳḵ l:ĺļľłḷḹḻḽ oe:œ r:ŕŗřȑȓṙṛṝṟ s:śŝşšșṡṣṥṧṩ t:ţťŧțṫṭṯṱẗ w:ŵẁẃẅẇẉẘ z:źżžẑẓẕ b:ḃḅḇ f:ḟ m:ḿṁṃ p:ṕṗ v:ṽṿ x:ẋẍ"""
@@ -25,11 +25,12 @@ _KINDS = {e: k for k, es in {
     "archive": "zip rar 7z gz tar xz bz2 zst"}.items() for e in es.split()}
 
 
-def words(s):
+def words(s, least=2):
+    """least: 1 keeps single letters and digits, which the index has only as pairs()"""
     out = []
     for w in _WORD.findall(s.lower().translate(_FOLD)):
         if not _HAS_CJK.search(w):
-            if len(w) > 1: out.append(w)
+            if len(w) >= least: out.append(w)
             continue
         for r in _RUNS.findall(w):
             if not _HAS_CJK.match(r):
@@ -46,6 +47,11 @@ def keys(ws):
     """Words as they stand in the index."""
     ws = {w[:WORD_MAX] for w in ws}
     return ws | {w[:3] for w in ws if _SEASON.match(w)}
+
+
+def pairs(s):
+    """rocky_4 of "Rocky 4"; folders and files are apart"""
+    return [f"{a[:WORD_MAX]}_{b}" for p in s.split("/") for v in [words(p, 1)] for a, b in zip(v, v[1:]) if len(b) == 1 and b in "0123456789" and len(a) > 1]
 
 
 def kind(path):
@@ -78,14 +84,14 @@ class Query:
     def matches(self, g):
         """Files of a group that answer. The words may stand in the torrent's name and in the path, a phrase in one of them."""
         seq = words(g["name"])
-        has = keys(seq)
+        has = keys(seq).union(pairs(g["name"]))
         if any(w in has for w in self.without): return []
         left = [t for t in self.terms if not any(x in has for x in self.any(t))]
         if not left and not self.without and not self.phrases: return g["files"]
         out = []
         for f in g["files"]:
             fseq = words(f["path"])
-            fhas = keys(fseq)
+            fhas = keys(fseq).union(pairs(f["path"]))
             if (all(kind(f["path"]) == t[5:] if t.startswith("kind:") else str(f["size"]) == t[5:].lstrip("0") if t.startswith("size:") else any(x in fhas for x in self.any(t)) for t in left)
                     and not any(w in fhas for w in self.without)
                     and all(any(s[i:i + len(p)] == p for s in (seq, fseq) for i in range(len(s) - len(p) + 1)) for p in self.phrases)):
@@ -189,7 +195,7 @@ def _before(toc, x):
 class Index:
     def __init__(self, files, meta, dictionary):
         m = json.loads(meta) if isinstance(meta, (str, bytes)) else meta
-        if m["v"] != 1 or m["rules"] != RULES or m["dict"] != zlib.crc32(dictionary): raise ValueError("an index of another version")
+        if m["v"] != 1 or not 1 <= m["rules"] <= RULES or m["dict"] != zlib.crc32(dictionary): raise ValueError("an index of another version")
         self.files, self.meta, self.dict = files, m, dictionary
         self.rounds = self.reads = self.bytes = 0
 
@@ -273,7 +279,8 @@ class Index:
         if isinstance(q, str): q = Query(q)
         self.rounds = self.reads = self.bytes = 0
         if not q.terms: return [], False
-        flat = iter(self._lists([x for t in q.terms for x in q.any(t)]))
+        # an old index has no pairs: the word alone leads to the records, and they tell
+        flat = iter(self._lists([x.partition("_")[0] if self.meta["rules"] < 2 else x for t in q.terms for x in q.any(t)]))
         sets = [[l for _ in q.any(t) for l in next(flat)] for t in q.terms]
         if not all(sets): return [], False
         sets.sort(key=lambda s: sum(l.count for l in s))
@@ -404,6 +411,20 @@ def written(s):
         l = translit(t)
         if l and t not in held and not t.startswith(("kind:", "size:")): q.ways[t] = [l]
     return q
+
+
+def numbered(s):
+    """The same with single digits kept: "rocky 4" asks for rocky_4 or rocky4; None when there is nothing to keep"""
+    q = written(s)
+    kept = " / ".join(" ".join("/" if w.startswith(("-", "kind:", "size:")) else w for w in p.split()) for p in re.split('["“”„«»]', s))
+    found = pairs(kept)
+    for p in found:
+        w, _, d = p.partition("_")
+        q.terms = [t for t in q.terms if t != w]
+        if p not in q.terms: q.terms.append(p)
+        l = translit(w)
+        q.ways[p] = [w + d] + ([f"{l}_{d}", l + d] if l else [])
+    return q if found else None
 
 
 def doubts(s):

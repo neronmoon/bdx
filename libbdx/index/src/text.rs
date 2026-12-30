@@ -136,13 +136,26 @@ fn split_word(w: &[char], min: usize, out: &mut Vec<String>) {
 }
 
 /// Version of the rules that make words: stored with an index, both sides must use the same.
-pub const RULES: u32 = 1;
+/// 2: also "word_4" for a digit that stands alone after a word.
+pub const RULES: u32 = 2;
 /// Longer words are cut: these are hashes and names without spaces.
 pub const WORD_MAX: usize = 40;
 
 /// A word as it stands in the index.
 pub fn key(w: &str) -> &str {
     match w.char_indices().nth(WORD_MAX) { Some((i, _)) => &w[..i], None => w }
+}
+
+/// "rocky_4" of "Rocky 4": digits that stand alone are not words, only a word with one is. Folders and files are apart.
+pub fn pairs(s: &str) -> Vec<String> {
+    let mut out = vec![];
+    if !s.bytes().any(|b| b.is_ascii_digit()) { return out; }
+    for part in s.split('/') {
+        for w in words_of(part, 1).windows(2) {
+            if w[1].len() == 1 && w[1].as_bytes()[0].is_ascii_digit() && w[0].chars().nth(1).is_some() { out.push(format!("{}_{}", key(&w[0]), w[1])); }
+        }
+    }
+    out
 }
 
 /// s01 of s01e02: a season is found by its number too.
@@ -247,6 +260,7 @@ mod tests {
         assert_eq!(words("Amélie STRAßE"), ["amelie", "strasse"]);
         assert_eq!(words("Ёлка_2.S01E02 a [1080p]"), ["елка", "s01e02", "1080p"]);
         assert_eq!(words("進撃の巨人x"), ["進撃", "撃の", "の巨", "巨人"]);
+        assert_eq!(pairs("Rocky 4 (1985) DTS 5.1/2 Fast/Брат-2.mkv"), ["rocky_4", "dts_5", "брат_2"]);
         assert_eq!(translit("матрица").as_deref(), Some("matritsa"));
         assert_eq!(osa_str("matrix", "martix", 2), 1);
     }

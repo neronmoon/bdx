@@ -183,14 +183,13 @@ impl Cdn {
     /// The rows of the second question come after those of the first; what it asked for is said.
     pub fn search(&self, text: &str, limit: usize) -> Result<(Found, Option<String>)> {
         let wide = bdx_index::vary::wider(text, limit);
-        let (mut a, b) = bdx_index::vary::both(text, limit, |q| self.find(q, wide), |f| f.hits.len(), |w| self.near(w))?;
+        let (mut a, b) = bdx_index::vary::both(text, limit, self.circle.parts.iter().any(|p| p.meta.rules > 1), |q| self.find(q, wide), |f| f.hits.len(), after, |w| self.near(w))?;
         bdx_index::vary::order(text, &mut a.hits);
         let Some((b, said)) = b else { a.more |= a.hits.len() > limit; a.hits.truncate(limit); return Ok((a, None)) };
         let n = a.hits.len();
-        for h in b.hits { if a.hits.iter().all(|x| x.ih != h.ih) { a.hits.push(h); } }
-        a.more |= b.more || a.hits.len() > limit;
+        a = after(a, b);
+        a.more |= a.hits.len() > limit;
         a.hits.truncate(limit);
-        (a.rounds, a.reads, a.bytes) = (a.rounds + b.rounds, a.reads + b.reads, a.bytes + b.bytes);
         let said = (a.hits.len() > n).then_some(said);
         Ok((a, said))
     }
@@ -205,6 +204,14 @@ impl Cdn {
         let Some(p) = self.circle.parts.iter().max_by_key(|p| p.meta.torrents) else { return Ok(vec![vec![]; words.len()]) };
         Search::new(&Part { cdn: self, path: p.path.clone() }, &p.meta).hints(words)
     }
+}
+
+/// The answer to one more question: its new rows go after those that are there.
+fn after(mut a: Found, b: Found) -> Found {
+    for h in b.hits { if a.hits.iter().all(|x| x.ih != h.ih) { a.hits.push(h); } }
+    a.more |= b.more;
+    (a.rounds, a.reads, a.bytes) = (a.rounds + b.rounds, a.reads + b.reads, a.bytes + b.bytes);
+    a
 }
 
 /// Answers of several indexes as one: by popularity, each torrent once.

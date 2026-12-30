@@ -50,7 +50,7 @@ impl Circle {
     pub fn sign_without(parts: Vec<Part>, records: Option<Records>, gone: &[[u8; 20]], time: i64, key: &SigningKey) -> Vec<u8> {
         let list = parts.iter().map(|p| {
             let m = &p.meta;
-            let vals = [m.dict as i64, m.files as i64, m.groups as i64, m.hint_pages as i64, crate::text::RULES as i64, m.sectors as i64, m.term_pages as i64, m.torrents as i64, 1];
+            let vals = [m.dict as i64, m.files as i64, m.groups as i64, m.hint_pages as i64, m.rules as i64, m.sectors as i64, m.term_pages as i64, m.torrents as i64, 1];
             let mut d = B::dict([
                 ("files", B::List(p.pieces.iter().map(|f| B::List(vec![B::str(&f.name), B::Int(f.size as i64), B::str(f.sha256)])).collect())),
                 ("meta", B::Dict(META.iter().zip(vals).map(|(k, v)| (k.as_bytes().to_vec(), B::Int(v))).collect())),
@@ -97,7 +97,7 @@ mod tests {
     #[test]
     fn signature() {
         let k = SigningKey::from_bytes(&[7; 32]);
-        let meta = Meta { dict: crate::codec::dict_id(), torrents: 5, term_pages: 64, ..Default::default() };
+        let meta = Meta { rules: crate::text::RULES, dict: crate::codec::dict_id(), torrents: 5, term_pages: 64, ..Default::default() };
         let raw = Circle::sign(vec![Part { path: "ix/a".into(), meta, pieces: vec![Piece { name: "rec.000.bin".into(), size: 9, sha256: [1; 32] }], btih: Some([5; 20]) }], Some(Records::new(vec![[3; 32]; 256])), 100, &k);
         let c = Circle::read(&raw).unwrap();
         assert_eq!((c.time, c.parts[0].meta.torrents, c.parts[0].pieces[0].size), (100, 5, 9));

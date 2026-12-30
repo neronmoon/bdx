@@ -236,6 +236,7 @@ pub fn group_words(name: &[u8], files: &[FileRef], out: &mut std::collections::H
             if let Some(s) = text::season(k) { if !out.contains(s) { out.insert(s.to_string()); } }
             if !out.contains(k) { out.insert(k.to_string()); }
         }
+        out.extend(text::pairs(&String::from_utf8_lossy(s)));
     };
     add(name);
     let mut dir: &[u8] = b"";

@@ -277,7 +277,21 @@ impl Asker {
     pub async fn search_where(&self, text: &str, conds: &[bdx_index::fields::Cond], limit: usize, tell: Option<mpsc::UnboundedSender<Vec<Hit>>>) -> (Answer, Option<String>) {
         use bdx_index::vary;
         let wide = vary::wider(text, limit);
-        let mut a = self.watch(&vary::written(text).with(conds), wide, tell).await;
+        let plain = vary::written(text).with(conds);
+        let mut a = match vary::numbered(text) {
+            None => self.watch(&plain, wide, tell).await,
+            // both at once: one after the other could take twice as long
+            Some(q) => {
+                let q = q.with(conds);
+                let (mut a, b) = tokio::join!(self.watch(&q, wide, tell), self.watch(&plain, wide, None));
+                if a.hits.len() < vary::FEW.min(limit) {
+                    for h in b.hits { if a.hits.iter().all(|x| x.ih != h.ih) { a.hits.push(h); } }
+                    a.more |= b.more;
+                    a.checked = a.checked.min(b.checked);
+                }
+                a
+            }
+        };
         vary::order(text, &mut a.hits);
         let d = vary::doubts(text);
         let mut said = None;

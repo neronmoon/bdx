@@ -34,7 +34,8 @@ pub trait Files: Sync {
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct Meta { pub dict: u32, pub torrents: u32, pub groups: u64, pub files: u64, pub sectors: u32, pub term_pages: u32, pub hint_pages: u32 }
+pub struct Meta { /// of the words in it: text::RULES, or older
+    pub rules: u32, pub dict: u32, pub torrents: u32, pub groups: u64, pub files: u64, pub sectors: u32, pub term_pages: u32, pub hint_pages: u32 }
 
 impl Meta {
     pub fn parse(s: &str) -> Result<Meta> {
@@ -44,9 +45,9 @@ impl Meta {
 
     pub fn new(get: impl Fn(&str) -> Option<u64>) -> Result<Meta> {
         let n = |k: &str| get(k).with_context(|| format!("no {k}"));
-        if n("v")? != 1 || n("rules")? != text::RULES as u64 { bail!("an index of another version"); }
+        if n("v")? != 1 || !(1..=text::RULES as u64).contains(&n("rules")?) { bail!("an index of another version"); }
         if n("dict")? != dict_id() as u64 { bail!("an index with another dictionary"); }
-        Ok(Meta { dict: dict_id(), torrents: n("torrents")? as u32, groups: n("groups")?, files: n("files")?, sectors: n("sectors")? as u32, term_pages: n("term_pages")? as u32, hint_pages: n("hint_pages")? as u32 })
+        Ok(Meta { rules: n("rules")? as u32, dict: dict_id(), torrents: n("torrents")? as u32, groups: n("groups")?, files: n("files")?, sectors: n("sectors")? as u32, term_pages: n("term_pages")? as u32, hint_pages: n("hint_pages")? as u32 })
     }
 }
 
@@ -188,7 +189,9 @@ struct Has { words: std::collections::HashSet<String>, seq: Vec<String> }
 impl Has {
     fn new(s: &str) -> Has {
         let seq = text::words(s);
-        Has { words: seq.iter().map(|w| text::key(w)).flat_map(|w| [Some(w), text::season(w)]).flatten().map(|w| w.to_string()).collect(), seq }
+        let mut words: std::collections::HashSet<String> = seq.iter().map(|w| text::key(w)).flat_map(|w| [Some(w), text::season(w)]).flatten().map(|w| w.to_string()).collect();
+        words.extend(text::pairs(s));
+        Has { words, seq }
     }
 }
 
@@ -324,7 +327,11 @@ impl<'a> Search<'a> {
     pub fn find(&mut self, q: &Query, limit: usize) -> Result<Found> {
         let mut out = Found::default();
         if q.terms.is_empty() { return Ok(out); }
-        let words: Vec<&str> = q.terms.iter().flat_map(|t| t.any.iter().map(|w| w.as_str())).collect();
+        let words: Vec<&str> = q.terms.iter().flat_map(|t| t.any.iter().map(|w| match w.split_once('_') {
+            // an old index does not have these: the word alone leads to the records, and they tell
+            Some((w, _)) if self.meta.rules < 2 => w,
+            _ => w,
+        })).collect();
         let mut all = self.lists(&words)?.into_iter();
         // one set of lists for each word
         let mut sets: Vec<Vec<List>> = q.terms.iter().map(|t| all.by_ref().take(t.any.len()).flatten().collect::<Vec<_>>()).collect();

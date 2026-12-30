@@ -52,6 +52,22 @@ pub fn written(text: &str) -> Query {
     q
 }
 
+/// The same with single digits kept: "rocky 4" asks for "rocky_4" or "rocky4". None when there is nothing to keep.
+pub fn numbered(text: &str) -> Option<Query> {
+    let mut q = written(text);
+    // what is not a word of a name parts its neighbours
+    let kept: String = text.split(['"', '“', '”', '„', '«', '»']).flat_map(|s| s.split_whitespace().map(|w| if plain(w) && !w.starts_with('-') { w } else { "/" }).chain(["/"])).collect::<Vec<_>>().join(" ");
+    let mut some = false;
+    for p in text::pairs(&kept) {
+        let (w, d) = p.split_once('_').expect("a pair");
+        let any: Vec<String> = std::iter::once(w.to_string()).chain(text::translit(w)).flat_map(|w| [format!("{w}_{d}"), format!("{w}{d}")]).collect();
+        q.terms.retain(|t| t.any[0] != w);
+        if !q.terms.iter().any(|t| t.any == any) { q.terms.push(Term { any }); }
+        some = true;
+    }
+    some.then_some(q)
+}
+
 /// Words that the index has to be asked about before second().
 pub fn doubts(text: &str) -> Vec<String> {
     let mut v = vec![];
@@ -116,9 +132,17 @@ pub fn order(text: &str, hits: &mut [crate::search::Hit]) {
     });
 }
 
-/// Both questions one after the other; ask and near go to whatever index there is.
-pub fn both<F>(text: &str, limit: usize, mut ask: impl FnMut(&Query) -> Result<F>, rows: impl Fn(&F) -> usize, near: impl FnOnce(&[&str]) -> Result<Vec<Vec<Near>>>) -> Result<(F, Option<(F, String)>)> {
+/// All questions one after the other; ask and near go to whatever index there is, join puts the second answer after the first.
+/// pairs: the index has them; an old one would have to look through all records of the word.
+pub fn both<F>(text: &str, limit: usize, pairs: bool, mut ask: impl FnMut(&Query) -> Result<F>, rows: impl Fn(&F) -> usize, join: impl Fn(F, F) -> F, near: impl FnOnce(&[&str]) -> Result<Vec<Vec<Near>>>) -> Result<(F, Option<(F, String)>)> {
+    let mut first = None;
+    if let Some(q) = numbered(text).filter(|_| pairs) {
+        let f = ask(&q)?;
+        if rows(&f) >= FEW.min(limit) { return Ok((f, None)); }
+        first = Some(f);
+    }
     let one = ask(&written(text))?;
+    let one = match first { Some(f) => join(f, one), None => one };
     if rows(&one) >= FEW.min(limit) { return Ok((one, None)); }
     let d = doubts(text);
     if d.is_empty() { return Ok((one, None)); }
@@ -142,6 +166,10 @@ mod tests {
     fn ways() {
         let have = [("война", 5000), ("interstellar", 9000), ("ubuntu", 700), ("брат", 800), ("ghbdtn", 0), ("chernobyl", 4000), ("чернобыль", 3000)];
         assert_eq!(written("Брат 2").terms[0].any, ["брат", "brat"]);
+        let n = |t: &str| numbered(t).map(|q| q.terms.into_iter().map(|t| t.any.join("|")).collect::<Vec<_>>());
+        assert_eq!(n("Rocky 4 1080p").unwrap(), ["1080p", "rocky_4|rocky4"]);
+        assert_eq!(n("брат 2").unwrap(), ["брат_2|брат2|brat_2|brat2"]);
+        assert_eq!((n("rocky -4"), n("rocky kind:video 4"), n("rocky 12"), n("4")), (None, None, None, None));
         assert_eq!(try_with("ds,jq djqyf", &[("война", 5), ("выбой", 7)]).unwrap().1, "выбой война");
         assert_eq!(try_with("штеуку", &have), None);
         assert_eq!(other_layout("ds,jq kind:video"), "выбой kind:video");

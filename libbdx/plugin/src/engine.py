@@ -51,7 +51,13 @@ class Copy:
 
     def search(self, text, limit=100, tell=None):
         """The query as a person typed it: when little is found, also in another layout, transliterated, with typos corrected."""
-        got, more = self.find(written(text), limit, tell)
+        # an old index would have to look through all records of the word
+        first = numbered(text) if any(p.meta["rules"] > 1 for p in self.parts) else None
+        got, more = self.find(first, limit, tell) if first else ([], False)
+        if len(got) < FEW:
+            had = {h["ih"] for h in got}
+            new, m = self.find(written(text), limit, tell and (lambda h: h["ih"] in had or tell(h)))
+            got, more = (got + [h for h in new if h["ih"] not in had])[:limit], more or m
         d = doubts(text) if len(got) < FEW else []
         q = second(text, max(self.parts, key=lambda p: p.meta["torrents"]).near(d)) if d else None
         if q:

@@ -121,6 +121,9 @@ fn find(dir: &str, q: &str) -> Result<()> {
     Ok(())
 }
 
+/// A query as it is asked first.
+fn typed(q: &str) -> Query { bdx_index::vary::numbered(q).unwrap_or_else(|| Query::parse(q)) }
+
 /// Every record against the dump, then every query against a scan of all records.
 fn check(dir: &str, queries: &str, dumps: &[PathBuf]) -> Result<()> {
     use rayon::prelude::*;
@@ -147,20 +150,20 @@ fn check(dir: &str, queries: &str, dumps: &[PathBuf]) -> Result<()> {
     let (mut times, mut bad, mut some, mut kb, mut rounds) = (vec![], 0, 0, vec![], vec![]);
     // words of every group, made from records only: a scan of all names for each query would take hours
     let has: Vec<Vec<u32>> = all.par_iter().map(|g| {
-        let mut v: Vec<u32> = std::iter::once(&g.name).chain(g.files.iter().map(|f| &f.path)).flat_map(|s| text::words(s)).flat_map(|w| { let k = text::key(&w); [Some(codec::crc(k.as_bytes())), text::season(k).map(|s| codec::crc(s.as_bytes()))] }).flatten().collect();
+        let mut v: Vec<u32> = std::iter::once(&g.name).chain(g.files.iter().map(|f| &f.path)).flat_map(|s| text::words(s).into_iter().chain(text::pairs(s))).flat_map(|w| { let k = text::key(&w); [Some(codec::crc(k.as_bytes())), text::season(k).map(|s| codec::crc(s.as_bytes()))] }).flatten().collect();
         v.sort_unstable();
         v.dedup();
         v
     }).collect();
     for q in &qs {
-        let query = Query::parse(q);
-        let need: Vec<u32> = query.terms.iter().filter(|t| !t.any[0].contains(':')).map(|t| codec::crc(t.any[0].as_bytes())).collect();
+        let query = typed(q);
+        let need: Vec<Vec<u32>> = query.terms.iter().filter(|t| !t.any[0].contains(':')).map(|t| t.any.iter().map(|w| codec::crc(w.as_bytes())).collect()).collect();
         let t = Instant::now();
         let f = Search::new(&d, &m).find(&query, LIMIT)?;
         times.push(t.elapsed().as_secs_f64() * 1000.0);
         kb.push(f.bytes as f64 / 1000.0);
         rounds.push(f.rounds as f64);
-        let hits: Vec<(u32, Vec<u32>)> = all.par_iter().zip(&has).filter_map(|(g, has)| { if need.iter().any(|w| has.binary_search(w).is_err()) { return None; } let v = query.matches(g); if v.is_empty() || query.terms.is_empty() { None } else { Some((g.tid, v.iter().map(|i| g.files[*i].no).collect())) } }).collect();
+        let hits: Vec<(u32, Vec<u32>)> = all.par_iter().zip(&has).filter_map(|(g, has)| { if need.iter().any(|t| t.iter().all(|w| has.binary_search(w).is_err())) { return None; } let v = query.matches(g); if v.is_empty() || query.terms.is_empty() { None } else { Some((g.tid, v.iter().map(|i| g.files[*i].no).collect())) } }).collect();
         let mut want: Vec<(u32, Vec<u32>)> = vec![];
         for (tid, f) in hits { match want.last_mut() { Some(w) if w.0 == tid => w.1.extend(f), _ => want.push((tid, f)) } }
         let more = want.len() > LIMIT;
@@ -259,7 +262,7 @@ fn time(dir: &str, queries: &str, limit: usize) -> Result<()> {
 fn answers(dir: &str, queries: &str) -> Result<()> {
     let (d, m) = Disk::open(Path::new(dir))?;
     for q in read_queries(queries)? {
-        let f = Search::new(&d, &m).find(&Query::parse(&q), 100)?;
+        let f = Search::new(&d, &m).find(&typed(&q), 100)?;
         let hits: Vec<_> = f.hits.iter().map(|h| serde_json::json!([hex(&h.ih), h.name, h.peers, h.size, h.time, h.files.iter().map(|f| (f.no, &f.path, f.size)).collect::<Vec<_>>()])).collect();
         println!("{}", serde_json::json!([q, f.more, f.rounds, f.reads, hits]));
     }

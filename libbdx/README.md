@@ -53,6 +53,9 @@ leave there does not leave at all, and if the address is gone the node does not 
 routes them so; an interface always does. With `proxy="socks5h://127.0.0.1:1080"` (or `http://`) only copies are asked, names of hosts included:
 the network of nodes needs UDP and is off. Without a proxy names are looked up by the system. `Cdn::open_by` takes the same settings.
 
+**Memory.** About 80 MB for searches over a copy, of them `memory` bytes (32 MB) for what was read lately; a node that fills its space takes
+up to 450 MB for a while. What is not needed goes back to the system every half a minute.
+
 The library has no address of a copy in it: the application gives them. The C interface is `api/bdx.h`, five functions. The method
 `http` opens the same methods, RSS and Torznab on 127.0.0.1, with a token.
 

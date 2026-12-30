@@ -218,6 +218,9 @@ impl Node {
             if n.stop.load(Relaxed) { return; }
             n.save();
         } });
+        let w = Arc::downgrade(&n);
+        // searches leave holes in memory that nobody returns
+        tokio::spawn(async move { while w.upgrade().is_some_and(|n| !n.stop.load(Relaxed)) { tokio::time::sleep(Duration::from_secs(30)).await; let _ = tokio::task::spawn_blocking(crate::store::trim).await; } });
         if o.open {
             let (w, way) = (Arc::downgrade(&n), o.way);
             tokio::spawn(async move { loop {

@@ -155,6 +155,7 @@ def checks(n):
     assert n.call("suggest", text="ujh")["texts"] == [] and n.call("suggest", text="ufh")["texts"] == ["гарри"], n.call("suggest", text="ufh")
     r = n.call("configure", upload=50000, battery=True)
     assert r["upload"] == 50000 and r["resting"] and not n.call("configure", battery=False)["resting"], r
+    assert n.call("configure", memory=8 << 20)["memory"] == 8 << 20
     r = n.call("configure", role="client")
     assert r["disk"] == 0 and r["crawl"] == 0, r
     r = n.call("configure", role="node", disk=1 << 30)

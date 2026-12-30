@@ -29,6 +29,8 @@ const MEM: usize = 2000;
 const MEM_BYTES: usize = 16 << 20;
 /// A query stops after so many reads of a layer: a node owes its neighbours an answer, not its disk.
 const BUDGET: u32 = 400;
+/// Torrents in memory at once while a layer is made.
+const BATCH: usize = 4000;
 
 #[derive(Clone, Copy)]
 struct Key { ih: Ih, sum: Sum, tid: u32 }
@@ -73,6 +75,12 @@ impl Layer {
         }
         Tor::of(&gs).context("no such torrent")
     }
+}
+
+/// The memory of a layer that was just made goes back to the system: glibc would keep it for the next time.
+pub fn trim() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    { extern "C" { fn malloc_trim(pad: usize) -> i32; } unsafe { malloc_trim(0); } }
 }
 
 /// A torrent of the journal, ready to be searched.
@@ -411,7 +419,7 @@ impl Store {
         if m.order.is_empty() && old.is_empty() && taken.is_empty() { return Ok(()); }
         let dir = self.dir.join(id.to_string());
         let made = if m.order.is_empty() { None } else {
-            build::build(&m, &dir, 20_000)?;
+            build::build(&m, &dir, BATCH)?;
             let mut keys = vec![];
             for (tid, o) in m.order.iter().enumerate() {
                 let sum = if o.2 == FRESH { m.fresh[o.3 as usize].sum } else { m.layers[o.2 as usize].at(&o.1).unwrap().sum };
@@ -459,6 +467,8 @@ impl Store {
         drop((s, log));
         let _ = std::fs::remove_file(self.dir.join(format!("journal.{before}")));
         for l in old { l.over.store(true, SeqCst); l.leave(); }
+        drop((m, taken));
+        trim();
         Ok(())
     }
 

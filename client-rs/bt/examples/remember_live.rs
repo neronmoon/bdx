@@ -1,7 +1,8 @@
 //! Is it worth remembering, between runs, the peers that gave good data? On live torrents:
 //!   remember_live learn DIR < LIST      infohashes; downloads up to 8 MB of each and keeps in DIR its metadata and its good peers
-//!   remember_live ask DIR > out.tsv     later: infohash, how many are remembered, s to the first block with them, without them
-//! Both ways use the DHT and trackers as usual; which goes first changes from torrent to torrent. At the end, on stderr: how
+//!   remember_live ask DIR 0|1 > out.tsv later: infohash, how many are remembered, with them or without, s to the first block
+//! Both ways use the DHT and trackers as usual. Peers often refuse whoever comes back at once, so a run asks each torrent one
+//! way only: half of them with, half without; the run with the other number, some time later, asks them the other way. At the end, on stderr: how
 //! often dials succeed to peers that PEX calls reachable and to others.
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -60,18 +61,17 @@ async fn main() {
         let mut all: Vec<[u8; 20]> = std::fs::read_dir(&dir).unwrap().filter_map(|e| bt::unhex(e.ok()?.file_name().to_str()?)).collect();
         all.sort();
         for ih in &all { let h = bt::hex(ih); put(&dir.join(&h), &tmp.join("with").join(&h), &["info", "peers"]); put(&dir.join(&h), &tmp.join("without").join(&h), &["info"]); }
+        let turn: usize = a[3].parse().unwrap();
         let (w, o) = (bt::Session::start(tmp.join("with"), 0).await.unwrap(), bt::Session::start(tmp.join("without"), 0).await.unwrap());
         tokio::time::sleep(Duration::from_secs(8)).await;
         for (i, ih) in all.into_iter().enumerate() {
             let (w, o, dir, sem) = (w.clone(), o.clone(), dir.clone(), sem.clone());
             run.spawn(async move {
                 let _p = sem.acquire_owned().await;
-                let (x, y);
-                if i % 2 == 0 { x = first(&w, ih).await; tokio::time::sleep(Duration::from_secs(15)).await; y = first(&o, ih).await; }
-                else { y = first(&o, ih).await; tokio::time::sleep(Duration::from_secs(15)).await; x = first(&w, ih).await; }
+                let with = (i + turn) % 2 == 0;
+                let x = first(if with { &w } else { &o }, ih).await;
                 let n = std::fs::read_to_string(dir.join(bt::hex(&ih)).join("peers")).map_or(0, |p| p.lines().count());
-                let f = |x: Option<f64>| x.map_or("-".into(), |x| format!("{x:.2}"));
-                println!("{}\t{n}\t{}\t{}", bt::hex(&ih), f(x), f(y));
+                println!("{}\t{n}\t{}\t{}", bt::hex(&ih), if with { "with" } else { "without" }, x.map_or("-".into(), |x| format!("{x:.2}")));
             });
         }
         while run.join_next().await.is_some() {}

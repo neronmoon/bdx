@@ -32,7 +32,7 @@ pub struct Api { pub node: Arc<Node>, dir: PathBuf, /// Why it rests: traffic co
 fn s<'a>(p: &'a Value, k: &str) -> Result<&'a str> { p[k].as_str().with_context(|| format!("no {k}")) }
 fn id(p: &Value, k: &str) -> Result<Ih> { key_in(s(p, k)?).with_context(|| format!("a bad {k}")) }
 
-/// {"dir": …, "disk": bytes, "upload": bytes/s, "role": client (only asks)|node (keeps a part of the index and answers others)|helper (keeps nothing, looks for new torrents); without it and without "disk" it is a client: nobody takes part unasked, "port": n, "mirrors": [address or {url, key}], "join": [address], "connections": n, "crawl": packets/s, "trackers": [http://host:port that show all they have], "dht": bool, "router": bool,
+/// {"dir": …, "disk": bytes, "upload": bytes/s, "role": client (only asks)|node (keeps a part of the index and answers others)|helper (keeps nothing, looks for new torrents); without it and without "disk" it is a client: nobody takes part unasked, "port": n, "mirrors": [address or {url, key}], "join": [address], "connections": n, "crawl": packets/s, "trackers": [http://host:port that show all they have], "dht": bool, "router": bool, "memory": bytes of what was read lately (32 MB),
 ///  "address": our own address that everything is sent from, "interface": its name (Linux), "proxy": socks5h://… or http://… — what cannot leave that way does not leave; behind a proxy only copies are asked,
 ///  "publish": {"to": folder or https://host/bucket/prefix, "id", "secret", "region": for S3, "url": how others reach it, "every": s, "records": s an area of the records may lag behind (a week), 0: without records}}
 pub fn options(c: &Value) -> Result<Options> {
@@ -42,6 +42,7 @@ pub fn options(c: &Value) -> Result<Options> {
     match role { Some("auto" | "node") => {} Some("helper") => o.rules.limit = 0, Some("client") => { o.rules.limit = 0; o.work.packets = 0.0; o.open = false; } _ => bail!("a bad role") }
     if let Some(v) = n("disk")? { ensure!(v == 0 || !matches!(role, Some("helper" | "client")), "this role keeps nothing"); o.rules.limit = v; }
     if let Some(v) = n("upload")? { o.upload = v; }
+    if let Some(v) = n("memory")? { bdx_cdn::set_memory(v as usize); }
     if let Some(v) = n("port")? { o.port = v.try_into()?; }
     if let Some(v) = n("connections")? { o.most = v as usize; o.rules.links = o.rules.links.min(v as usize / 2); }
     if let Some(v) = c["crawl"].as_f64() { o.work.packets = v; }
@@ -150,7 +151,7 @@ impl Api {
             "configure" => {
                 let number = |k: &str| -> Result<Option<u64>> { match &p[k] { Value::Null => Ok(None), v => Ok(Some(v.as_u64().with_context(|| format!("a bad {k}"))?)) } };
                 let yes = |k: &str| -> Result<Option<bool>> { match &p[k] { Value::Null => Ok(None), v => Ok(Some(v.as_bool().with_context(|| format!("a bad {k}"))?)) } };
-                for k in p.as_object().context("no settings")?.keys() { ensure!(["role", "disk", "upload", "crawl", "metered", "battery"].contains(&k.as_str()), "{k} cannot be changed while the node works"); }
+                for k in p.as_object().context("no settings")?.keys() { ensure!(["role", "disk", "upload", "memory", "crawl", "metered", "battery"].contains(&k.as_str()), "{k} cannot be changed while the node works"); }
                 // as at the start; what is told besides it goes over it
                 let usual = Options::new(&self.dir);
                 let (space, walk) = match p["role"].as_str() { None if p["role"].is_null() => (None, None), Some("auto" | "node") => (Some(usual.rules.limit), Some(usual.work.packets)), Some("helper") => (Some(0), Some(usual.work.packets)), Some("client") => (Some(0), Some(0.0)), _ => bail!("a bad role") };
@@ -158,6 +159,7 @@ impl Api {
                 let crawl = match &p["crawl"] { Value::Null => None, v => Some(v.as_f64().filter(|c| *c >= 0.0).context("a bad crawl")?) }.or(walk);
                 ensure!(n.net.way().proxy.is_none() || disk.unwrap_or(0) == 0 && crawl.unwrap_or(0.0) == 0.0, "behind a proxy a node can only ask copies");
                 if let Some(v) = disk { n.keep.limit.store(v, Relaxed); }
+                if let Some(v) = number("memory")? { bdx_cdn::set_memory(v as usize); }
                 if let Some(v) = upload { n.served.meter.rate.store(v, Relaxed); }
                 if let (Some(v), Some(g)) = (crawl, &n.gather) { g.rate.store((v * 1000.0) as u64, Relaxed); }
                 {
@@ -165,7 +167,7 @@ impl Api {
                     *w = (metered.unwrap_or(w.0), battery.unwrap_or(w.1));
                     n.keep.rest.store(w.0 || w.1, Relaxed);
                 }
-                json!({ "disk": n.keep.limit.load(Relaxed), "upload": n.served.meter.rate.load(Relaxed), "crawl": n.gather.as_ref().map_or(0.0, |g| g.rate.load(Relaxed) as f64 / 1000.0), "resting": n.keep.rest.load(Relaxed) })
+                json!({ "disk": n.keep.limit.load(Relaxed), "upload": n.served.meter.rate.load(Relaxed), "memory": bdx_cdn::memory(), "crawl": n.gather.as_ref().map_or(0.0, |g| g.rate.load(Relaxed) as f64 / 1000.0), "resting": n.keep.rest.load(Relaxed) })
             }
             "search" => {
                 let q = v1::ask(p)?;

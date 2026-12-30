@@ -6,7 +6,7 @@ use bdx_index::build::{piece, Tor, PIECE};
 use bdx_index::circle::Circle;
 use bdx_index::search::{split, Files, Found, Hit, Query, Search, F};
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -16,13 +16,35 @@ const TRIES: usize = 4;
 const BUDGET: u32 = 500;
 const LIMIT: Duration = Duration::from_secs(20);
 
+static ASKED: AtomicUsize = AtomicUsize::new(0);
+static READ: AtomicUsize = AtomicUsize::new(0);
+
+/// Reads of all queries of the process so far, asked for and finished: what a progress bar is drawn from.
+pub fn reads() -> (usize, usize) {
+    let read = READ.load(Relaxed);
+    (ASKED.load(Relaxed).max(read), read)
+}
+
+/// How a query is run.
+#[derive(Clone)]
+pub struct How { /// reads in one index at most
+    pub budget: u32, /// once it is set, the query fails; what was asked for still comes and serves the next one
+    pub stop: Option<Arc<AtomicBool>> }
+impl Default for How { fn default() -> How { How { budget: BUDGET, stop: None } } }
+
 type Key = (String, u64, usize);
 
 /// Pieces that were read lately: queries share words, and the same query comes again.
 #[derive(Default)]
 struct Lately { map: HashMap<Key, Arc<Vec<u8>>>, order: VecDeque<Key>, bytes: usize }
 
-const KEEP: usize = 64 << 20;
+static KEEP: AtomicUsize = AtomicUsize::new(32 << 20);
+/// What a piece takes besides its bytes: its name twice, places in the map and in the order.
+const EACH: usize = 400;
+
+/// How much of what was read lately stays in memory, for each copy: 32 MB unless said otherwise.
+pub fn set_memory(bytes: usize) { KEEP.store(bytes, Relaxed); }
+pub fn memory() -> usize { KEEP.load(Relaxed) }
 
 struct Net { conns: Vec<reqwest::Client>, next: AtomicUsize, /// usual time of a read, ms
     usual: AtomicU64, lately: Mutex<Lately>, pub reads: AtomicU64, pub again: AtomicU64, pub bytes: AtomicU64 }
@@ -66,13 +88,16 @@ impl Net {
     }
 }
 
-struct Part<'a> { cdn: &'a Cdn, path: String }
+struct Part<'a> { cdn: &'a Cdn, path: String, stop: Option<&'a AtomicBool> }
 
 impl Files for Part<'_> {
     fn read(&self, what: &[(F, u64, usize)]) -> Result<Vec<Vec<u8>>> {
         let parts: Vec<Vec<(String, u64, usize)>> = what.iter().map(|&(f, at, n)| split(f, at, n)).collect();
         let net = &self.cdn.net;
-        self.cdn.rt.block_on(async {
+        let stopped = || self.stop.is_some_and(|s| s.load(Relaxed));
+        if stopped() { bail!("stopped"); }
+        let given_up = async { while !stopped() { tokio::time::sleep(Duration::from_millis(20)).await; } };
+        let all = async {
             let mut jobs = vec![];
             for p in &parts {
                 for (name, at, n) in p {
@@ -80,12 +105,15 @@ impl Files for Part<'_> {
                     let had = net.lately.lock().unwrap().map.get(&key).cloned();
                     let net = net.clone();
                     jobs.push(match had { Some(b) => Err(b), None => Ok(tokio::spawn(async move {
-                        let b = Arc::new(net.clone().read(key.0.clone(), Some((key.1, key.2))).await?);
+                        ASKED.fetch_add(1, Relaxed);
+                        let b = net.clone().read(key.0.clone(), Some((key.1, key.2))).await;
+                        READ.fetch_add(1, Relaxed);
+                        let b = Arc::new(b?);
                         let mut l = net.lately.lock().unwrap();
-                        l.bytes += b.len();
+                        l.bytes += b.len() + EACH;
                         l.order.push_back(key.clone());
                         l.map.insert(key, b.clone());
-                        while l.bytes > KEEP { let Some(k) = l.order.pop_front() else { break }; if let Some(b) = l.map.remove(&k) { l.bytes -= b.len(); } }
+                        while l.bytes > KEEP.load(Relaxed) { let Some(k) = l.order.pop_front() else { break }; if let Some(b) = l.map.remove(&k) { l.bytes -= b.len() + EACH; } }
                         Ok::<_, anyhow::Error>(b)
                     })) });
                 }
@@ -98,7 +126,8 @@ impl Files for Part<'_> {
                 out.push(b);
             }
             Ok(out)
-        })
+        };
+        self.cdn.rt.block_on(async { tokio::select! { r = all => r, _ = given_up, if self.stop.is_some() => Err(anyhow::anyhow!("stopped")) } })
     }
 }
 
@@ -147,11 +176,13 @@ impl Cdn {
     /// Reads done, asked again, bytes.
     pub fn counts(&self) -> (u64, u64, u64) { (self.net.reads.load(Relaxed), self.net.again.load(Relaxed), self.net.bytes.load(Relaxed)) }
 
-    pub fn find(&self, q: &Query, limit: usize) -> Result<Found> {
+    pub fn find(&self, q: &Query, limit: usize) -> Result<Found> { self.find_as(q, limit, &How::default()) }
+
+    pub fn find_as(&self, q: &Query, limit: usize, how: &How) -> Result<Found> {
         let one = |p: &bdx_index::circle::Part| {
-            let files = Part { cdn: self, path: p.path.clone() };
+            let files = Part { cdn: self, path: p.path.clone(), stop: how.stop.as_deref() };
             let mut s = Search::new(&files, &p.meta);
-            s.budget = BUDGET;
+            s.budget = how.budget;
             let only = |ih: &[u8; 20]| !self.circle.gone.contains(ih);
             if !self.circle.gone.is_empty() { s.only = Some(&only); }
             s.find(q, limit)
@@ -171,7 +202,7 @@ impl Cdn {
         for p in self.circle.parts.iter().rev() {
             let size: u64 = p.pieces.iter().filter(|f| f.name.starts_with("addr.")).map(|f| f.size).sum();
             if size < addr::PAGE as u64 { continue; }
-            let b = Part { cdn: self, path: p.path.clone() }.read(&[(F::Addr, addr::place(ih, size), addr::PAGE)])?;
+            let b = Part { cdn: self, path: p.path.clone(), stop: None }.read(&[(F::Addr, addr::place(ih, size), addr::PAGE)])?;
             for a in addr::find(&b[0], ih)? { if !out.contains(&a) { out.push(a); } }
         }
         Ok(out)
@@ -242,13 +273,13 @@ impl Cdn {
 
     pub fn near(&self, words: &[&str]) -> Result<Vec<Vec<bdx_index::vary::Near>>> {
         let Some(p) = self.circle.parts.iter().max_by_key(|p| p.meta.torrents) else { return Ok(vec![vec![]; words.len()]) };
-        Search::new(&Part { cdn: self, path: p.path.clone() }, &p.meta).near(words)
+        Search::new(&Part { cdn: self, path: p.path.clone(), stop: None }, &p.meta).near(words)
     }
 
     /// What mistyped words may stand for, from the largest part.
     pub fn hints(&self, words: &[&str]) -> Result<Vec<Vec<(String, u32)>>> {
         let Some(p) = self.circle.parts.iter().max_by_key(|p| p.meta.torrents) else { return Ok(vec![vec![]; words.len()]) };
-        Search::new(&Part { cdn: self, path: p.path.clone() }, &p.meta).hints(words)
+        Search::new(&Part { cdn: self, path: p.path.clone(), stop: None }, &p.meta).hints(words)
     }
 }
 

@@ -53,6 +53,10 @@ leave there does not leave at all, and if the address is gone the node does not 
 routes them so; an interface always does. With `proxy="socks5h://127.0.0.1:1080"` (or `http://`) only copies are asked, names of hosts included:
 the network of nodes needs UDP and is off. Without a proxy names are looked up by the system. `Cdn::open_by` takes the same settings.
 
+**A client that has a DHT already** gives its nodes: `dht_nodes=["203.0.113.5:6881", …]` (`dht_live_nodes` in libtorrent, `with_routing_tables` in
+librqbit), and the library begins with them instead of the public routers. It keeps a UDP port of its own: QUIC needs one anyway, and the
+lookups of the library (samples, questions to one node) are more than librqbit offers to others.
+
 **Memory.** About 80 MB for searches over a copy, of them `memory` bytes (32 MB) for what was read lately; a node that fills its space takes
 up to 450 MB for a while. What is not needed goes back to the system every half a minute.
 

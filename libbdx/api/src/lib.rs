@@ -32,7 +32,7 @@ pub struct Api { pub node: Arc<Node>, dir: PathBuf, /// Why it rests: traffic co
 fn s<'a>(p: &'a Value, k: &str) -> Result<&'a str> { p[k].as_str().with_context(|| format!("no {k}")) }
 fn id(p: &Value, k: &str) -> Result<Ih> { key_in(s(p, k)?).with_context(|| format!("a bad {k}")) }
 
-/// {"dir": …, "disk": bytes, "upload": bytes/s, "role": client (only asks)|node (keeps a part of the index and answers others)|helper (keeps nothing, looks for new torrents); without it and without "disk" it is a client: nobody takes part unasked, "port": n, "mirrors": [address or {url, key}], "join": [address], "connections": n, "crawl": packets/s, "trackers": [http://host:port that show all they have], "dht": bool, "router": bool, "memory": bytes of what was read lately (32 MB),
+/// {"dir": …, "disk": bytes, "upload": bytes/s, "role": client (only asks)|node (keeps a part of the index and answers others)|helper (keeps nothing, looks for new torrents); without it and without "disk" it is a client: nobody takes part unasked, "port": n, "mirrors": [address or {url, key}], "join": [address], "connections": n, "crawl": packets/s, "trackers": [http://host:port that show all they have], "dht": bool, "dht_nodes": [host:port of DHT nodes the program knows already, twenty or more: the public routers are not asked then], "router": bool, "memory": bytes of what was read lately (32 MB),
 ///  "address": our own address that everything is sent from, "interface": its name (Linux), "proxy": socks5h://… or http://… — what cannot leave that way does not leave; behind a proxy only copies are asked,
 ///  "publish": {"to": folder or https://host/bucket/prefix, "id", "secret", "region": for S3, "url": how others reach it, "every": s, "records": s an area of the records may lag behind (a week), 0: without records}}
 pub fn options(c: &Value) -> Result<Options> {
@@ -60,6 +60,7 @@ pub fn options(c: &Value) -> Result<Options> {
         let (u, k) = match m { Value::String(u) => (u.clone(), None), m => (s(m, "url")?.to_string(), m["key"].as_str().map(|k| json::unhex(k).and_then(|k| k.try_into().ok()).context("a bad key of a mirror")).transpose()?) };
         o.mirrors.push((u, k));
     }
+    for a in c["dht_nodes"].as_array().into_iter().flatten() { o.routers.push(a.as_str().filter(|a| a.rsplit_once(':').is_some_and(|x| x.1.parse::<u16>().is_ok())).context("a bad node of the DHT")?.into()); }
     for a in c["join"].as_array().into_iter().flatten() { o.join.push(a.as_str().context("a bad join")?.parse()?); }
     Ok(o)
 }

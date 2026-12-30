@@ -32,6 +32,7 @@ jobs:
   others:
     needs: notes
     strategy:
+      fail-fast: false
       matrix:
         what: [libbdx, clients, desktop]
         on: [windows-latest, macos-latest]
@@ -45,8 +46,10 @@ jobs:
           name: ${{ matrix.what }}-${{ matrix.on }}
           path: out/*
           if-no-files-found: error
+  # GitHub is often short of macOS machines: a release goes out without what could not be built there
   publish:
     needs: [linux, others]
+    if: ${{ !cancelled() && needs.linux.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write

@@ -18,10 +18,10 @@ mod fetch;
 #[path = "../../bdx/src/kind.rs"]
 mod kind;
 #[allow(dead_code)]
-#[path = "../../music/src/quality.rs"]
+#[path = "quality.rs"]
 mod quality;
 #[allow(dead_code)]
-#[path = "../../music/src/video.rs"]
+#[path = "video.rs"]
 mod video;
 mod ui;
 

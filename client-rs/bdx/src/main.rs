@@ -75,7 +75,7 @@ fn args() -> Result<Args, String> {
                 println!("bdx: search every file in public torrents\n\n  bdx [query]          terminal UI\n  bdx -p query         print results\n  bdx --get N query    download result N and exit\n\n\
                           Options:\n  --type {}\n  --sort best|size|peers\n  -k N                 results to print (default 20)\n  --json               print JSON\n\n\
                           Words in quotes are searched exactly, next to each other: bdx \"harry potter\"\n\
-                          Without quotes typos are corrected. * at the end searches the last word as a prefix.\nBDX_INDEX: another index; BDX_FEEDS: several signed ones; BDX_DOWNLOADS: where files go.",
+                          Without quotes typos are corrected. * at the end searches the last word as a prefix.\nBDX_INDEX: another copy of the index (BDX_KEY: who must have signed it); BDX_DOWNLOADS: where files go.",
                          KINDS.map(|k| k.1).join("|"));
                 std::process::exit(0);
             }
@@ -147,8 +147,8 @@ fn cli(a: Args) -> anyhow::Result<()> {
         return Ok(());
     }
     if hits.is_empty() && a.query.contains(bdx_search::common::is_quote) { eprintln!("nothing matches these exact words; without quotes the search also corrects typos"); }
-    let m = idx.manifest();
-    println!("{} files in {} torrents; {} results in {ms:.0} ms{}", m["ndocs"], m["ntorrents"], hits.len().min(a.k), note.map_or(String::new(), |n| format!("; {n}")));
+    let m = idx.about();
+    println!("{} files in {} torrents; {} results in {ms:.0} ms{}", m.files, m.torrents, hits.len().min(a.k), note.map_or(String::new(), |n| format!("; {n}")));
     for (i, h) in hits.iter().take(a.k).enumerate() {
         println!("{:3}. {}  [{}]  peers ~{}  torrents {}\n     {}\n     {}", i + 1, clean(&h.name), human(h.size), h.peers, h.torrents.len(), clean(&h.torrent), bdx_search::magnet(h).unwrap_or_default());
     }

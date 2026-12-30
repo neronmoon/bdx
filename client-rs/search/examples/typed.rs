@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 fn main() -> anyhow::Result<()> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let pause = args.first().and_then(|a| a.parse().ok()).inspect(|_| { args.remove(0); }).unwrap_or(700);
-    let ix = Arc::new(bdx_search::Index::open(&std::env::var("BDX_BASE").unwrap_or_else(|_| bdx_search::BASE.to_string()))?);
+    let ix = Arc::new(bdx_search::Index::open(&std::env::var("BDX_INDEX").unwrap_or_else(|_| bdx_search::BASE.to_string()))?);
     let _ = ix.search("warm", 1)?;
     for q in args {
         let w: Vec<&str> = q.split(' ').collect();

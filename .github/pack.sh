@@ -28,8 +28,8 @@ case $what in
     pack libbdx $lib api/bdx.h api/bdx.py README.md;;
   clients)
     cd client-rs
-    cargo build --release --locked -p bdx -p bdx-music
-    pack bdx target/release/bdx$exe target/release/bdx-music$exe;;
+    cargo build --release --locked -p bdx
+    pack bdx target/release/bdx$exe;;
   desktop)
     cd client-rs/desktop
     cargo build --release --locked

@@ -39,6 +39,8 @@ impl Net {
                 if let Some(o) = self.torrent(&c.ih) { o.add_peers(c.peers.iter().copied()); }
             }
         }
+        // small files have no copies in the index, but the torrent has peers there
+        if h.size < 1 << 20 { if let (Some(i), Some(ih)) = (idx, bt::unhex(ih)) { t.add_peers(i.peers(&ih).unwrap_or_default()); } }
         alts.truncate(MAX_SWARMS - 1);
         let q = alts.iter().map(|(a, f)| format!("{a}:{f}")).collect::<Vec<_>>().join(",");
         Some(format!("http://127.0.0.1:{}/stream/{ih}/{fi}{}", self.port, if q.is_empty() { String::new() } else { format!("?alt={q}") }))

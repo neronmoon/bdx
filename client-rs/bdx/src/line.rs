@@ -1,4 +1,4 @@
-//! One-line text input with a caret (shared with bdx-music).
+//! One-line text input with a caret.
 
 use ratatui::crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::style::{Modifier, Style};

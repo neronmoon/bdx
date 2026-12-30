@@ -139,8 +139,8 @@ impl App {
     fn on(&mut self, ev: Ev) {
         match ev {
             Ev::Index(i) => {
-                let m = i.manifest();
-                self.msg = format!("{:.1}M files in {:.2}M torrents", m["ndocs"].as_f64().unwrap_or(0.0) / 1e6, m["ntorrents"].as_f64().unwrap_or(0.0) / 1e6);
+                let m = i.about();
+                self.msg = format!("{:.1}M files in {:.2}M torrents", m.files as f64 / 1e6, m.torrents as f64 / 1e6);
                 self.idx = Some(i);
                 if std::mem::take(&mut self.waiting) { self.search(); }
             }

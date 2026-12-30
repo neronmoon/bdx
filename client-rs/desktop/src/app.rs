@@ -241,9 +241,9 @@ impl App {
         let base = std::env::var("BDX_INDEX").unwrap_or_else(|_| bdx_search::BASE.into());
         self.job(cx, move || Index::open(&base).map_err(|e| e.to_string()), |me, r, cx| match r {
             Ok(i) => {
-                let n = |k: &str| i.manifest()[k].as_f64().unwrap_or(0.0) / 1e6;
-                me.about = format!("{:.1}M files in {:.1}M torrents", n("ndocs"), n("ntorrents"));
-                me.status.index = i.manifest()["updated"].as_u64().map(|t| (n("ndocs"), t));
+                let m = i.about();
+                me.about = format!("{:.1}M files in {:.1}M torrents", m.files as f64 / 1e6, m.torrents as f64 / 1e6);
+                me.status.index = Some((m.files as f64 / 1e6, m.updated));
                 me.msg.clear();
                 me.idx = Some(Arc::new(i));
                 if let Some(q) = me.next.take() { me.search(q, cx); }

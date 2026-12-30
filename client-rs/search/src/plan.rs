@@ -4,7 +4,10 @@
 //! 1 another way to write it, 2 another form of it, 3 per typo. A record's place follows from the words it lacks, the cost
 //! of the rest, then popularity less a penalty for words outside of the file name or far from each other.
 
-use crate::common::{words_of, is_alnum, is_season, norm, Query, Rec};
+use crate::common::{words_of, is_alnum, is_season, Query, Rec};
+// names are compared as the index keeps words: without diacritics
+use bdx_index::text::norm as plain;
+use bdx_index::search::{Query as Ask, Term};
 use crate::words::{han_variants, index_translit, is_cyr, typos_in, Words};
 use std::cmp::Reverse;
 use std::collections::HashMap;
@@ -14,6 +17,12 @@ pub const COST_FORM: u32 = 2;
 pub const COST_TYPO: u32 = 3;
 /// Corrections tried per word.
 const TYPOS: usize = 3;
+/// Words tried for a beginning.
+const COMPLETIONS: usize = 8;
+/// Questions at a time at most.
+const QUESTIONS: usize = 6;
+const ROMAN: [&str; 10] = ["i", "ii", "iii", "iv", "v", "vi", "vii", "viii", "ix", "x"];
+const PARTS: [&str; 10] = ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"];
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Kind {
@@ -60,14 +69,14 @@ pub struct Plan {
 }
 
 pub fn roman(w: &str) -> Option<u32> {
-    ["i", "ii", "iii", "iv", "v", "vi", "vii", "viii", "ix", "x"].iter().position(|x| *x == w).map(|i| i as u32 + 1)
+    ROMAN.iter().position(|x| *x == w).map(|i| i as u32 + 1)
 }
 
 /// The number of a part, 1 to 10, in any writing. Must match part_no() of crawler/src/segidx.rs.
 pub fn part_no(w: &str) -> Option<u32> {
     if w.len() > 5 || !w.is_ascii() { return None; }
     if let Some(n) = roman(w) { return Some(n); }
-    if let Some(i) = ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"].iter().position(|x| *x == w) { return Some(i as u32 + 1); }
+    if let Some(i) = PARTS.iter().position(|x| *x == w) { return Some(i as u32 + 1); }
     if w.len() <= 2 && w.bytes().all(|b| b.is_ascii_digit()) { return w.parse().ok().filter(|n| (1..=10).contains(n)); }
     None
 }
@@ -158,7 +167,7 @@ impl Plan {
                 Kind::Letter(_) => continue,
                 Kind::Num(n) => {
                     if it.w.len() > 1 { p.add(i, 1, vec![it.w.clone()], 0, false); }
-                    // rocky 2: a key of its own in segments built since 2026-12-28
+                    // rocky 2: a key of its own
                     if i > 0 && p.items[i - 1].kind == Kind::Word && !p.items[i - 1].quoted { let w = p.items[i - 1].w.clone(); p.add(i - 1, 2, vec![format!("{w}_{n}")], 0, false); if let Some(t) = index_translit(&w) { p.add(i - 1, 2, vec![format!("{t}_{n}")], COST_WRITTEN, false); } }
                     continue;
                 }
@@ -224,6 +233,7 @@ impl Plan {
     }
 
     pub fn add(&mut self, from: usize, n: usize, toks: Vec<String>, cost: u32, prefix: bool) {
+        let toks: Vec<String> = toks.iter().map(|t| plain(t)).collect();
         if self.alts.iter().any(|a| a.from == from && a.n == n && a.toks == toks && a.cost <= cost && a.prefix == prefix) { return; }
         let id = self.alts.len() as u32;
         for (j, t) in toks.iter().enumerate() { self.by_tok.entry(t.clone()).or_default().push((id, j as u32)); }
@@ -232,14 +242,54 @@ impl Plan {
         self.alts.push(Alt { from, n, toks, cost, prefix });
     }
 
-    /// Words of the index to read. Of words in a row one list is enough, the shortest.
-    pub fn terms(&self, dict: Option<&Words>) -> Vec<String> {
-        let mut out: Vec<String> = vec![];
-        for a in &self.alts {
-            let t = match dict { Some(d) => a.toks.iter().min_by_key(|t| d.df(t)), None => a.toks.first() };
-            if let Some(t) = t { if !out.contains(t) { out.push(t.clone()); } }
+    /// The questions for the index: a file must have one of the words of every term. Words that the index does not keep
+    /// (single letters, a lone 1) and those that say little are left to score(). An item written as several words makes a
+    /// question of its own.
+    pub fn questions(&self, dict: Option<&Words>, without: Option<usize>) -> Vec<Ask> {
+        let all_optional = self.items.iter().all(|i| i.optional);
+        let term = |i: usize| -> Option<Term> {
+            let it = &self.items[i];
+            if Some(i) == without || matches!(it.kind, Kind::Letter(_)) || it.optional && !all_optional { return None; }
+            let mut any: Vec<String> = vec![];
+            for a in self.alts.iter().filter(|a| a.from == i && a.n == 1 && a.toks.len() == 1) {
+                any.push(a.toks[0].clone());
+                // the index has a Russian word in its own letters only
+                if let Some(d) = dict { any.extend(d.cyrillic(&a.toks[0])); }
+                if let Some(d) = dict.filter(|_| a.prefix && !a.toks[0].chars().any(|c| c.is_numeric())) { any.extend(d.complete(&a.toks[0], COMPLETIONS).iter().map(|w| plain(w))); }
+            }
+            if let Kind::Num(n) = it.kind {
+                // the first part mostly goes without its number
+                if n == 1 || i == 0 { return None; }
+                for a in self.alts.iter().filter(|a| a.from == i - 1 && a.n == 1 && a.toks.len() == 1) { any.extend([format!("{}_{n}", a.toks[0]), format!("{}{n}", a.toks[0])]); }
+                any.extend([ROMAN, PARTS].iter().map(|v| v[n as usize - 1].to_string()).filter(|w| w.len() > 1));
+                if n == 10 { any.push("10".into()); }
+            }
+            any.iter_mut().for_each(|w| *w = bdx_index::text::key(w).to_string());
+            let mut seen = std::collections::HashSet::new();
+            any.retain(|w| seen.insert(w.clone()));
+            (!any.is_empty()).then_some(Term { any })
+        };
+        let terms: Vec<Option<Term>> = (0..self.items.len()).map(term).collect();
+        let phrases: Vec<Vec<String>> = if self.q.star { vec![] } else { self.q.phrases.iter().filter(|p| p.len() > 1).map(|p| p.iter().flat_map(|w| bdx_index::text::words(w)).collect()).collect() };
+        let ask = |terms: Vec<Term>| Ask { terms, phrases: phrases.clone(), ..Default::default() };
+        let mut out = vec![ask(terms.iter().flatten().cloned().collect())];
+        for a in self.alts.iter().filter(|a| a.n > 1 || a.toks.len() > 1) {
+            if a.toks[0].contains('_') || without.is_some_and(|w| (a.from..a.from + a.n).contains(&w)) { continue; }
+            let own = a.toks.iter().filter(|t| t.chars().count() > 1).map(|t| Term { any: std::iter::once(bdx_index::text::key(t).to_string()).chain(dict.map_or(vec![], |d| d.cyrillic(t))).collect() });
+            out.push(ask(terms.iter().enumerate().filter(|(i, _)| !(a.from..a.from + a.n).contains(i)).filter_map(|x| x.1.clone()).chain(own).collect()));
         }
+        // the film itself, however many other files have these words
+        if self.film.is_some() { let mut q = out[0].clone(); q.terms.push(Term { any: vec!["kind:video".into()] }); out.insert(1, q); }
+        out.retain(|q| !q.terms.is_empty());
+        out.truncate(QUESTIONS);
         out
+    }
+
+    /// Items that an answer may lack, those that say least first.
+    pub fn spare(&self) -> Vec<usize> {
+        let mut v: Vec<usize> = (0..self.items.len()).filter(|&i| !self.items[i].quoted && !self.items[i].optional && !matches!(self.items[i].kind, Kind::Letter(_))).collect();
+        v.sort_by(|&a, &b| self.weight[a].total_cmp(&self.weight[b]));
+        v
     }
 
     /// Weights of the words from their counts (0: unknown): a rare word says more.
@@ -291,8 +341,8 @@ impl Plan {
     pub fn score(&self, r: &Rec) -> Option<Key> {
         let k = self.items.len();
         let (mut name, mut tor) = (vec![NONE; k], vec![NONE; k]);
-        self.scan(&norm(&r.fname), &mut name);
-        self.scan(&norm(&r.tname), &mut tor);
+        self.scan(&plain(&r.fname), &mut name);
+        self.scan(&plain(&r.tname), &mut tor);
         let mut worst = 0;
         let (mut cost, mut lost, mut all, mut missing, mut found, mut here, mut there) = (0, 0.0, 0.0, false, 0u32, 0u32, 0u32);
         for i in 0..k {
@@ -352,8 +402,8 @@ fn is_film(r: &Rec) -> bool {
 /// Does the file's name begin with the title, with nothing more of a title after it? "01. Frozen (2013)", not "Frozen Fever".
 fn titled(name: &str, title: &[String]) -> bool {
     let stem = name.rsplit_once('.').map_or(name, |x| x.0);
-    let ws = words_of(stem, 1);
-    let same = |a: &String, b: &String| a == b || part_no(a).is_some_and(|n| part_no(b) == Some(n));
+    let ws = words_of(&plain(stem), 1);
+    let same = |a: &String, b: &String| *a == plain(b) || part_no(a).is_some_and(|n| part_no(b) == Some(n));
     let at = |i: usize| ws.len() >= i + title.len() && ws[i..].iter().zip(title).all(|(a, b)| same(a, b)) && ws.get(i + title.len()).is_none_or(|w| crate::titles::extra(w));
     // numbered files of a collection
     at(0) || ws.first().is_some_and(|w| w.len() <= 2 && w.bytes().all(|b| b.is_ascii_digit())) && at(1)
@@ -362,7 +412,7 @@ fn titled(name: &str, title: &[String]) -> bool {
 /// Steps of popularity (each twice as many peers) a record loses for words outside of its file name.
 const ATTR: [f64; 4] = [0.0, 1.5, 3.0, 8.0];
 /// ... it gains as the film asked for
-const FILM: f64 = 5.0;
+const FILM: f64 = 10.0;
 /// ... and when the name says just this title: not a sequel, nor a film with these words in its own title.
 const TITLED: f64 = 4.0;
 /// ... for each unit of cost
@@ -374,7 +424,7 @@ const GAP: f64 = 0.6;
 mod tests {
     use super::*;
 
-    fn rec(f: &str, t: &str, n: u64) -> Rec { Rec { score: n, size: 1, refs: vec![], fname: f.into(), tname: t.into() } }
+    fn rec(f: &str, t: &str, n: u64) -> Rec { Rec { score: n, size: 1, fname: f.into(), tname: t.into() } }
     /// Records from best to worst.
     fn order<'a>(q: &str, d: &Words, more: bool, v: &[(&'a str, &'a str, u64)]) -> Vec<&'a str> {
         let mut p = Plan::new(&Query::parse(q), Some(d));

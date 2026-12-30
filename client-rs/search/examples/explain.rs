@@ -1,8 +1,8 @@
-//! explain QUERY...: what the words of a query are taken for, and the first results. Index: $BDX_BASE.
+//! explain QUERY...: what the words of a query are taken for, and the first results. Index: $BDX_INDEX.
 fn main() -> anyhow::Result<()> {
     let q = std::env::args().skip(1).collect::<Vec<_>>().join(" ");
     let q = if std::env::args().count() == 1 { std::io::stdin().lines().collect::<Result<Vec<_>, _>>()? } else { vec![q] };
-    let base = std::env::var("BDX_BASE").unwrap_or_else(|_| bdx_search::BASE.to_string());
+    let base = std::env::var("BDX_INDEX").unwrap_or_else(|_| bdx_search::BASE.to_string());
     let dict = std::env::var("BDX_WORDS").ok().filter(|s| !s.is_empty()).map(|p| bdx_search::words::Words::open(std::path::Path::new(&p))).transpose()?;
     let ix = bdx_search::Index::open(&base)?;
     for q in q {

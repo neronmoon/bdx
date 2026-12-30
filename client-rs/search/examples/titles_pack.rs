@@ -1,5 +1,6 @@
 //! titles_pack IN.tsv OUT: the table of titles that clients download (titles.rs) from lines of titles of one film
 //! separated by tabs, the best known films first; OUT.zst is what goes to the server.
+use sha2::Digest;
 use std::collections::BTreeMap;
 
 fn main() -> anyhow::Result<()> {
@@ -19,7 +20,7 @@ fn main() -> anyhow::Result<()> {
     f.extend_from_slice(text.as_bytes());
     f.extend_from_slice(&n.to_le_bytes());
     let z = zstd::encode_all(&f[..], 19)?;
-    println!("{} titles, {:.1} MB, {:.1} MB packed, sha256 {}", m.len(), f.len() as f64 / 1e6, z.len() as f64 / 1e6, bdx_search::sha256_hex(&z));
+    println!("{} titles, {:.1} MB, {:.1} MB packed, sha256 {}", m.len(), f.len() as f64 / 1e6, z.len() as f64 / 1e6, sha2::Sha256::digest(&z).iter().map(|x| format!("{x:02x}")).collect::<String>());
     std::fs::write(&a[2], f)?;
     std::fs::write(format!("{}.zst", a[2]), z)?;
     Ok(())

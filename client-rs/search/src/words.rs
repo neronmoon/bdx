@@ -283,6 +283,32 @@ impl Words {
         out
     }
 
+    /// Russian words that a word in Latin letters is the transliteration of, the most common first: voyna -> война.
+    pub fn cyrillic(&self, w: &str) -> Vec<String> {
+        if w.len() < 3 || !w.bytes().all(|b| b.is_ascii_lowercase()) { return vec![]; }
+        fn walk(f: &Fst<memmap2::Mmap>, n: Node, rest: &str, cur: &mut String, out: &mut Vec<String>) {
+            if rest.is_empty() && n.is_final() { out.push(cur.clone()); }
+            for c in 'а'..='я' {
+                let mut t = [0u8; 4];
+                let l = crate::common::cyr(c).unwrap_or("");
+                let Some(rest) = rest.strip_prefix(l) else { continue };
+                // letters without a sound of their own do not follow each other
+                if l.is_empty() && cur.ends_with(['ь', 'ъ']) { continue; }
+                let mut m = n;
+                if c.encode_utf8(&mut t).bytes().all(|b| m.find_input(b).map(|i| m = f.node(m.transition(i).addr)).is_some()) {
+                    cur.push(c);
+                    walk(f, m, rest, cur, out);
+                    cur.pop();
+                }
+            }
+        }
+        let mut out = vec![];
+        walk(self.fst.as_fst(), self.fst.as_fst().root(), w, &mut String::new(), &mut out);
+        out.sort_by_key(|x| std::cmp::Reverse(self.df(x)));
+        out.truncate(3);
+        out
+    }
+
     /// Other forms of a Russian word, the most common first.
     pub fn forms(&self, w: &str) -> Vec<String> {
         if !w.chars().all(|c| ('а'..='я').contains(&c)) || w.chars().count() < 4 { return vec![]; }

@@ -4,7 +4,7 @@ body:
   - type: dropdown
     attributes:
       label: Where
-      options: [qBittorrent plugin, bdx-desktop, bdx, bdx-music / bdx-video, libbdx, crawler, other]
+      options: [qBittorrent plugin, bdx-desktop, bdx, libbdx, crawler, other]
     validations:
       required: true
   - type: textarea

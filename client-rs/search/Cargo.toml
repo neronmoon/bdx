@@ -1,8 +1,8 @@
 [package]
 name = "bdx-search"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "Search client of the bdx index: static files read with HTTP range requests"
+description = "Search client of the bdx index: files of torrents, found with a few small reads from a CDN"
 
 [lib]
 name = "bdx_search"
@@ -10,18 +10,11 @@ name = "bdx_search"
 [dependencies]
 anyhow = "1"
 bdx-bt = { path = "../bt" }
-sha1 = "0.10"
-tokio = { version = "1", features = ["rt-multi-thread", "net", "time"] }
-base64 = "0.22"
-blake2 = "0.10"
+bdx-cdn = { path = "../../libbdx/cdn" }
+bdx-index = { path = "../../libbdx/index" }
 fst = { version = "0.4" }
 levenshtein_automata = "0.2"
 memmap2 = "0.9"
-ed25519-dalek = "2"
-reqwest = { version = "0.12", default-features = false, features = ["http2", "rustls-tls"] }
-sha2 = "0.10"
-flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 serde_json = "1"
-ureq = { version = "3", default-features = false, features = ["rustls"] }
+sha2 = "0.10"
 zstd = { version = "0.13", default-features = false }
-

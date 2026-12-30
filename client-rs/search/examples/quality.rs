@@ -1,6 +1,6 @@
 //! quality CASES.tsv [--show CLASS|all] [--json OUT]: how often a search finds what was meant.
 //! A case is "class \t query \t word word ...": a result is right when its file and torrent names have all these words
-//! (a|b: either). Index: $BDX_BASE. One line per class: share with a right first result, with one among the first 10,
+//! (a|b: either). Index: $BDX_INDEX. One line per class: share with a right first result, with one among the first 10,
 //! mean 1/place; time and reads.
 use bdx_search::common::{norm, words};
 use std::io::BufRead;
@@ -9,7 +9,7 @@ fn main() -> anyhow::Result<()> {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let opt = |n: &str| a.iter().position(|x| x == n).and_then(|i| a.get(i + 1)).cloned();
     let show = opt("--show");
-    let base = std::env::var("BDX_BASE").unwrap_or_else(|_| bdx_search::BASE.to_string());
+    let base = std::env::var("BDX_INDEX").unwrap_or_else(|_| bdx_search::BASE.to_string());
     let ix = bdx_search::Index::open(&base)?;
     let mut by: Vec<(String, Vec<(usize, f64, u32, u32)>)> = vec![];
     let mut rows = vec![];

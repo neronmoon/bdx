@@ -21,7 +21,7 @@
    next mirror on errors. `bdx-crawler mirror --from <url> --out <dir> --pubkey <key>` copies an index (only new
    files, hash-checked); serve the directory with any HTTP server that supports Range requests.
    Byte ranges read inside data files are not hashed: a bad mirror can break results but cannot change what the index lists.
-3. **Several publishers.** The client reads feeds from `$BDX_FEEDS` (JSON or a path) or `~/.config/bdx/feeds.json`:
+3. **Several publishers** (first format; clients up to 2026-12-29). The client reads feeds from `$BDX_FEEDS` (JSON or a path) or `~/.config/bdx/feeds.json`:
    `[{"name": "...", "mirrors": ["https://host/prefix"], "pubkey": "<64 hex>"}]`. It searches the segments of all feeds
    at once, reads a segment shared by two feeds once, and leaves out a feed with a bad signature. Without the file it
    uses the default index, whose key is built into the client.
@@ -30,7 +30,7 @@
    torrent every N seconds and the publisher's key stores `{"ih": <snapshot infohash>}` as a BEP 44/46 mutable item in
    the DHT. `bdx-crawler dht-get --pubkey <key>` finds it without any server. The dictionaries are a torrent too
    (`dicts_btih` in the manifest). `bdx-crawler backfill-torrents` adds torrents to segments published without them.
-   **The client reads the index over BitTorrent itself** when every mirror of a feed with a key fails, or when the feed
+   Clients of that time read the index over BitTorrent themselves when every mirror of a feed with a key fails, or when the feed
    has no mirrors: DHT pointer → snapshot → only the pieces of the segments a search touches, each checked by SHA-1,
    cached in `~/.cache/bdx/index`. Feed options: `"p2p": false` turns it off, `"peers": ["ip:port"]` adds known seeders.
    `dist/seed.py` seeds a mirror directory; `bdx-crawler magnets` prints magnet links with the mirrors as web seeds
@@ -48,7 +48,6 @@ bdx-crawler mirror --from https://<host>/<prefix> --out mirror/ --pubkey <key>
 python3 dist/serve.py mirror/ 8080                            # over HTTP
 python3 dist/seed.py mirror/ 6881                             # over BitTorrent, needs libtorrent
 bdx-crawler magnets --from https://<host>/<prefix> --pubkey <key>
-BDX_FEEDS=feeds.json client-rs/target/release/examples/feeds "query"
 python3 dist/p2p_check.py bdx-crawler <pubkey> https://<host>/<prefix> mirror/   # needs libtorrent
 ```
 

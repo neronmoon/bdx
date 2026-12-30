@@ -14,7 +14,6 @@ server at all.
 | [qBittorrent plugin](libbdx/plugin) | search inside qBittorrent; one Python file | where qBittorrent does |
 | [`bdx-desktop`](client-rs/desktop) | an application: search, play while downloading, download | Linux; Windows and macOS experimental |
 | `bdx` | the same in a terminal, also for scripts | Linux; Windows and macOS experimental |
-| `bdx-music`, `bdx-video` | terminal players that pick the best version of a song or film | Linux; Windows and macOS experimental |
 
 ![bdx-desktop: a search for Big Buck Bunny](docs/bdx-desktop.png)
 
@@ -24,7 +23,7 @@ Trial builds for Linux, Windows and macOS are on the [releases page](https://git
 ```sh
 git clone https://github.com/neronmoon/bdx && cd bdx
 client-rs/desktop/install.sh        # bdx-desktop, into ~/.local/bin and the application menu
-client-rs/install.sh                # bdx, bdx-music and bdx-video, into ~/.local/bin
+client-rs/install.sh                # bdx, into ~/.local/bin
 ```
 
 The plugin needs no building: take [`bdx.py`](libbdx/plugin/bdx.py) and install it in qBittorrent, Search tab → Search plugins….
@@ -34,7 +33,6 @@ The libraries that `bdx-desktop` needs are in [its README](client-rs/desktop/REA
 bdx "ubuntu 26.04"                      # terminal interface
 bdx -p --type books linux bible         # print results; --json, --sort size|peers, -k N
 bdx --get 1 --type books linux bible    # download the first one into ~/Downloads
-bdx-music big buck bunny
 ```
 
 A file that is in several torrents is downloaded from all of their swarms at once, and the copies are compared byte by byte.
@@ -51,8 +49,8 @@ swarm see your address, as with any BitTorrent client. bdx itself collects nothi
 | qBittorrent plugin | works with qBittorrent 5; in the trial release |
 | [libbdx](libbdx): the network of nodes, releases, chats, subscriptions | an experiment. Passes its tests with up to 1000 nodes on one machine; has not run on a live network |
 
-The clients still read the first index format (`/live` on the server), the plugin and libbdx the second one (`/net`), described in
-`docs/`. The first will go when the clients have moved.
+All clients read the index at `/net` on the server, described in `docs/`. The crawler still writes the first format (`/live`) too,
+which older builds read; it will go.
 
 ## How it works
 
@@ -76,8 +74,8 @@ Read more: [the protocol](docs/protocol.md), [the index format](docs/index-forma
 |---|---|
 | `libbdx/` | the library: index format, reading from a CDN, network, node; C, Python and HTTP interfaces; the plugin |
 | `client-rs/bt` | a BitTorrent library made for streaming: DHT, trackers, PEX, hole punching, uTP, v2 torrents, one file from several swarms |
-| `client-rs/search` | search over the first index format |
-| `client-rs/bdx`, `music`, `desktop` | the clients |
+| `client-rs/search` | search for the clients: what a query means, typos, titles, the order of results |
+| `client-rs/bdx`, `client-rs/desktop` | the clients |
 | `crawler/` | the crawler and the publisher of the first format |
 | `dist/` | taking in what other crawlers find, mirrors, seeding |
 

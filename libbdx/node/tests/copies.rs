@@ -163,8 +163,11 @@ async fn copy(name: &str, store: bool) {
         for m in l { assert_eq!(Mirror::read(&m, bdx_node::social::now() as i64, true).unwrap().url, url); }
     }
     // the plugin speaks only plain UDP and finds the same copy
-    let py = Path::new(env!("CARGO_MANIFEST_DIR")).join("../plugin/test_mirrors.py");
-    let o = tokio::process::Command::new("python3").arg(py).arg(at.to_string()).arg(&url).output().await.unwrap();
+    let py = if cfg!(windows) { "python" } else { "python3" };
+    let plugin = Path::new(env!("CARGO_MANIFEST_DIR")).join("../plugin");
+    static MADE: std::sync::Once = std::sync::Once::new();
+    MADE.call_once(|| assert!(std::process::Command::new(py).arg(plugin.join("make.py")).status().unwrap().success()));
+    let o = tokio::process::Command::new(py).arg(plugin.join("test_mirrors.py")).arg(at.to_string()).arg(&url).output().await.unwrap();
     assert!(o.status.success(), "{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
     eprint!("the plugin: {}", String::from_utf8_lossy(&o.stdout));
     a.stop();

@@ -183,6 +183,9 @@ impl State {
     }
 }
 
+/// Drops the half-written end of a journal. By a handle of its own: Windows doesn't let one that only appends cut the file.
+pub(crate) fn cut(path: &Path, len: u64) -> std::io::Result<()> { std::fs::OpenOptions::new().write(true).open(path)?.set_len(len) }
+
 impl Store {
     pub fn open(dir: &Path) -> Result<Store> {
         std::fs::create_dir_all(dir)?;
@@ -215,7 +218,7 @@ impl Store {
         let ready = std::fs::read(dir.join("ready")).ok().and_then(|b| Seg::read(&B::decode(&b).ok()?).ok());
         let log = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
         // half a line at the end: it was being written when we were killed
-        if at < old.len() { log.set_len(at as u64)?; }
+        if at < old.len() { cut(&path, at as u64)?; }
         Ok(Store { dir: dir.into(), known: Default::default(), state: RwLock::new(s), log: Mutex::new(log), building: Mutex::new(()), ready: Mutex::new(ready), tell: Default::default() })
     }
 

@@ -181,7 +181,7 @@ impl Docs {
         }
         s.end = at as u64;
         let log = std::fs::OpenOptions::new().create(true).append(true).read(true).open(path)?;
-        if at < raw.len() { log.set_len(at as u64)?; }
+        if at < raw.len() { crate::store::cut(path, at as u64)?; }
         Ok(Docs { path: path.into(), state: Mutex::new(s), log: Mutex::new(log) })
     }
 

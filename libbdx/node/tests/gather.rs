@@ -251,7 +251,14 @@ async fn one_address() {
     live.lock().unwrap().extend((0..100).map(|i| info(&format!("Spam {i}"))));
     let n = begin(&d, 0, at, None, |o| o.work.hourly = 0.1);
     static OVER: AtomicBool = AtomicBool::new(false);
-    until("some were taken", 90, || { let k = n.store.len(); if k > 16 { OVER.store(true, Relaxed); } k >= 16 }).await;
+    let t = std::time::Instant::now();
+    loop {
+        let k = n.store.len();
+        if k > 16 { OVER.store(true, Relaxed); }
+        if k >= 16 { break; }
+        assert!(t.elapsed().as_secs() < 90, "only {k} taken, place {}, found {}", n.store.seg().len, n.gather.as_ref().map_or(0, |g| g.found.load(Relaxed)));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     tokio::time::sleep(Duration::from_secs(3)).await;
     // a tenth of a torrent an hour is 16 a week
     assert!(!OVER.load(Relaxed) && n.store.len() == 16, "{}", n.store.len());

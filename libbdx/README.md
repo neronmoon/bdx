@@ -11,8 +11,9 @@ run on a live network. The interface and the protocol will change before 1.0.
 | `index/` | the file format: building, searching from a disk; `bdx-index` |
 | `cdn/` | searching a copy over HTTP/2; `bdx-cdn` |
 | `net/` | QUIC between nodes, routers, entry through the DHT |
-| `node/` | a node: storage, keeping in step, search, releases, chats; `bdx-node` |
-| `api/` | one set of methods with JSON, from C, Python and local HTTP |
+| `node/` | a node: storage, keeping in step, search, releases, chats |
+| `api/` | one set of methods with JSON, from C, Python and local HTTP; `bdx-node` |
+| `examples/` | a search from C++, TypeScript and Kotlin |
 | `plugin/` | the [qBittorrent plugin](plugin), plain Python |
 
 The design is in [`docs/protocol.md`](../docs/protocol.md) and [`docs/index-format.md`](../docs/index-format.md).
@@ -26,7 +27,7 @@ target/release/bdx-node data --limit 500 --mirror https://bdx.balc.one/net      
 ```
 
 A node joins the public BitTorrent DHT, opens a port on the router and collects torrents. `--no-dht` and `--no-router` turn these
-off; `--limit 0` keeps nothing on the disk.
+off; `--limit 0` keeps nothing on the disk; `--http PORT` opens the methods, RSS and Torznab on 127.0.0.1.
 
 ## From other programs
 

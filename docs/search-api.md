@@ -8,7 +8,10 @@ does not change within version 1; new fields may appear, so ignore those you do 
 | Rust, no node | `bdx_cdn::Cdn::open(address, key)?.v1(&question)?`, package [`libbdx/cdn`](../libbdx/cdn) |
 | a shell | `bdx-cdn https://bdx.balc.one/net --json '{"text": "big buck bunny"}'` |
 | C, Python | method `search`, see [libbdx](../libbdx) |
-| any language | `POST /call/search` of a running `bdx-node` |
+| any language | `POST /call/search` of a running `bdx-node DIR --http PORT` |
+
+Short programs to copy: [Rust](../libbdx/cdn/examples/search.rs), [C++](../libbdx/examples/search.cpp),
+[TypeScript](../libbdx/examples/search.ts), [Kotlin](../libbdx/examples/Search.kt).
 
 ## The question
 

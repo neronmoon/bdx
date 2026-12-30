@@ -127,7 +127,7 @@ async fn one(mut s: TcpStream, api: Arc<Api>, token: &str, at: SocketAddr) -> Re
 }
 
 async fn search(api: &Arc<Api>, q: &HashMap<String, String>) -> Result<String> {
-    let v = api.call("search", &json!({ "text": q.get("q").context("no q")?, "limit": q.get("limit").and_then(|l| l.parse::<u64>().ok()).unwrap_or(100) })).await?;
+    let v = api.call("search", &json!({ "text": q.get("q").context("no q")?, "limit": q.get("limit").and_then(|l| l.parse::<u64>().ok()).unwrap_or(100), "adult": q.get("adult").is_none_or(|a| a != "0") })).await?;
     let mut o = String::new();
     for h in v["hits"].as_array().into_iter().flatten() { o += &h.to_string(); o.push('\n'); }
     Ok(o + &json!({ "done": true, "more": v["more"], "checked": v["checked"], "corrected": v["corrected"] }).to_string() + "\n")

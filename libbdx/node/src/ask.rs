@@ -22,6 +22,7 @@ const SHARE: u32 = 65536 / 64;
 /// Rows of the first answer: most of them do not get to the top anyway.
 const ROWS: usize = 3;
 const PATIENCE: Duration = Duration::from_secs(4);
+const ALONE: Duration = Duration::from_secs(15);
 /// A copy that takes longer (ms) is spared for so long.
 const SLOW: u32 = 1200;
 const SPARE: Duration = Duration::from_millis(400);
@@ -130,12 +131,14 @@ impl Asker {
     /// The same, and the list as it grows goes to the channel.
     pub async fn watch(&self, q: &Query, limit: usize, tell: Option<mpsc::UnboundedSender<Vec<Hit>>>) -> Answer {
         let start = Instant::now();
-        let end = start + self.limit;
         let mut a = Answer::default();
         if q.terms.is_empty() { return a; }
         let body = wire::query(q);
         let silent = self.silent.lock().unwrap().clone();
         let peers: Vec<(Arc<Peer>, Seg, Duration)> = self.net.peers().into_iter().map(|p| { let (s, r) = (p.card().seg, p.rtt() + Duration::from_millis(500) * silent.get(&p.id).map_or(0, |n| (*n).min(10))); (p, s, r) }).filter(|x| x.1.len > 0).collect();
+        // with nobody but the copy to answer, a late answer is better than none: it may only be opening
+        let alone = peers.is_empty() && self.whole.is_some() && self.whole_on.load(Relaxed);
+        let end = start + if alone { self.limit.max(ALONE) } else { self.limit };
         let mut run: JoinSet<Got> = JoinSet::new();
         let mut jobs: Vec<Option<Job>> = vec![];
         let mut seen: Vec<Seen> = vec![];

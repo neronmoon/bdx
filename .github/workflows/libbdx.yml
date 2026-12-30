@@ -1,6 +1,7 @@
 name: libbdx
 on:
   push:
+    branches: [main]
     paths: ["libbdx/**", ".github/workflows/libbdx.yml"]
   pull_request:
     paths: ["libbdx/**", ".github/workflows/libbdx.yml"]

@@ -1,6 +1,7 @@
 name: crawler and clients
 on:
   push:
+    branches: [main]
     paths: ["crawler/**", "client-rs/**", "libbdx/index/src/banned.rs", ".github/**"]
   pull_request:
     paths: ["crawler/**", "client-rs/**", "libbdx/index/src/banned.rs", ".github/**"]

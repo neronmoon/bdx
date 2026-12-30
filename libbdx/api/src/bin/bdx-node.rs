@@ -1,4 +1,5 @@
-//! Runs a node: bdx-node DIR [--limit MB] [--port N] [--mirror ADDRESS]... [--join ADDRESS]... [--no-dht] [--no-router]
+//! Runs a node: bdx-node DIR [--limit MB] [--port N] [--mirror ADDRESS]... [--join ADDRESS]... [--no-dht] [--no-router] [--http PORT]
+//! --http: the methods, RSS and Torznab on 127.0.0.1; the plugin of qBittorrent finds this node by itself then.
 //! Lines of the standard input are searched for.
 use bdx_node::node::*;
 use std::io::BufRead;
@@ -8,7 +9,8 @@ use std::time::Instant;
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let mut a = std::env::args().skip(1);
-    let Some(dir) = a.next().filter(|d| !d.starts_with('-')) else { anyhow::bail!("bdx-node DIR [--limit MB] [--port N] [--mirror ADDRESS]... [--join ADDRESS]... [--no-dht] [--no-router]") };
+    let Some(dir) = a.next().filter(|d| !d.starts_with('-')) else { anyhow::bail!("bdx-node DIR [--limit MB] [--port N] [--mirror ADDRESS]... [--join ADDRESS]... [--no-dht] [--no-router] [--http PORT]") };
+    let mut http = None;
     let mut o = Options::new(dir.as_ref());
     while let Some(x) = a.next() {
         let mut v = || a.next().ok_or_else(|| anyhow::anyhow!("{x} needs a value"));
@@ -17,12 +19,17 @@ async fn main() -> anyhow::Result<()> {
             "--port" => o.port = v()?.parse()?,
             "--mirror" => o.mirrors.push((v()?, None)),
             "--join" => o.join.push(v()?.parse()?),
+            "--http" => http = Some(v()?.parse::<u16>()?),
             "--no-dht" => o.dht = false,
             "--no-router" => o.open = false,
             _ => anyhow::bail!("what is {x}?"),
         }
     }
     let n = Node::start(o)?;
+    if let Some(port) = http {
+        let a = bdx::Api::over(n.clone(), dir.clone().into()).call("http", &serde_json::json!({ "port": port, "announce": true })).await?;
+        eprintln!("{} token {}", a["address"].as_str().unwrap_or(""), a["token"].as_str().unwrap_or(""));
+    }
     eprintln!("node {} port {}", n.net.id[..4].iter().map(|b| format!("{b:02x}")).collect::<String>(), n.net.port());
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     std::thread::spawn(move || { for l in std::io::stdin().lock().lines().map_while(Result::ok) { if tx.send(l).is_err() { return; } } });

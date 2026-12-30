@@ -141,7 +141,7 @@ async fn copy(name: &str, store: bool) {
     // merged into one: the files of both go once nobody can be reading them
     let s = a.store.clone();
     tokio::task::spawn_blocking(move || s.compact(true)).await.unwrap().unwrap();
-    until("old files are gone", 60, || { let v = big(&d); v.iter().filter(|p| std::fs::read_dir(d.join("www/net/ix").join(p)).unwrap().next().is_some()).count() == 1 && !v[0].is_empty() }).await;
+    until("old files are gone", 60, || { let v = big(&d); v.iter().filter(|p| std::fs::read_dir(d.join("www/net/ix").join(p)).is_ok_and(|mut l| l.next().is_some())).count() == 1 && !v[0].is_empty() }).await;
     assert!(look(&url).unwrap().0.is_empty());
     // each index is a torrent too, and its infohash is in the list
     let c = tokio::task::block_in_place(|| bdx_cdn::Cdn::open(&url, None).unwrap().circle.clone());
@@ -225,7 +225,8 @@ async fn records() {
     want.sort();
     until("both areas are replaced", 60, || list(&url).and_then(|c| c.records).is_some_and(|r| changed(&r.heads) == want)).await;
     let now = list(&url).unwrap().records.unwrap();
-    let there = || std::fs::read_dir(www.join("parts")).unwrap().filter(|f| std::fs::read_dir(f.as_ref().unwrap().path()).unwrap().next().is_some()).count();
+    // a folder may be deleted between the two readings
+    let there = || std::fs::read_dir(www.join("parts")).unwrap().filter(|f| std::fs::read_dir(f.as_ref().unwrap().path()).is_ok_and(|mut l| l.next().is_some())).count();
     let paths: std::collections::HashSet<String> = (0..=255).map(|i| now.at(i)).collect();
     until("the old ones are deleted", 30, || there() == paths.len()).await;
     let c = new(2);

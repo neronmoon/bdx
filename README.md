@@ -17,8 +17,8 @@ server at all.
 
 ![bdx-desktop: a search for Big Buck Bunny](docs/bdx-desktop.png)
 
-Trial builds for Linux, Windows and macOS are on the [releases page](https://github.com/neronmoon/bdx/releases). Playing needs
-[mpv](https://mpv.io). To build them yourself you need [Rust](https://rustup.rs) and a C compiler:
+There are no ready builds at the moment. To build the programs you need [Rust](https://rustup.rs) and a C compiler; playing needs
+[mpv](https://mpv.io):
 
 ```sh
 git clone https://github.com/neronmoon/bdx && cd bdx
@@ -26,7 +26,7 @@ client-rs/desktop/install.sh        # bdx-desktop, into ~/.local/bin and the app
 client-rs/install.sh                # bdx, into ~/.local/bin
 ```
 
-The plugin needs no building: take [`bdx.py`](https://github.com/neronmoon/bdx/releases/download/v0.1.0-rc1/bdx.py) and install it in qBittorrent, Search tab → Search plugins….
+The plugin is one file: `python3 libbdx/plugin/make.py` puts `bdx.py` together; install it in qBittorrent, Search tab → Search plugins….
 The libraries that `bdx-desktop` needs are in [its README](client-rs/desktop/README.md).
 
 ```sh

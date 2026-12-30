@@ -1,6 +1,6 @@
 //! JSON on one side, bencode on the other. Hashes are hex in JSON and bytes in bencode.
 use anyhow::{bail, Context, Result};
-use bdx_index::bencode::B;
+use crate::bencode::B;
 use serde_json::{json, Value};
 
 pub fn hex(b: &[u8]) -> String { b.iter().map(|x| format!("{x:02x}")).collect() }

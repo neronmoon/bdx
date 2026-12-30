@@ -64,7 +64,7 @@ BitTorrent DHT, trackers ──► crawler ──► lists of files from peers �
 - **Anyone can host a copy.** The list of files is signed by whoever publishes it.
 - **In the network** each node keeps a stretch of the index and compares it with others who keep the same.
 
-Read more: [the protocol](docs/protocol.md), [the index format](docs/index-format.md), [fields of releases](docs/release-fields.md),
+Read more: [the protocol](docs/protocol.md), [the index format](docs/index-format.md), [fields of releases](docs/release-fields.md), [search from a program](docs/search-api.md),
 [running a crawler and mirrors](dist/README.md).
 
 ## What is where

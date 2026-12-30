@@ -62,7 +62,8 @@ async fn dht(live: Live, peer: SocketAddr, liar: bool) -> SocketAddr {
             let (Some(q), Some(a), Some(t)) = (m.get("q").and_then(|q| q.bytes()), m.get("a"), m.get("t")) else { continue };
             let mut r = B::dict([("id", B::str([if liar { 0x77u8 } else { 7 }; 20])), ("nodes", B::str(b"")), ("token", B::str(b"x"))]);
             let SocketAddr::V4(p) = peer else { unreachable!() };
-            if q == b"sample_infohashes" && !liar { let l = live.lock().unwrap(); r.set("samples", B::Bytes(l.keys().flatten().copied().collect())); r.set("interval", B::Int(0)); }
+            if q == b"sample_infohashes" && !liar { let l = live.lock().unwrap(); // as many as fit into a packet that every system takes whole
+                r.set("samples", B::Bytes(rand::seq::IteratorRandom::choose_multiple(l.keys(), &mut rand::thread_rng(), 50).into_iter().flatten().copied().collect())); r.set("interval", B::Int(0)); }
             if let Some(k) = a.get("info_hash").and_then(|k| k.bytes()) { if liar || live.lock().unwrap().contains_key(k) { r.set("values", B::List(vec![B::Bytes([&p.ip().octets()[..], &p.port().to_be_bytes()].concat())])); } }
             let _ = s.send_to(&B::dict([("r", r), ("t", t.clone()), ("y", B::str("r"))]).encode(), from).await;
         }

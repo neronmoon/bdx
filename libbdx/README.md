@@ -30,6 +30,9 @@ off; `--limit 0` keeps nothing on the disk.
 
 ## From other programs
 
+**Only a search?** The package `cdn/` is enough: no node, no open port, nothing in the background. [`cdn/examples/search.rs`](cdn/examples/search.rs)
+is a whole program, and the question and the answer are described in [`docs/search-api.md`](../docs/search-api.md).
+
 Everything is a method with parameters and an answer in JSON: `search`, `torrent`, `subscribe`, `release_put`, `messages`, `status`…
 The list is in `api/src/lib.rs`.
 

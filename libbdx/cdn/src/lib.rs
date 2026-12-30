@@ -195,9 +195,12 @@ impl Cdn {
 
     /// The query as a person typed it: when little is found, also in another layout, transliterated, with typos corrected.
     /// The rows of the second question come after those of the first; what it asked for is said.
-    pub fn search(&self, text: &str, limit: usize) -> Result<(Found, Option<String>)> {
+    pub fn search(&self, text: &str, limit: usize) -> Result<(Found, Option<String>)> { self.search_where(text, &[], limit) }
+
+    /// conds: what the fields of a torrent must say.
+    pub fn search_where(&self, text: &str, conds: &[bdx_index::fields::Cond], limit: usize) -> Result<(Found, Option<String>)> {
         let wide = bdx_index::vary::wider(text, limit);
-        let (mut a, b) = bdx_index::vary::both(text, limit, self.circle.parts.iter().any(|p| p.meta.rules > 1), |q| self.find(q, wide), |f| f.hits.len(), after, |w| self.near(w))?;
+        let (mut a, b) = bdx_index::vary::both(text, limit, self.circle.parts.iter().any(|p| p.meta.rules > 1), |q| self.find(&q.clone().with(conds), wide), |f| f.hits.len(), after, |w| self.near(w))?;
         bdx_index::vary::order(text, &mut a.hits);
         let Some((b, said)) = b else { a.more |= a.hits.len() > limit; a.hits.truncate(limit); return Ok((a, None)) };
         let n = a.hits.len();
@@ -206,6 +209,19 @@ impl Cdn {
         a.hits.truncate(limit);
         let said = (a.hits.len() > n).then_some(said);
         Ok((a, said))
+    }
+
+    /// The question and the answer of docs/search-api.md. Waits for the network: from async code call it through spawn_blocking.
+    pub fn v1(&self, p: &serde_json::Value) -> Result<serde_json::Value> {
+        let a = bdx_index::v1::ask(p)?;
+        let (f, said) = self.search_where(&a.text, &a.conds, a.look())?;
+        Ok(bdx_index::v1::found(&a, f, said))
+    }
+
+    /// Every torrent with a file of this size.
+    pub fn same(&self, p: &serde_json::Value) -> Result<serde_json::Value> {
+        let f = self.find(&bdx_index::v1::same(p)?, p["limit"].as_u64().unwrap_or(100).clamp(1, 1000) as usize)?;
+        Ok(bdx_index::v1::answer(&f.hits, f.more, 1.0, None))
     }
 
     pub fn near(&self, words: &[&str]) -> Result<Vec<Vec<bdx_index::vary::Near>>> {

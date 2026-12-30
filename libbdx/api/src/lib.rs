@@ -3,21 +3,22 @@ pub mod c;
 pub mod http;
 mod draft;
 mod inspect;
-mod json;
 mod make;
 
 use anyhow::{bail, ensure, Context, Result};
 use bdx_index::bencode::B;
-use bdx_index::search::Hit;
+use bdx_index::json;
+use bdx_index::json::{fields_in, fields_out, hex, key_in};
+use bdx_index::v1::{self, conds, hit};
+pub use bdx_index::v1::magnet;
 use bdx_net::Seg;
 use bdx_node::docs::Kind;
 use bdx_node::node::{Node, Options};
 use bdx_node::publish::{Publish, Where};
-use bdx_node::release::{self, Cond, Msg, Op, Release, Want};
+use bdx_node::release::{self, Msg, Release, Want};
 use bdx_node::social::{now, Event, News, Topic};
 use bdx_node::store::{part_of, Ih};
 use ed25519_dalek::SigningKey;
-use json::{fields_in, fields_out, hex, key_in};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -57,18 +58,8 @@ pub fn options(c: &Value) -> Result<Options> {
     Ok(o)
 }
 
-fn hit(h: &Hit) -> Value {
-    json!({ "ih": hex(&h.ih), "name": h.name, "size": h.size, "peers": h.peers, "time": h.time, "files_total": h.total, "fields": fields_out(&bdx_index::fields::of(&h.name, &h.files.iter().map(|f| (&f.path[..], f.size)).collect::<Vec<_>>())),
-        "files": h.files.iter().map(|f| json!({ "no": f.no, "path": f.path, "size": f.size })).collect::<Vec<_>>(), "magnet": magnet(&h.ih, &h.name) })
-}
-
 /// See the method of the same name.
 pub fn inspect(path: &std::path::Path) -> Result<Value> { let (name, _, f) = inspect::inspect(path)?; Ok(json!({ "name": name, "fields": fields_out(&f) })) }
-
-pub fn magnet(ih: &Ih, name: &str) -> String {
-    let n: String = name.bytes().map(|c| if c.is_ascii_alphanumeric() || b"-_.~".contains(&c) { (c as char).to_string() } else { format!("%{c:02X}") }).collect();
-    format!("magnet:?xt=urn:btih:{}&dn={n}", hex(ih))
-}
 
 pub fn release(r: &Release) -> Value {
     let f = |k: &str| r.doc.get(k).map_or(json!({}), fields_out);
@@ -80,14 +71,6 @@ fn message(m: &Msg, hidden: bool) -> Value { json!({ "id": hex(&m.id), "to": hex
 pub fn event(e: &Event) -> Value {
     let (kind, v) = match &e.news { News::Torrent(h) => ("torrent", hit(h)), News::Release(r) => ("release", release(r)), News::Msg(m) => ("message", message(m, false)), News::Mark(k, i) => (k.name(), json!({ "id": hex(i) })) };
     json!({ "no": e.no, "sid": e.sid, "kind": kind, "doc": v })
-}
-
-/// "where": [["res", "least", "1080p"]]
-fn conds(p: &Value) -> Result<Vec<Cond>> {
-    p["where"].as_array().into_iter().flatten().map(|c| {
-        let (Some(f), Some(op)) = (c[0].as_str(), c[1].as_str()) else { bail!("a condition is [field, is|least|most, value]") };
-        Ok(Cond { field: f.into(), op: match op { "is" => Op::Is, "least" => Op::Least, "most" => Op::Most, _ => bail!("no such condition: {op}") }, value: fields_in(&c[2])? })
-    }).collect()
 }
 
 /// {"text": …, "where": [["res", "least", "1080p"]], "author": hex, "item": hex, "rid": hex}
@@ -176,8 +159,8 @@ impl Api {
                 json!({ "disk": n.keep.limit.load(Relaxed), "upload": n.served.meter.rate.load(Relaxed), "crawl": n.gather.as_ref().map_or(0.0, |g| g.rate.load(Relaxed) as f64 / 1000.0), "resting": n.keep.rest.load(Relaxed) })
             }
             "search" => {
-                let (text, conds) = (p["text"].as_str().unwrap_or(""), conds(p)?);
-                ensure!(!bdx_index::vary::written(text).with(&conds).terms.is_empty(), "an empty query");
+                let q = v1::ask(p)?;
+                let (text, conds) = (&q.text[..], &q.conds[..]);
                 // torrents that do not say what is asked for are not shown, but it is told how many there are
                 let rest = async {
                     if conds.is_empty() || bdx_index::vary::written(text).terms.is_empty() { return Value::Null; }
@@ -185,14 +168,17 @@ impl Api {
                     let mut by = std::collections::BTreeMap::new();
                     let mut count = 0;
                     for h in &a.hits {
-                        let v = bdx_index::fields::unsaid(&h.name, &h.files.iter().map(|f| (&f.path[..], f.size)).collect::<Vec<_>>(), &conds);
+                        let v = bdx_index::fields::unsaid(&h.name, &h.files.iter().map(|f| (&f.path[..], f.size)).collect::<Vec<_>>(), conds);
                         count += !v.is_empty() as u32;
                         for f in v { *by.entry(f).or_insert(0u32) += 1; }
                     }
                     json!({ "count": count, "fields": by, "more": a.more })
                 };
-                let ((a, said), unknown) = tokio::join!(n.ask.search_where(text, &conds, limit, None), rest);
-                json!({ "unknown": unknown, "hits": a.hits.iter().map(hit).collect::<Vec<_>>(), "more": a.more, "checked": if a.whole { 1.0 } else { a.checked as f64 / 65536.0 }, "corrected": said })
+                let ((mut a, said), unknown) = tokio::join!(n.ask.search_where(text, conds, q.look(), None), rest);
+                let more = q.pick(&mut a.hits) | a.more;
+                let mut o = v1::answer(&a.hits, more, if a.whole { 1.0 } else { a.checked as f64 / 65536.0 }, said);
+                o["unknown"] = unknown;
+                o
             }
             // the port stays open until the program ends
             "http" => {
@@ -213,9 +199,8 @@ impl Api {
             }
             // everywhere this very file is: its size is a word of the index, from 1 MB on
             "same" => {
-                let size = p["size"].as_u64().filter(|s| *s >= 1 << 20).context("a size from 1 MB on")?;
-                let a = n.ask.find(&bdx_index::search::Query::parse(&format!("size:{size}")), limit).await;
-                json!({ "hits": a.hits.iter().map(hit).collect::<Vec<_>>(), "more": a.more })
+                let a = n.ask.find(&v1::same(p)?, limit).await;
+                v1::answer(&a.hits, a.more, if a.whole { 1.0 } else { a.checked as f64 / 65536.0 }, None)
             }
             // {"name": …, "files": [[path, size]]}
             "parse_name" => {

@@ -20,7 +20,7 @@ const BODY: usize = 1 << 20;
 pub fn token(dir: &Path) -> Result<String> {
     let p = dir.join("http.token");
     if let Ok(t) = std::fs::read_to_string(&p) { return Ok(t.trim().into()); }
-    let t = crate::json::hex(&rand::random::<[u8; 16]>());
+    let t = bdx_index::json::hex(&rand::random::<[u8; 16]>());
     let mut o = std::fs::OpenOptions::new();
     o.write(true).create_new(true);
     #[cfg(unix)]
@@ -169,7 +169,7 @@ struct Item { ih: [u8; 20], name: String, size: u64, peers: Option<u32>, time: u
 fn feed(title: &str, base: &str, items: &[Item], category: u32) -> String {
     let mut o = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rss version=\"2.0\" xmlns:atom=\"http://www.w3.org/2005/Atom\" xmlns:torznab=\"http://torznab.com/schemas/2015/feed\"><channel><title>{}</title><link>{base}</link><description>bdx</description>\n", esc(title));
     for i in items {
-        let (m, h) = (esc(&magnet(&i.ih, &i.name)), crate::json::hex(&i.ih));
+        let (m, h) = (esc(&magnet(&i.ih, &i.name)), bdx_index::json::hex(&i.ih));
         o += &format!("<item><title>{}</title><guid isPermaLink=\"false\">{h}</guid><link>{m}</link><pubDate>{}</pubDate><size>{}</size><category>{category}</category><enclosure url=\"{m}\" length=\"{}\" type=\"application/x-bittorrent;x-scheme-handler/magnet\"/>", esc(&i.name), date(i.time), i.size, i.size);
         for (k, v) in [("category", category.to_string()), ("size", i.size.to_string()), ("infohash", h.clone()), ("magneturl", m.clone())] { o += &format!("<torznab:attr name=\"{k}\" value=\"{v}\"/>"); }
         if let Some(p) = i.peers { o += &format!("<torznab:attr name=\"seeders\" value=\"{p}\"/><torznab:attr name=\"peers\" value=\"{p}\"/>"); }

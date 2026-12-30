@@ -29,9 +29,7 @@ jobs:
           key: ${{ runner.os }}-libbdx-${{ hashFiles('libbdx/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-libbdx-
       - run: cargo build --release --locked
-      # whole networks run in one process here: all at once they starve each other on a small machine
       - run: cargo test --release --locked --no-fail-fast
-        env: { RUST_TEST_THREADS: "2" }
       # the same checks from Rust, C, Python and over HTTP
       - if: runner.os != 'Windows'
         run: cargo build --release --locked -p bdx-api --examples && python3 api/tests/faces.py

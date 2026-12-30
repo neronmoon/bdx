@@ -419,7 +419,8 @@ impl Store {
             }
             keys.sort_unstable();
             std::fs::write(dir.join("keys.bin"), keys.iter().flat_map(|k| k.0.iter().copied().chain(k.1).chain(k.2.to_le_bytes())).collect::<Vec<u8>>())?;
-            for f in std::fs::read_dir(&dir)? { std::fs::File::open(f?.path())?.sync_all()?; }
+            // opened for writing: Windows flushes nothing else
+            for f in std::fs::read_dir(&dir)? { std::fs::OpenOptions::new().write(true).open(f?.path())?.sync_all()?; }
             Some(Arc::new(Layer::open(&self.dir, id)?))
         };
         // from here on nothing comes in until the new list is in place

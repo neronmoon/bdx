@@ -6,6 +6,9 @@ on:
     paths: ["crawler/**", "client-rs/**", "libbdx/index/src/banned.rs", ".github/**"]
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   same:
     runs-on: ubuntu-latest

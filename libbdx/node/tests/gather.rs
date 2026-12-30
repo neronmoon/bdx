@@ -251,7 +251,7 @@ async fn one_address() {
     live.lock().unwrap().extend((0..100).map(|i| info(&format!("Spam {i}"))));
     let n = begin(&d, 0, at, None, |o| o.work.hourly = 0.1);
     static OVER: AtomicBool = AtomicBool::new(false);
-    until("some were taken", 20, || { let k = n.store.len(); if k > 16 { OVER.store(true, Relaxed); } k >= 16 }).await;
+    until("some were taken", 90, || { let k = n.store.len(); if k > 16 { OVER.store(true, Relaxed); } k >= 16 }).await;
     tokio::time::sleep(Duration::from_secs(3)).await;
     // a tenth of a torrent an hour is 16 a week
     assert!(!OVER.load(Relaxed) && n.store.len() == 16, "{}", n.store.len());

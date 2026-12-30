@@ -2,7 +2,7 @@
 import copy, os, sys, tempfile, time
 here = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, here)
-os.environ["XDG_DATA_HOME"] = os.environ["LOCALAPPDATA"] = tempfile.mkdtemp()
+os.environ["HOME"] = os.environ["XDG_DATA_HOME"] = os.environ["LOCALAPPDATA"] = tempfile.mkdtemp()
 import bdx
 host, port = sys.argv[1].split(":")
 bdx.ROUTERS, bdx.LOCAL = [(host, int(port))], True

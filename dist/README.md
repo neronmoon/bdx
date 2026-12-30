@@ -71,12 +71,13 @@ Ingest Worker: `cd dist/ingest && npx wrangler deploy`, then `npx wrangler secre
 | Search with no HTTP mirror (DHT pointer, then a local seeder) | same results as over HTTP; open 3 s, search 10–290 ms |
 | Search with a dead mirror | falls back to BitTorrent, open 6.5 s |
 
-The default index (https://bdx.balc.one/live) runs in this mode: signed manifest, a torrent for every segment, a DHT
-pointer, and batches from other crawlers taken by the crawler itself. To contribute:
+This is the publisher of the first index format. The default index (https://bdx.balc.one/net) has the second format
+(`docs/`): its crawler runs with `--pub-raw 1`, which writes archives of new torrents instead of segments, a timer makes
+layers of the index from them, and batches from other crawlers are taken by the crawler itself. To contribute:
 
 ```sh
 bdx-crawler --duration 86400 --pps 600 --dial-rate 80 --meta-conc 150 --out ih.bin --meta-out meta.jsonl \
-  --push https://bdx-ingest.krasnoperov-vital.workers.dev/push --filter https://bdx.balc.one/live/filter.bin
+  --push https://bdx-ingest.krasnoperov-vital.workers.dev/push --filter https://bdx.balc.one/net/filter.bin
 ```
 
 ## Limits

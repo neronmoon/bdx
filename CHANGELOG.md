@@ -6,4 +6,5 @@
   the index together, releases, chats, subscriptions; interfaces for C, Python and local HTTP.
 - A search plugin for qBittorrent.
 - bdx-desktop and bdx, which read the second index format. bdx-music and bdx-video are gone.
-- The crawler and the publisher of the first index format.
+- The crawler. With `--pub-raw 1` it writes archives for the second index format and renews the dictionary beside it;
+  without, segments of the first format.

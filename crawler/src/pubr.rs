@@ -23,6 +23,8 @@ pub struct Cfg {
     pub words_secs: u64,
     /// segments without the table of deletions (every client in use must have the dictionary)
     pub no_del: bool,
+    /// no segments at all: the log goes to archives (raw/<id>.jsonl.gz), of which layers of the index are made elsewhere
+    pub raw: bool,
     pub dist: Dist,
 }
 
@@ -578,8 +580,129 @@ fn snapshot(c: &Cfg, r2: &R2, mf: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// The word list of an archive: in how many files (one name and size count once) each word is.
+pub fn terms_of(lines: impl Iterator<Item = String>, sc: &crate::segidx::Cfg, out: &str) -> std::io::Result<u64> {
+    use std::hash::{Hash, Hasher};
+    use std::io::Write;
+    let mut seen = std::collections::HashSet::new();
+    let mut n: std::collections::BTreeMap<String, u64> = Default::default();
+    for t in lines.filter_map(|l| crate::segidx::parse_tor(&l, sc)) {
+        let tname = crate::segidx::clean(&t.name);
+        for (_, path, size) in &t.files {
+            let f = crate::segidx::clean(path.rsplit('/').next().unwrap_or(path));
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (f.to_lowercase(), size).hash(&mut h);
+            if !seen.insert(h.finish()) { continue; }
+            for (w, _) in crate::segidx::rec_terms(&f, &tname) { if crate::words::dict_word(&w) { *n.entry(w).or_default() += 1; } }
+        }
+    }
+    let tmp = format!("{out}.tmp");
+    let mut p = crate::words::Packer::new(std::io::BufWriter::new(std::fs::File::create(&tmp)?))?;
+    for (w, k) in &n { p.push(w.as_bytes(), *k)?; }
+    let k = p.n;
+    p.finish()?.flush()?;
+    std::fs::rename(&tmp, out)?;
+    Ok(k)
+}
+
+/// This binary at the lowest priority, so that its memory goes back when it is done.
+fn child(args: &[&str]) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let st = std::process::Command::new("nice").args(["-n", "19"]).arg(exe).args(args).stdout(std::process::Stdio::null()).status().map_err(|e| e.to_string())?;
+    if st.success() { Ok(()) } else { Err(format!("{}: {st}", args[0])) }
+}
+
+/// The dictionary from all word lists, put beside the index (<prefix>/words/) and named in <prefix>/assets.json.
+/// The lists are joined into base.terms first, so there are never many.
+fn renew_words(c: &Cfg, r2: &R2, st: &mut Value) -> Result<(), String> {
+    let t = Instant::now();
+    let dir = format!("{}/words", c.dir);
+    let files: Vec<String> = std::fs::read_dir(&dir).map_err(|e| format!("{dir}: {e}"))?.flatten().map(|e| e.path().to_string_lossy().into_owned()).filter(|p| p.ends_with(".terms")).collect();
+    // nothing new, or nothing at all yet
+    if files.iter().all(|f| f.ends_with("/base.terms")) { return Ok(()); }
+    let e = |x: std::io::Error| x.to_string();
+    let (all, out, zst) = (format!("{dir}/all.list"), format!("{dir}/words.bin"), format!("{dir}/words.zst"));
+    child(&["build-words", "--in", &files.join(","), "--list", &all, "--out", &out, "--zst", &zst])?;
+    let b = std::fs::read(&zst).map_err(e)?;
+    for f in [&out, &zst] { let _ = std::fs::remove_file(f); }
+    // a list counted twice after a crash here does no harm: counts are only compared
+    std::fs::rename(&all, format!("{dir}/base.terms")).map_err(e)?;
+    for f in files.iter().filter(|f| !f.ends_with("/base.terms")) { let _ = std::fs::remove_file(f); }
+    let (sha, n) = (sha_hex(&b), b.len());
+    let file = format!("words/{}.zst", &sha[..24]);
+    r2.put(&c.bucket, &format!("{}/{file}", c.prefix), b, "application/octet-stream", IMMUTABLE)?;
+    let key = format!("{}/assets.json", c.prefix);
+    let mut a = match r2.get(&c.bucket, &key)? {
+        (200, b) => serde_json::from_slice::<Value>(&b).map_err(|e| format!("{key}: {e}"))?,
+        (404, _) => json!({}),
+        (s, _) => return Err(format!("{key}: HTTP {s}")),
+    };
+    let old = a["words"].take();
+    a["words"] = json!({"file": file, "sha256": sha, "bytes": n});
+    r2.put(&c.bucket, &key, serde_json::to_vec(&a).unwrap(), "application/json", "public, max-age=60")?;
+    // readers of the last list may still want the one before; the one before that goes
+    let older = st["words_old"].take();
+    if let Some(f) = older["file"].as_str().filter(|f| *f != file && a["words"]["file"] != **f && old["file"] != **f) { if let Err(e) = r2.delete(&c.bucket, &format!("{}/{f}", c.prefix)) { log(&e); } }
+    st["words_old"] = old;
+    st["words"] = json!({"file": file, "at": now()});
+    log(&format!("dictionary {file}: {} lists, {:.1} MB, {:.0}s", files.len(), n as f64 / 1e6, t.elapsed().as_secs_f64()));
+    Ok(())
+}
+
+/// The publisher without segments (--pub-raw 1): every --seg-secs the new part of the log is archived and freed.
+/// Archives are listed in the state ("raws"); a timer on the server makes layers of the index from them.
+fn run_raw(c: &Cfg, r2: &R2) {
+    let work = format!("{}/work", c.dir);
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::create_dir_all(format!("{}/words", c.dir)).unwrap();
+    let mut st = load_state(c);
+    if !st["raws"].is_array() {
+        // the first start after segments: what they had not archived yet is still in the log
+        let from = st["segments"].as_array().into_iter().flatten().filter(|s| s["raw"].as_bool() != Some(true)).filter_map(|s| s["a"].as_u64()).min();
+        if let Some(a) = from.filter(|a| *a >= st["punched"].as_u64().unwrap_or(0)) { st["offset"] = json!(a); }
+        st["raws"] = json!([]);
+        save_state(c, &st);
+    }
+    log(&format!("archives only: offset {}, {} archives", st["offset"], st["raws"].as_array().unwrap().len()));
+    let mut words_after = Instant::now();
+    let mut behind = false;
+    loop {
+        if !behind { std::thread::sleep(Duration::from_secs(c.seg_secs)); }
+        behind = false;
+        if c.words_secs > 0 && Instant::now() >= words_after && now() >= st["words"]["at"].as_u64().unwrap_or(0) + c.words_secs {
+            match renew_words(c, r2, &mut st) { Ok(()) => save_state(c, &st), Err(e) => { log(&format!("dictionary: {e}")); words_after = Instant::now() + Duration::from_secs(3600); } }
+        }
+        let a = st["offset"].as_u64().unwrap_or(0);
+        let path = format!("{work}/raw.jsonl");
+        let (b, n) = match read_range(&c.log, a, Some(a + c.seg_bytes), &path) { Ok(x) => x, Err(e) => { log(&format!("read log: {e}")); continue } };
+        if n == 0 { continue; }
+        let seq = st["seq"].as_u64().unwrap_or(0) + 1;
+        let id = format!("a{}-{seq}", now());
+        let gz = || -> std::io::Result<Vec<u8>> {
+            let mut e = flate2::write::GzEncoder::new(vec![], flate2::Compression::new(6));
+            std::io::copy(&mut std::fs::File::open(&path)?, &mut e)?;
+            e.finish()
+        };
+        if let Err(e) = gz().map_err(|e| e.to_string()).and_then(|z| r2.put(&c.bucket, &format!("raw/{id}.jsonl.gz"), z, "application/gzip", IMMUTABLE)) {
+            log(&format!("archive failed (again next round): {e}"));
+            continue;
+        }
+        if let Err(e) = child(&["raw-terms", "--dump", &path, "--out", &format!("{}/words/{id}.terms", c.dir)]) { log(&format!("word list of {id}: {e}")); }
+        let _ = std::fs::remove_file(&path);
+        st["seq"] = json!(seq);
+        st["offset"] = json!(b);
+        st["raws"].as_array_mut().unwrap().push(json!({"id": id, "a": a, "b": b, "n": n, "t": now()}));
+        save_state(c, &st);
+        log(&format!("archived {id}: {n} lines, {:.1} MB", (b - a) as f64 / 1e6));
+        free_log(c, &mut st, b);
+        behind = std::fs::metadata(&c.log).map(|m| m.len()).unwrap_or(0) > b + c.seg_bytes;
+    }
+}
+
 pub fn run(c: Cfg) {
     let Some(r2) = R2::from_env() else { log("R2_ACCOUNT/R2_KEY/R2_SECRET not set: publisher off"); return };
+    if c.raw { return run_raw(&c, &r2); }
     let (c, r2) = (Arc::new(c), Arc::new(r2));
     let mut folding: Option<std::thread::JoinHandle<Result<Value, String>>> = None;
     let mut fold_after = Instant::now();
@@ -779,6 +902,11 @@ fn trim_log(c: &Cfg, r2: &R2, st: &mut Value) {
         }
     }
     if changed { save_state(c, st); }
+    free_log(c, st, keep_from);
+}
+
+/// Frees the log before keep_from, once the hashes in it are in the done list.
+fn free_log(c: &Cfg, st: &mut Value, keep_from: u64) {
     // whole 1 MB blocks only: the punch must not touch bytes at or after keep_from
     let punched = st["punched"].as_u64().unwrap_or(0);
     let upto = keep_from / (1 << 20) * (1 << 20);

@@ -26,7 +26,7 @@ client-rs/desktop/install.sh        # bdx-desktop, into ~/.local/bin and the app
 client-rs/install.sh                # bdx, into ~/.local/bin
 ```
 
-The plugin needs no building: take [`bdx.py`](libbdx/plugin/bdx.py) and install it in qBittorrent, Search tab → Search plugins….
+The plugin needs no building: take [`bdx.py`](https://github.com/neronmoon/bdx/releases/download/v0.1.0-rc1/bdx.py) and install it in qBittorrent, Search tab → Search plugins….
 The libraries that `bdx-desktop` needs are in [its README](client-rs/desktop/README.md).
 
 ```sh

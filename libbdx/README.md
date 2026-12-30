@@ -10,7 +10,7 @@ run on a live network. The interface and the protocol will change before 1.0.
 |---|---|
 | `index/` | the file format: building, searching from a disk; `bdx-index` |
 | `cdn/` | searching a copy over HTTP/2; `bdx-cdn` |
-| `net/` | QUIC between nodes, routers, entry through the DHT |
+| `net/` | QUIC between nodes, routers, entry through the DHT; `bdx-probe` shows whether computers can connect through their routers |
 | `node/` | a node: storage, keeping in step, search, releases, chats |
 | `api/` | one set of methods with JSON, from C, Python and local HTTP; `bdx-node` |
 | `examples/` | a search from C++, TypeScript and Kotlin |

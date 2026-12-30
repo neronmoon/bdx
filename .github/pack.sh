@@ -21,9 +21,10 @@ pack() {
 case $what in
   libbdx)
     cd libbdx
-    cargo build --release --locked -p bdx-node -p bdx-api -p bdx-index -p bdx-cdn
+    cargo build --release --locked -p bdx-node -p bdx-net -p bdx-api -p bdx-index -p bdx-cdn
     r=target/release
     pack bdx-node $r/bdx-node$exe $r/bdx-cdn$exe $r/bdx-index$exe README.md
+    pack bdx-probe $r/bdx-probe$exe
     case $os in linux) lib="$r/libbdx.so $r/libbdx.a";; macos) lib="$r/libbdx.dylib $r/libbdx.a";; windows) lib="$r/bdx.dll $r/bdx.dll.lib";; esac
     pack libbdx $lib api/bdx.h api/bdx.py README.md;;
   clients)
